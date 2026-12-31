@@ -31,8 +31,10 @@ import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -69,6 +71,8 @@ public class CreatePropertyStatement extends DDLStatement {
    */
   @Override
   public ResultSet executeDDL(final CommandContext context) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String typeName = resolveTypeName(context);
     final ResultInternal result = new ResultInternal(context.getDatabase());
     result.setProperty("operation", "create property");
@@ -159,8 +163,13 @@ public class CreatePropertyStatement extends DDLStatement {
 
         // Inside the compensation too: the property refuses a CUSTOM value only once it exists (one nested deeper than a schema file
         // can hold), and a refusal after the frame's last undo would close the frame normally and publish the property without it
-        for (final Map.Entry<String, Object> entry : customValues.entrySet())
-          internalProp.setCustomValue(entry.getKey(), entry.getValue());
+        // All of them in one copy of the property's map: set one by one, each copies the values before it, under the write lock
+        // (#14831)
+        if (internalProp instanceof LocalProperty local)
+          local.setCustomValues(customValues, null);
+        else
+          for (final Map.Entry<String, Object> entry : customValues.entrySet())
+            internalProp.setCustomValue(entry.getKey(), entry.getValue());
       } catch (final RuntimeException e) {
         // LEAVE THE SCHEMA AS IT WAS BEFORE THE STATEMENT
         try {

@@ -18,8 +18,10 @@
  */
 package com.arcadedb.utility;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Console ANSI utility class that supports most of the ANSI amenities.
@@ -43,8 +45,9 @@ public enum AnsiCode {
 
   NULL("");
 
-  private final static boolean SUPPORTS_COLORS;
-  private final        String  code;
+  private final static Map<String, AnsiCode> BY_NAME = new HashMap<>();
+  private final static boolean               SUPPORTS_COLORS;
+  private final        String                code;
 
   AnsiCode(final String code) {
     this.code = code;
@@ -60,6 +63,9 @@ public enum AnsiCode {
   }
 
   static {
+    for (final AnsiCode ansiCode : values())
+      BY_NAME.put(ansiCode.name(), ansiCode);
+
     final String ansiSupport = "auto";
     if ("true".equalsIgnoreCase(ansiSupport))
       // FORCE ANSI SUPPORT
@@ -88,8 +94,13 @@ public enum AnsiCode {
         final StringBuilder buffer = new StringBuilder();
 
         final List<String> codes = CodeUtils.split(code, ':');
-        for (int i = 0; i < codes.size(); ++i)
-          buffer.append(AnsiCode.valueOf(codes.get(i).toUpperCase(Locale.ENGLISH)));
+        for (int i = 0; i < codes.size(); ++i) {
+          final AnsiCode ansiCode = BY_NAME.get(codes.get(i).toUpperCase(Locale.ENGLISH));
+          if (ansiCode == null)
+            // Not a color code: a text to log can hold anything, so it stays as it is
+            return "$ANSI{" + iVariable + "}";
+          buffer.append(ansiCode);
+        }
 
         if (pos > -1) {
           buffer.append(text);

@@ -19,6 +19,7 @@
 package com.arcadedb.function.sql.graph;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.function.sql.FunctionOptions;
@@ -30,6 +31,7 @@ import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LinkedVertex;
 import com.arcadedb.graph.NodeEdgeWeights;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -91,6 +93,11 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
     final Vertex destVertex = SQLFunctionPathFinder.toVertex(params[1], null, "destinationVertex");
     final String weightProperty = FileUtils.getStringContent(params[2]);
     final String direction = parseDirectionParam(params);
+
+    // BEFORE THE VERTICES ARE READ: A DATABASE WITHOUT ANY WOULD ANSWER AN EMPTY PATH
+    for (final Vertex end : new Vertex[] { sourceVertex, destVertex })
+      if (end instanceof LinkedVertex)
+        throw DatabaseLinks.notInAlgorithms(end.getIdentity());
 
     final Database db = context.getDatabase();
     final List<Vertex> vertices = getAllVertices(db);
@@ -173,6 +180,9 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
             neighbor = edge.getOutVertex();
           else
             neighbor = edge.getOut().equals(v.getIdentity()) ? edge.getInVertex() : edge.getOutVertex();
+
+          if (neighbor instanceof LinkedVertex)
+            throw DatabaseLinks.notInAlgorithms(neighbor.getIdentity());
 
           final Integer j = vertexIndex.get(neighbor);
           if (j == null)

@@ -422,7 +422,16 @@ public class TransactionIndexContext {
     earlyUniqueCheck = true;
   }
 
-  /** Whether {@link #armEarlyUniqueCheck()} was called since the transaction began. */
+  /**
+   * Takes {@link #armEarlyUniqueCheck()} back, for a caller that armed the check for one statement of a transaction that is not its
+   * own (the dry run of a gRPC insert inside a client transaction, issue #14734): the statements after it are answered as the
+   * owner of the transaction asked.
+   */
+  public void disarmEarlyUniqueCheck() {
+    earlyUniqueCheck = false;
+  }
+
+  /** Whether {@link #armEarlyUniqueCheck()} is in force: called since the transaction began, and not taken back. */
   public boolean isEarlyUniqueCheckArmed() {
     return earlyUniqueCheck;
   }
@@ -681,6 +690,14 @@ public class TransactionIndexContext {
    */
   private boolean laneIndexStillExists(final String laneName) {
     return database.getSchema().existsIndex(laneIndexName(laneName));
+  }
+
+  /**
+   * How many operations {@link #addIndexKeyLock} has queued: only the difference across a call is read, to tell whether the call queued
+   * any. Not {@link #getTotalEntries()}, which stays the same when an operation takes the place of another one of its key.
+   */
+  int getQueuedOperations() {
+    return sequence;
   }
 
   public int getTotalEntries() {
@@ -1015,11 +1032,16 @@ public class TransactionIndexContext {
     return new HashMap<>(2);
   }
 
-  public void addIndexKeyLock(final IndexInternal index, IndexKey.IndexKeyOperation operation, final Object[] keysValues,
+  /**
+   * Queues an index change for the commit.
+   *
+   * @return whether the lanes hold one entry more: false when the change took the place of one queued earlier, or needs none
+   */
+  public boolean addIndexKeyLock(final IndexInternal index, IndexKey.IndexKeyOperation operation, final Object[] keysValues,
       final RID rid) {
     if (index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.SKIP && LSMTreeIndexAbstract.isKeyNull(keysValues))
       // NULL VALUES AND SKIP NUL VALUES
-      return;
+      return false;
 
     final String indexName = index.getName();
 
@@ -1041,7 +1063,7 @@ public class TransactionIndexContext {
       lane.add(new IndexKey(false, operation, keysValues, rid, sequence++));
       ++laneVersion;
       journalAppend(indexName, lane);
-      return;
+      return true;
     }
 
     TreeMap<ComparableKey, Map<IndexKey, IndexKey>> keys = indexEntries.get(indexName);
@@ -1174,6 +1196,7 @@ public class TransactionIndexContext {
     final IndexKey displaced = values.put(v, v);
     ++laneVersion;
     journalPut(indexName, keys, k, values, v, displaced);
+    return displaced == null;
   }
 
   /**

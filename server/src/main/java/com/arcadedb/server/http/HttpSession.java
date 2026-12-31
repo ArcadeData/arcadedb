@@ -60,6 +60,9 @@ public class HttpSession implements QuerySession {
   // Raised by a bounded cancel that did not get the lock in time (issue #9774): the request holding it rolls the transaction
   // back as it lets go, so a session removed from the manager cannot leak its transaction
   private volatile     boolean             rollbackOnRelease;
+  // The worker that runs a request of the session right now and so carries its transaction (issues #12805, #13430): a rollback it
+  // runs runs the work the transaction owes, one by any other thread hands that work over. Read and written under the lock
+  private              Thread              carrier;
 
   public HttpSession(final ServerSecurityUser user, final String id, final TransactionContext dbTx,
       final HttpSessionManager manager) {
@@ -125,6 +128,18 @@ public class HttpSession implements QuerySession {
    * written to close, but not eliminated for that one case.
    */
   public boolean cancel() {
+    return cancel(false);
+  }
+
+  /**
+   * {@link #cancel()} for the sessions a stopping server ends ({@link HttpSessionManager#close}): the work their transactions owe
+   * runs on the calling thread, since the databases close before a background thread would get to it (issue #13430).
+   */
+  boolean cancelAtShutdown() {
+    return cancel(true);
+  }
+
+  private boolean cancel(final boolean atShutdown) {
     try {
       final long start = System.currentTimeMillis();
       while (!lock.tryLock(DEFAULT_TIMEOUT, TimeUnit.MILLISECONDS))
@@ -139,7 +154,7 @@ public class HttpSession implements QuerySession {
     try {
       // ends the session: what a bounded cancel that gave up asked for is done here (issue #9774)
       rollbackOnRelease = false;
-      return rollbackIfActive();
+      return rollbackIfActive(atShutdown);
     } finally {
       lock.unlock();
     }
@@ -197,7 +212,9 @@ public class HttpSession implements QuerySession {
    * thread, so the registration is all that tells the server closing idle databases
    * ({@link HttpSessionManager#hasSessionOnDatabase}) that the database is still in use. Unregistering first would let it close
    * the database while this rollback is still running on it. The session goes in a {@code finally}, so one whose rollback
-   * fails is not left registered either.
+   * fails is not left registered either. The work the transaction owes (the refresh of a continuous aggregate, issue #13430) runs
+   * in the background after this returns: the database reports itself in use until it has
+   * ({@link HttpSessionManager#runOwedWork}), from before the session is unregistered.
    *
    * @return what was done with the session:
    * <ul>
@@ -245,9 +262,12 @@ public class HttpSession implements QuerySession {
   private void restartTransaction() {
     try {
       transaction.begin(transaction.getIsolationLevel());
+      // THE END OF THE LAST TRANSACTION RESET THE FLAG THAT /begin SET: THE CLIENT STILL ENDS THIS ONE WITH /commit OR /rollback, AND AN
+      // HA REPLICA RUNS ITS WRITES IN IT (issue #10040)
+      transaction.setClientManaged(true);
     } catch (final Exception ex) {
       // THE SESSION CANNOT GO ON IN A TRANSACTION: IT IS REFUSED RATHER THAN RUN IN AUTOCOMMIT
-      LogManager.instance().log(this, Level.WARNING, "Session %s could not start a new transaction after a failed command", ex, id);
+      LogManager.instance().log(this, Level.WARNING, "Session %s could not start a new transaction", ex, id);
       rolledBackByFailure = true;
     }
   }
@@ -256,13 +276,36 @@ public class HttpSession implements QuerySession {
    * Rolls back the transaction if active. Must be called while holding {@code lock}.
    */
   private boolean rollbackIfActive() {
+    return rollbackIfActive(false);
+  }
+
+  /**
+   * Rolls back the transaction if active. Must be called while holding {@code lock}.
+   * <p>
+   * The transaction owes work whichever way it ends: the refresh of the continuous aggregates over the TIMESERIES types the session
+   * wrote to, whose samples a rollback leaves stored (#7410, #10687). The worker that runs a request of the session carries the
+   * transaction and runs that work as it rolls back (issue #12805). Every other thread that ends the session - the idle sweep,
+   * {@code terminate transaction}, a user change, the server stopping - used to drop it, and the aggregate disagreed with its
+   * defining query until a later write of its source (issue #13430): it takes the work from the rollback and hands it to
+   * {@link HttpSessionManager#runOwedWork}.
+   *
+   * @param atShutdown the server is stopping: work handed over runs on the calling thread
+   */
+  private boolean rollbackIfActive(final boolean atShutdown) {
     try {
       if (transaction != null && transaction.isActive()) {
-        transaction.rollback();
+        if (Thread.currentThread().equals(carrier))
+          transaction.rollback();
+        else {
+          final Runnable owed = transaction.rollbackTakingOwedCallbacks();
+          if (owed != null)
+            manager.runOwedWork(transaction.getDatabase(), owed, atShutdown);
+        }
         return true;
       }
     } catch (Exception e) {
-      // IGNORE IT
+      // THE SESSION IS ENDING: NOTHING MORE CAN BE DONE HERE, BUT A ROLLBACK THAT FAILED HANDED NO OWED WORK OVER EITHER (issue #13430)
+      LogManager.instance().log(this, Level.FINE, "Session %s could not roll back its transaction", e, id);
     }
     return false;
   }
@@ -324,6 +367,8 @@ public class HttpSession implements QuerySession {
     lastUpdate = System.currentTimeMillis();
 
     if (lock.tryLock(DEFAULT_TIMEOUT, TimeUnit.MILLISECONDS)) {
+      // A REQUEST THAT RUNS INSIDE ANOTHER ONE OF THE SAME WORKER (THE LOCK IS REENTRANT) LEAVES THE OUTER ONE CARRYING THE TRANSACTION
+      final Thread outerCarrier = carrier;
       try {
         // RE-VALIDATE UNDER THE LOCK: THE IDLE-TIMEOUT SWEEP (OR A commit/rollback/close) COULD HAVE ROLLED BACK
         // AND REMOVED THIS SESSION IN THE GAP BETWEEN THE MANAGER LOOKUP AND ACQUIRING THIS LOCK. RUNNING THE
@@ -343,7 +388,15 @@ public class HttpSession implements QuerySession {
         // COMMAND) RUNS THE WORK THE TRANSACTION OWES WHICHEVER WAY IT ENDS, REGISTERED BY THE WORKER OF AN EARLIER REQUEST (issue #12805)
         if (transaction != null)
           transaction.transferToCurrentThread();
+        carrier = Thread.currentThread();
         callback.call();
+        // A COMMIT OR ROLLBACK STATEMENT ENDED THE SESSION'S TRANSACTION (issue #14671): THE SESSION GOES ON IN A NEW ONE, AS AFTER A
+        // BATCH BOUNDARY (#8062). WITHOUT IT EVERY LATER WRITE COMMITTED ON ITS OWN AND /rollback UNDID NOTHING
+        // NOT FOR A SESSION THE COMMAND ITSELF ENDED (SESSION CLOSE, WHICH UNREGISTERS IT AND ROLLS IT BACK): NOTHING WOULD EVER END A
+        // TRANSACTION BEGUN ON IT NOW
+        if (!endsSession && !rolledBackByFailure && transaction != null && !transaction.isActive()
+            && manager.isSessionRegistered(id))
+          restartTransaction();
         // REFRESH WHILE STILL HOLDING THE LOCK: OTHERWISE THE IDLE-TIMEOUT SWEEP COULD tryLock() SUCCESSFULLY
         // IN THE GAP BETWEEN UNLOCK AND THIS ASSIGNMENT, SEE A STALE lastUpdate, AND ROLL BACK A TRANSACTION
         // WHOSE COMMAND JUST FINISHED
@@ -365,9 +418,9 @@ public class HttpSession implements QuerySession {
           if (!wasActive || hadChanges)
             // WORK THE CLIENT WROTE BEFORE THE FAILURE IS GONE (OR ITS ROLLBACK FAILED): THE SESSION MUST NOT PRETEND OTHERWISE (issue #9006)
             rolledBackByFailure = true;
-          else if (rolledBack)
+          else if (rolledBack && manager.isSessionRegistered(id))
             // NOTHING WAS LOST (A FAILED READ, AN ERROR BEFORE THE FIRST WRITE): THE SESSION GOES ON IN A FRESH TRANSACTION
-            // INSTEAD OF FALLING BACK TO AUTOCOMMIT
+            // INSTEAD OF FALLING BACK TO AUTOCOMMIT. NOT ONE THE COMMAND UNREGISTERED BEFORE IT FAILED: NOTHING WOULD END IT
             restartTransaction();
         }
         throw e;
@@ -380,6 +433,7 @@ public class HttpSession implements QuerySession {
             rollbackIfActive();
           }
         } finally {
+          carrier = outerCarrier;
           lock.unlock();
         }
       }

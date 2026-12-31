@@ -25,11 +25,13 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionIndexContext;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactoryHandler;
@@ -104,6 +106,8 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
    * on bulk-load profiles (issue #5411).
    */
   private final String                       afterCommitFlushKey;
+  /** What {@link #put} does with each posting of a record: queues it onto the transaction, or applies it when there is none. */
+  private final PaginatedSparseVectorEngine.PostingSink queuePosting = (dim, rid, weight) -> queueOrApply(true, dim, rid, weight);
 
   /**
    * Ceiling on the rows a search may materialise BEYOND what the caller asked for: the ungrouped path's over-fetch
@@ -223,6 +227,16 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       return;
     }
 
+    forEachPosting(keys, rids, queuePosting);
+  }
+
+  /**
+   * Hands every posting the record(s) {@code rids} have for the key {@code keys} (the indexed properties, as
+   * {@code DocumentIndexer} derives them) to {@code sink}, after the checks a write of them makes. Shared by {@link #put}, which
+   * queues the postings onto the transaction, and the in-place rebuild, which writes them into the segments it builds, so a
+   * rebuild accepts and refuses exactly what a write does.
+   */
+  private void forEachPosting(final Object[] keys, final RID[] rids, final PaginatedSparseVectorEngine.PostingSink sink) {
     // Every check of the caller's data, the conversions of the two properties included, refuses it as the dense index does,
     // with an IllegalArgumentException that the server answers as the caller's mistake (issue #14526), not as an internal error
     final int[]   indices = dimensionsToIndex(keys[0], rids);
@@ -255,7 +269,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
             "Sparse vector weight must be a non-negative finite number, found: " + w + " at dimension " + dim);
 
       for (final RID rid : rids)
-        queueOrApply(true, dim, rid, w);
+        sink.put(dim, rid, w);
     }
   }
 
@@ -376,8 +390,9 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     checkQueryArrays(queryIndices, effectiveWeights);
     if (k <= 0)
       throw new IndexException("k must be > 0");
+    final SparseQueryTerms terms = SparseQueryTerms.of(queryIndices, effectiveWeights);
 
-    final List<RidScore> committed = committedTopK(queryIndices, effectiveWeights, k, allowedRIDs,
+    final List<RidScore> committed = committedTopK(terms.dims(), terms.weights(), k, allowedRIDs,
         overlay != null ? overlay.touchedRIDs() : null, overlay != null ? overlay.touchedCount() : 0, guard);
 
     if (overlay == null)
@@ -388,7 +403,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     // overlay holds the full-precision weights the transaction queued. The committed side is exact in its scores
     // when rescoring is on, but it is the top-k of the k * oversample candidates the quantized pass picked, so its
     // recall is bounded by rescoreOversample; with rescoring off it is exact only under the quantized scoring.
-    return mergeByScore(committed, overlay.topK(queryIndices, effectiveWeights, allowedRIDs, k, guard), k);
+    return mergeByScore(committed, overlay.topK(terms.dims(), terms.weights(), allowedRIDs, k, guard), k);
   }
 
   /**
@@ -795,6 +810,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     checkIsValid();
     checkQueryArrays(queryIndices, effectiveWeights);
     checkGroupedArguments(limit, groupSize, groupKeyResolver);
+    final SparseQueryTerms terms = SparseQueryTerms.of(queryIndices, effectiveWeights);
 
     // Exact rescoring (issue #8576) widens both caps: which groups win and which members fill them are decided on the
     // exact scores, so the quantized pass only has to hand over enough of each.
@@ -811,7 +827,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
         // The excluded set is applied INSIDE the DAAT loop rather than by filtering the result: a grouped search
         // counts admissions per group as it goes, so dropping rows afterwards would leave groups short of their cap
         // with candidates still available (issue #7966).
-        candidates = engine.topKGrouped(queryIndices, effectiveWeights, groupsAsked, membersAsked, groupKeyResolver, allowedRIDs,
+        candidates = engine.topKGrouped(terms.dims(), terms.weights(), groupsAsked, membersAsked, groupKeyResolver, allowedRIDs,
             overlay != null ? overlay.touchedRIDs() : null, guard);
       } catch (final IOException e) {
         throw new IndexException("Sparse vector grouped top-K failed", e);
@@ -821,7 +837,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
         break;
       }
 
-      final List<RidScore> rescored = rescoreExactly(candidates, queryIndices, effectiveWeights, Integer.MAX_VALUE, guard);
+      final List<RidScore> rescored = rescoreExactly(candidates, terms.dims(), terms.weights(), Integer.MAX_VALUE, guard);
       committed = admitGroups(rescored, limit, groupSize, groupKeyResolver);
 
       // Candidates dropped because their record was gone (issue #9692) may have cost a group its members or its place:
@@ -846,7 +862,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     // search after the commit returns A and B. Only the admission pass knows which rows a cap can still take, so it
     // is the only thing allowed to drop one. The overlay already scores its whole pending set to sort it, so this
     // costs list length rather than work, and the admission loop stops as soon as the groups are full.
-    final List<RidScore> pending = overlay.topK(queryIndices, effectiveWeights, allowedRIDs, Integer.MAX_VALUE, guard);
+    final List<RidScore> pending = overlay.topK(terms.dims(), terms.weights(), allowedRIDs, Integer.MAX_VALUE, guard);
     if (pending.isEmpty())
       return committed;
 
@@ -862,7 +878,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     for (final GroupedTopUpPlanner.TopUp topUp : planner.plan()) {
       // The committed rows are the only capped source registered here; the pending ones hold every row there is.
       assert topUp.source() == 0 : "only the committed source can need a top-up, got source " + topUp.source();
-      final List<RidScore> topUpRows = committedForGroups(queryIndices, effectiveWeights, topUp.groupKeys(), groupSize,
+      final List<RidScore> topUpRows = committedForGroups(terms.dims(), terms.weights(), topUp.groupKeys(), groupSize,
           topUp.floor(), allowedRIDs, groupKeyResolver, overlay.touchedRIDs(), oversample, guard);
       if (committedRows == committed)
         committedRows = new ArrayList<>(committed);
@@ -948,14 +964,15 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       throw new IndexException("groupKeyResolver must not be null");
     if (groupKeys == null || groupKeys.isEmpty())
       return List.of();
+    final SparseQueryTerms terms = SparseQueryTerms.of(queryIndices, effectiveWeights);
 
-    final List<RidScore> committed = committedForGroups(queryIndices, effectiveWeights, groupKeys, groupSize, floor,
+    final List<RidScore> committed = committedForGroups(terms.dims(), terms.weights(), groupKeys, groupSize, floor,
         allowedRIDs, groupKeyResolver, overlay != null ? overlay.touchedRIDs() : null, rescoreOversample(), guard);
     if (overlay == null)
       return committed;
 
     final List<RidScore> merged = mergeByScore(committed,
-        overlay.topK(queryIndices, effectiveWeights, allowedRIDs, Integer.MAX_VALUE, guard), Integer.MAX_VALUE);
+        overlay.topK(terms.dims(), terms.weights(), allowedRIDs, Integer.MAX_VALUE, guard), Integer.MAX_VALUE);
     final HashMap<Object, Integer> perGroup = new HashMap<>();
     final List<RidScore> out = new ArrayList<>();
     for (final RidScore candidate : merged) {
@@ -1776,6 +1793,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       db.scanBucket(bucketName, record -> {
         final Document source = IndexInternal.buildSourceRecord(db, record, sharesCallerTransaction);
         db.getIndexer().addToIndex(LSMSparseVectorIndex.this, record.getIdentity(), source);
+        IndexBuildTestHooks.recordIndexed(LSMSparseVectorIndex.this, record.getIdentity());
         final long indexed = total.incrementAndGet();
 
         IndexInternal.commitBuildBatch(db, indexed, buildIndexBatchSize, sharesCallerTransaction);
@@ -1795,6 +1813,47 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       setStatus(new INDEX_STATUS[] { INDEX_STATUS.UNAVAILABLE }, INDEX_STATUS.AVAILABLE);
     }
 
+    return total.get();
+  }
+
+  /**
+   * Rebuilds the index from the records of {@code bucket}, its own, without dropping it: the new postings are written into new
+   * segments beside the current ones, and one swap retires the current segments, the memtables and the posting logs in their
+   * favour (see {@link PaginatedSparseVectorEngine#rebuildFrom}). Until the swap the index answers from its previous content,
+   * and a process death before it leaves that content (the segments written so far are the postings of the records as they are
+   * now, so they only repeat it); a death after it reopens on the new one. Dropping the index first, as the build of a new one
+   * does, left a process killed in between with no index at all.
+   * <p>
+   * The caller (see {@code InPlaceIndexRebuild}) holds the database read lock and the commit locks of the bucket and of this
+   * index's files, so nothing is written to the bucket or to the index while this runs.
+   *
+   * @return the number of records scanned
+   */
+  public long rebuildInPlace(final Bucket bucket, final BuildIndexCallback callback) {
+    return rebuildInPlace(bucket, callback, engine.memtableFlushThreshold());
+  }
+
+  /** {@link #rebuildInPlace(Bucket, BuildIndexCallback)} writing {@code chunkPostings} postings to each new segment. */
+  long rebuildInPlace(final Bucket bucket, final BuildIndexCallback callback, final long chunkPostings) {
+    checkIsValid();
+    final DatabaseInternal db = underlyingIndex.getMutableIndex().getDatabase();
+    final AtomicLong total = new AtomicLong();
+    engine.rebuildFrom(sink -> db.transaction(() -> db.scanBucket(bucket.getName(), record -> {
+      final Document document = (Document) record;
+      final RID[] rids = { document.getIdentity() };
+      // The postings of the record reach the sink together: the engine seals a chunk only between two records, so a repeated
+      // dimension resolves to its last weight in the chunk, as a write of the record does
+      db.getIndexer().forEachIndexKey(LSMSparseVectorIndex.this, document, keys -> forEachPosting(keys, rids, sink));
+      IndexBuildTestHooks.recordIndexed(LSMSparseVectorIndex.this, document.getIdentity());
+      final long indexed = total.incrementAndGet();
+      if (callback != null)
+        callback.onDocumentIndexed(document, indexed);
+      return true;
+    }, (rid, exception) -> {
+      if (exception instanceof RuntimeException re)
+        throw re;
+      throw new IndexException("Error on rebuilding index '" + getName() + "' at record " + rid, exception);
+    }), false, 1, null, null), chunkPostings);
     return total.get();
   }
 

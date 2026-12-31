@@ -21,6 +21,7 @@ package com.arcadedb.server.ha.raft.ratis;
 import org.apache.ratis.proto.RaftProtos.AppendEntriesReplyProto;
 import org.apache.ratis.proto.RaftProtos.AppendEntriesRequestProto;
 import org.apache.ratis.proto.RaftProtos.InstallSnapshotRequestProto;
+import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.proto.RaftProtos.RaftGroupIdProto;
 import org.apache.ratis.proto.RaftProtos.RaftRpcRequestProto;
 import org.apache.ratis.proto.RaftProtos.ReadIndexRequestProto;
@@ -32,6 +33,7 @@ import org.apache.ratis.proto.RaftProtos.TermIndexProto;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.server.RaftServer;
+import org.apache.ratis.server.raftlog.RaftLog;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -41,6 +43,7 @@ import java.net.SocketAddress;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -218,6 +221,71 @@ class GuardedRaftServerTest {
 
     assertThatThrownBy(() -> server.requestVote(vote(SELF, OTHER))).isInstanceOf(MisdirectedRaftRequestException.class);
     assertThat(calls).doesNotContain("requestVote");
+  }
+
+  private static AppendEntriesRequestProto append(final long firstIndex, final TermIndexProto previous) {
+    final AppendEntriesRequestProto.Builder builder = AppendEntriesRequestProto.newBuilder().setServerRequest(header(OTHER, SELF))
+        .setLeaderTerm(3).addEntries(LogEntryProto.newBuilder().setTerm(2).setIndex(firstIndex));
+    if (previous != null)
+      builder.setPreviousLog(previous);
+    return builder.build();
+  }
+
+  /** What reaches Ratis when {@code request} arrives at a node whose log is committed up to {@code commitIndex}. */
+  private static AppendEntriesRequestProto received(final AppendEntriesRequestProto request, final long commitIndex) throws IOException {
+    final RaftLog log = proxy(RaftLog.class, "getLastCommittedIndex", commitIndex);
+    final RaftServer.Division division = proxy(RaftServer.Division.class, "getRaftLog", log);
+    final AtomicReference<AppendEntriesRequestProto> received = new AtomicReference<>();
+    final RaftServer server = (RaftServer) Proxy.newProxyInstance(RaftServer.class.getClassLoader(), new Class<?>[] { RaftServer.class },
+        (proxy, method, args) -> switch (method.getName()) {
+          case "getId" -> SELF;
+          case "getDivision" -> division;
+          case "appendEntriesAsync" -> {
+            received.set((AppendEntriesRequestProto) args[0]);
+            yield CompletableFuture.completedFuture(AppendEntriesReplyProto.getDefaultInstance());
+          }
+          default -> null;
+        });
+    GuardedRaftServer.wrap(server, null).appendEntriesAsync(request);
+    return received.get();
+  }
+
+  private static <T> T proxy(final Class<T> type, final String answered, final Object answer) {
+    return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] { type },
+        (proxy, method, args) -> method.getName().equals(answered) ? answer : null));
+  }
+
+  /** Issue #16107: Ratis fails such an append instead of answering where this node is, and the leader then loops. */
+  @Test
+  void anAppendOfCommittedEntriesWithoutAPreviousOneNamesIt() throws Exception {
+    final AppendEntriesRequestProto received = received(append(101, null), 101);
+
+    assertThat(received.getPreviousLog()).isEqualTo(TermIndexProto.newBuilder().setTerm(2).setIndex(100).build());
+    assertThat(received.toBuilder().clearPreviousLog().build()).isEqualTo(append(101, null));
+  }
+
+  /** Issue #16107: a node that lost its Raft storage must keep failing the append, and so be notified again (issue #8459). */
+  @Test
+  void everyOtherAppendReachesRatisAsItIs() throws Exception {
+    final AppendEntriesRequestProto notCommittedHere = append(101, null);
+    assertThat(received(notCommittedHere, 100)).isSameAs(notCommittedHere);
+    assertThat(received(notCommittedHere, RaftLog.INVALID_LOG_INDEX)).isSameAs(notCommittedHere);
+
+    final AppendEntriesRequestProto firstOfTheLog = append(0, null);
+    assertThat(received(firstOfTheLog, 50)).isSameAs(firstOfTheLog);
+
+    final AppendEntriesRequestProto withPrevious = append(101, TermIndexProto.newBuilder().setTerm(1).setIndex(100).build());
+    assertThat(received(withPrevious, 200)).isSameAs(withPrevious);
+
+    final AppendEntriesRequestProto heartbeat = AppendEntriesRequestProto.newBuilder().setServerRequest(header(OTHER, SELF)).build();
+    assertThat(received(heartbeat, 200)).isSameAs(heartbeat);
+  }
+
+  /** Issue #16107: when the local log cannot be read ({@code getDivision} fails here), the append is Ratis's to judge. */
+  @Test
+  void anAppendIsPassedOnWhenTheLocalLogCannotBeRead() throws Exception {
+    assertThat(guarded().appendEntriesAsync(append(101, null)).get()).isSameAs(AppendEntriesReplyProto.getDefaultInstance());
+    assertThat(calls).containsSubsequence("getDivision", "appendEntriesAsync");
   }
 
   @Test

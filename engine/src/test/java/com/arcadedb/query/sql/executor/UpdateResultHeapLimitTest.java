@@ -40,7 +40,7 @@ class UpdateResultHeapLimitTest extends TestHelper {
   private static final int    BIG_ROWS      = 3_000;
   private static final String FILLER        = "x".repeat(400);
   private static final long   BUDGET_MB     = 1L;
-  private static final long   LOOP_BUDGET   = 8L;
+  private static final long   LOOP_BUDGET   = 16L;
   private static final String LIMIT_SETTING = GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey();
 
   @Override
@@ -87,8 +87,11 @@ class UpdateResultHeapLimitTest extends TestHelper {
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, -1L);
 
     database.transaction(() -> {
+      // The records the transaction updated stay reserved until it ends, what the answer held goes back when it is closed
+      database.command("sql", "UPDATE P SET seen = true").close();
+      final long heldByTransaction = QueryHeapBudget.getReservedBytes();
       final ResultSet rs = database.command("sql", "UPDATE P SET seen = true RETURN AFTER");
-      assertThat(QueryHeapBudget.getReservedBytes()).isGreaterThan(0L);
+      assertThat(QueryHeapBudget.getReservedBytes()).isGreaterThan(heldByTransaction);
       long rows = 0;
       while (rs.hasNext()) {
         rs.next();
@@ -96,8 +99,9 @@ class UpdateResultHeapLimitTest extends TestHelper {
       }
       assertThat(rows).isEqualTo(BIG_ROWS);
       rs.close();
-      assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+      assertThat(QueryHeapBudget.getReservedBytes()).isEqualTo(heldByTransaction);
     });
+    assertThat(QueryHeapBudget.getReservedBytes()).isZero();
   }
 
   @Test
@@ -106,7 +110,8 @@ class UpdateResultHeapLimitTest extends TestHelper {
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, -1L);
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(BUDGET_MB);
 
-    assertThatThrownBy(() -> drain("sql", "UPDATE P SET seen = true RETURN AFTER")).isInstanceOf(HeapLimitExceededException.class)
+    assertThatThrownBy(() -> drain("sql", "UPDATE P SET seen = true RETURN AFTER"))
+        .isInstanceOf(HeapLimitExceededException.class)
         .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey());
     assertThat(QueryHeapBudget.getReservedBytes()).isZero();
     assertThat(countOfSeen()).isZero();

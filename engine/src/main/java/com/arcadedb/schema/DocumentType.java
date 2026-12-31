@@ -177,13 +177,28 @@ public interface DocumentType {
    * ({@code "custom.<key>"} for a custom value), and the next attribute is applied whatever the handler does unless it throws.
    * The schema loader uses this to restore every attribute it can rather than abandon the rest of the schema on the first one it
    * cannot (issue #11301). A refusal to create the property itself is thrown.
+   * <p>
+   * The custom values are one step: all of them are checked, each refused one handed to {@code onRefusedAttribute}, before the
+   * accepted ones are set together ({@link LocalProperty#setCustomValues}, issue #14831). A handler therefore sees the property
+   * without any of the custom values of {@code prop}, and one that throws leaves the property without them. A refusal of the whole
+   * step (the schema permission, the schema frame) is handed to it once per custom value, as {@code "custom.<key>"}.
    */
   default Property createProperty(final String propName, final JSONObject prop,
       final BiConsumer<String, RuntimeException> onRefusedAttribute) {
+    return createProperty(propName, prop, onRefusedAttribute, Property::setDefaultValue);
+  }
+
+  /**
+   * As {@link #createProperty(String, JSONObject, BiConsumer)}, with the default handed to {@code defaultSetter} together with the
+   * property. {@link Property#setDefaultValue} records the calling user as the creator of the default, whatever {@code prop} says: a
+   * caller that puts back a default this database already has sets it with the creator it had.
+   */
+  default Property createProperty(final String propName, final JSONObject prop,
+      final BiConsumer<String, RuntimeException> onRefusedAttribute, final BiConsumer<Property, Object> defaultSetter) {
     final Property p = createProperty(propName, prop.getString("type"));
 
     applyAttribute(prop, "of", onRefusedAttribute, () -> p.setOfType(prop.getString("of")));
-    applyAttribute(prop, "default", onRefusedAttribute, () -> p.setDefaultValue(prop.get("default")));
+    applyAttribute(prop, "default", onRefusedAttribute, () -> defaultSetter.accept(p, prop.get("default")));
     applyAttribute(prop, "readonly", onRefusedAttribute, () -> p.setReadonly(prop.getBoolean("readonly")));
     applyAttribute(prop, "mandatory", onRefusedAttribute, () -> p.setMandatory(prop.getBoolean("mandatory")));
     applyAttribute(prop, "notNull", onRefusedAttribute, () -> p.setNotNull(prop.getBoolean("notNull")));
@@ -195,12 +210,17 @@ public interface DocumentType {
     applyAttribute(prop, "regexp", onRefusedAttribute, () -> p.setRegexp(prop.getString("regexp")));
 
     if (prop.has("custom")) {
-      for (Map.Entry<String, Object> entry : prop.getJSONObject("custom").toMap().entrySet())
-        try {
-          p.setCustomValue(entry.getKey(), entry.getValue());
-        } catch (final RuntimeException e) {
-          onRefusedAttribute.accept("custom." + entry.getKey(), e);
-        }
+      final Map<String, Object> custom = prop.getJSONObject("custom").toMap();
+      // All of them in one copy of the property's map: set one by one, each copies the values before it (#14831)
+      if (p instanceof LocalProperty local)
+        local.setCustomValues(custom, (key, e) -> onRefusedAttribute.accept("custom." + key, e));
+      else
+        for (final Map.Entry<String, Object> entry : custom.entrySet())
+          try {
+            p.setCustomValue(entry.getKey(), entry.getValue());
+          } catch (final RuntimeException e) {
+            onRefusedAttribute.accept("custom." + entry.getKey(), e);
+          }
     }
 
     return p;

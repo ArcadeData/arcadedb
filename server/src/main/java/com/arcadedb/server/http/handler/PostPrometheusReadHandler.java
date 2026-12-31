@@ -23,9 +23,12 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.TagFilter;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
+import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
 import com.arcadedb.engine.timeseries.promql.PromQLEvaluator;
 import com.arcadedb.engine.timeseries.promql.PromQLEvaluator.RowMatchers;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -49,12 +52,13 @@ import io.undertow.util.HttpString;
 import org.xerial.snappy.Snappy;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.logging.Level;
 
 /**
  * HTTP handler for Prometheus remote_read protocol.
@@ -76,7 +80,9 @@ import java.util.Map;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
-  private static final String METRIC_NAME_LABEL = "__name__";
+  private static final String     METRIC_NAME_LABEL = "__name__";
+  /** Says that the {@code resultSetLimit} of the groups of the user cut the response. */
+  private static final HttpString TRUNCATED_HEADER  = new HttpString("X-ArcadeDB-Truncated");
 
   public PostPrometheusReadHandler(final HttpServer httpServer) {
     super(httpServer);
@@ -142,8 +148,16 @@ public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
     // The hard ceiling this endpoint never consulted (issue #7663). One budget for the WHOLE response: a
     // remote-read request carries one Query per selector and they all travel back in a single ReadResponse, so a
     // per-query ceiling would let a request with twenty selectors return twenty times the maximum.
-    final TimeSeriesHandlerUtils.RowBudget budget = new TimeSeriesHandlerUtils.RowBudget(getMaxResultRows());
+    // The resultSetLimit of the user's groups is one for the response as well, and so is their readTimeout.
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(database)) {
+      return executeQueries(exchange, database, readRequest,
+          new TimeSeriesHandlerUtils.RowBudget(getMaxResultRows(), bounds.getRowLimit()), bounds);
+    }
+  }
 
+  private ExecutionResponse executeQueries(final HttpServerExchange exchange, final DatabaseInternal database,
+      final ReadRequest readRequest, final TimeSeriesHandlerUtils.RowBudget budget, final TimeSeriesReadBounds bounds)
+      throws IOException {
     final List<QueryResult> queryResults = new ArrayList<>();
     // One evaluator for the whole request: its regex deadline is shared by every query and every row, so a crafted pattern
     // cannot be charged its timeout once per selector (issue #9803, the bound #5886 gave the PromQL endpoints)
@@ -151,7 +165,7 @@ public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
 
     try {
       for (final Query query : readRequest.getQueries())
-        queryResults.add(new QueryResult(readSeries(database, query, matcherEvaluator, budget)));
+        queryResults.add(new QueryResult(readSeries(exchange, database, query, matcherEvaluator, budget, bounds)));
     } catch (final IllegalArgumentException e) {
       // A malformed or ReDoS-shaped =~/!~ is a rejected request, not an empty answer: an empty answer is how a metric that
       // does not exist reads (issue #9803)
@@ -166,7 +180,7 @@ public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
     // Send binary response
     exchange.getResponseHeaders().put(new HttpString("Content-Type"), "application/x-protobuf");
     exchange.setStatusCode(200);
-    exchange.getResponseSender().send(ByteBuffer.wrap(compressed));
+    WriteBoundedOutputStream.send(exchange, compressed, streamingWriteTimeout());
 
     return null; // response already sent
   }
@@ -188,10 +202,12 @@ public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
    * <p>
    * The rows are visited shard by shard and put in timestamp order per series afterwards, as the evaluator's range selector
    * does. The budget is charged per row that passes the matchers, so the response is refused, never truncated, at the first
-   * row past {@code arcadedb.server.maxResultRows}, and holds at most that many rows meanwhile (issue #7663).
+   * row past {@code arcadedb.server.maxResultRows}, and holds at most that many rows meanwhile (issue #7663). Where the
+   * {@code resultSetLimit} of the user's groups is tighter, the response carries the oldest rows of each metric up to it instead,
+   * and the {@link #TRUNCATED_HEADER} header.
    */
-  private List<TimeSeries> readSeries(final DatabaseInternal database, final Query query, final PromQLEvaluator matcherEvaluator,
-      final TimeSeriesHandlerUtils.RowBudget budget) throws IOException {
+  private List<TimeSeries> readSeries(final HttpServerExchange exchange, final DatabaseInternal database, final Query query,
+      final PromQLEvaluator matcherEvaluator, final TimeSeriesHandlerUtils.RowBudget budget, final TimeSeriesReadBounds bounds) throws IOException {
     final List<PromQLExpr.LabelMatcher> matchers = toEngineMatchers(query.getMatchers());
     final List<TimeSeries> seriesList = new ArrayList<>();
 
@@ -214,20 +230,56 @@ public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
       final RowMatchers rowMatchers = matcherEvaluator.rowMatchers(matchers, columns);
       final Map<String, List<Object[]>> grouped = new LinkedHashMap<>();
       final boolean[] overBudget = { false };
+      final TimeSeriesReadBounds.Account held = bounds.open();
+      // The rows come shard by shard, so the oldest ones are known once all of them were seen: the newest of those held is on top
+      final PriorityQueue<Object[]> oldest = budget.groupDecides() ?
+          new PriorityQueue<>(Comparator.comparingLong((Object[] row) -> (long) row[0]).reversed()) :
+          null;
+      final long limit = oldest != null ? budget.remainingOfGroup() : 0L;
+      final boolean[] truncated = { false };
       engine.forEachRow(query.getStartTimestampMs(), query.getEndTimestampMs(), null, tagFilter, null, row -> {
         if (!matcherEvaluator.matchesRow(row, rowMatchers))
           return true;
+        if (oldest != null) {
+          if (oldest.size() < limit) {
+            held.add(row);
+            oldest.add(row);
+            return true;
+          }
+          truncated[0] = true;
+          if (limit == 0)
+            return false;
+          if ((long) row[0] < (long) oldest.peek()[0]) {
+            held.replace(oldest.peek(), row);
+            oldest.poll();
+            oldest.add(row);
+          }
+          return true;
+        }
         // Refused rather than truncated: Prometheus has no way to represent a partial remote-read response, so a silently cut
         // one is indistinguishable from a gap in the data (issue #5719's rule, applied here)
         if (!budget.charge(1)) {
           overBudget[0] = true;
           return false;
         }
+        held.add(row);
         grouped.computeIfAbsent(buildLabelKey(columns, row), k -> new ArrayList<>()).add(row);
         return true;
-      });
+      }, bounds);
       if (overBudget[0])
         throw resultSetTooLarge(budget.ceiling());
+      if (oldest != null) {
+        budget.take(oldest.size());
+        for (final Object[] row : oldest)
+          grouped.computeIfAbsent(buildLabelKey(columns, row), k -> new ArrayList<>()).add(row);
+      }
+      if (truncated[0]) {
+        // The remote-read message has no member that could say it: the client is told in a header, and the operator in the log
+        exchange.getResponseHeaders().put(TRUNCATED_HEADER, "true");
+        LogManager.instance().log(this, Level.WARNING,
+            "Remote read of metric '%s' returned more samples than the resultSetLimit of the groups of the user: the response has been "
+                + "truncated to it", metricName);
+      }
 
       final int valueRowIndex = findFieldRowIndex(columns, "value");
       final List<TimeSeries> metricSeries = new ArrayList<>(grouped.size());

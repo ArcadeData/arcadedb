@@ -83,6 +83,10 @@ public class RoundFunction implements StatelessFunction {
     if (number == null || nullMode)
       return null;
 
+    // An explicit null precision propagates whatever the value is, a NaN or an infinity included (issue #15010)
+    if (args.length > 1 && precisionArg == null)
+      return null;
+
     final double value = number.doubleValue();
 
     if (Double.isNaN(value) || Double.isInfinite(value))
@@ -93,9 +97,6 @@ public class RoundFunction implements StatelessFunction {
       return roundToNearestInteger(value);
 
     // round(value, precision) or round(value, precision, mode)
-    if (precisionArg == null)
-      return null;
-
     // Issue #10850: a whole number in the int range BigDecimal's scale takes - intValue() read 2.9 as 2 and wrapped
     // 4294967298 to 2
     final int precision = CypherFunctionHelper.requireWholeIntArgument(precisionArg, "round", "precision");

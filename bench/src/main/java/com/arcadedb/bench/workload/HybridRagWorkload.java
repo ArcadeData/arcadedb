@@ -571,7 +571,7 @@ public class HybridRagWorkload implements Workload {
           || RemoteClients.count(db, SQL, "SELECT count(*) AS n FROM Related") != (long) dataset.entities() * RELATED)
         return false;
       for (final String index : INDEXES)
-        try (final ResultSet rs = db.query(SQL, "SELECT FROM schema:indexes WHERE name = '" + index + "'")) {
+        try (final ResultSet rs = db.query(SQL, "SELECT FROM schema:indexes WHERE name = '" + index + "' AND pendingRebuild IS NULL")) {
           if (!rs.hasNext())
             return false;
         }

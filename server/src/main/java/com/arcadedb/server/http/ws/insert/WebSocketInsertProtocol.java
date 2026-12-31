@@ -29,11 +29,13 @@ import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ErrorConcealment;
+import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.http.ws.WebSocketEventBus;
 import com.arcadedb.server.http.ws.WebSocketFrameSender;
 import com.arcadedb.server.security.ServerSecurityException;
@@ -156,6 +158,14 @@ public class WebSocketInsertProtocol {
    * and must stay free to read the next frame.
    */
   public void dispatch(final WebSocketChannel channel, final String action, final JSONObject message) {
+    dispatch(channel, action, message, null);
+  }
+
+  /**
+   * As {@link #dispatch(WebSocketChannel, String, JSONObject)}, for a frame that holds a heap reservation, which is given back
+   * once the frame is applied or refused.
+   */
+  public void dispatch(final WebSocketChannel channel, final String action, final JSONObject message, final QueryHeapTracker heap) {
     final UUID channelId = (UUID) channel.getAttribute(WebSocketEventBus.CHANNEL_ID);
 
     registerCloseHook(channel, channelId);
@@ -167,7 +177,16 @@ public class WebSocketInsertProtocol {
     if (start)
       pendingStarts(channel).incrementAndGet();
 
-    if (!frameQueue(channel).submit(() -> execute(channel, channelId, action, message))) {
+    final Runnable apply = heap == null ? () -> execute(channel, channelId, action, message) : () -> {
+      try {
+        execute(channel, channelId, action, message);
+      } finally {
+        heap.close();
+      }
+    };
+    if (!frameQueue(channel).submit(apply)) {
+      if (heap != null)
+        heap.close();
       // Refused for a full queue: the frame will never reach a worker, so its grant is released here instead.
       if (start)
         pendingStarts(channel).decrementAndGet();
@@ -366,9 +385,7 @@ public class WebSocketInsertProtocol {
       if (notTheLeader)
         label = "Not the leader";
       else if (committed != null)
-        label = committed.getClass() == TransactionCommittedRemotelyException.class ?
-            "Transaction committed cluster-wide but the local apply failed - do not retry" :
-            "Transaction committed cluster-wide - do not retry";
+        label = AbstractServerHttpHandler.committedLabel(committed);
       else
         label = retryable != null ? "Retry later" : "Internal error";
       final JSONObject answer = error(label,

@@ -62,8 +62,15 @@ class ValidationExceptionKindCensusTest {
           "a TIMESERIES column constraint: TimeSeriesColumnConstraints answers its reason as one sentence for every constraint"),
       Map.entry("database/DocumentIndexer#checkPartitionKeyUnchanged",
           "a change of the partition key of a partitioned type (issue #12961): the bucket selection fixes it, no constraint is declared on the property"),
+      Map.entry("index/lsm/LSMTreeIndexAbstract#writeEntrySingleValue",
+          "an index key too big for one index page (issue #14927): a limit of the index page size, no constraint declared"),
+      Map.entry("index/lsm/LSMTreeIndexAbstract#writeEntryMultipleValues",
+          "an index key too big for one index page (issue #14927): a limit of the index page size, no constraint declared"),
       Map.entry("serializer/BinarySerializer#checkLinkTarget",
           "a record linking itself before it has a position (issue #11850): a limit of record creation, no constraint declared"),
+      Map.entry("mongo/MongoKeys$TypeKeys#apply",
+          "a record whose unique index on two fields would key two parallel arrays (issue #12592): it has no key to write, as mongod "
+              + "refuses to index it, and no constraint is declared on either property"),
       Map.entry("remote/RemoteExceptionRebuilder#<clinit>",
           "the table of names rebuilt from a message alone; both drivers rebuild a ValidationException with its kind ahead of it")));
 

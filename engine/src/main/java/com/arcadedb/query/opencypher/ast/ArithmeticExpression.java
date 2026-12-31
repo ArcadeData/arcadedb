@@ -28,6 +28,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.temporal.*;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 
@@ -126,7 +127,7 @@ public class ArithmeticExpression implements Expression {
 
   @Override
   public Object evaluate(final Result result, final CommandContext context) {
-    return apply(operator, left.evaluate(result, context), right.evaluate(result, context));
+    return apply(operator, left.evaluate(result, context), right.evaluate(result, context), context);
   }
 
   /**
@@ -148,19 +149,30 @@ public class ArithmeticExpression implements Expression {
    * @return the result of the operation, or {@code null} when either operand is {@code null}
    */
   public static Object apply(final Operator operator, final Object leftValue, final Object rightValue) {
+    return apply(operator, leftValue, rightValue, null);
+  }
+
+  /**
+   * {@link #apply(Operator, Object, Object)} for a running query, whose heap limits the text or list built is held to.
+   */
+  public static Object apply(final Operator operator, final Object leftValue, final Object rightValue,
+      final CommandContext context) {
     // Handle null values
     if (leftValue == null || rightValue == null)
       return null;
 
     // GQL / Cypher 25 concatenation operator || (strict typing, no implicit coercion, issue #5298).
     if (operator == Operator.CONCAT)
-      return concatenate(leftValue, rightValue);
+      return concatenate(leftValue, rightValue, context);
 
     // List concatenation/append for + operator (must be checked before string concatenation).
     // Coerce List/Collection/array (incl. primitive arrays from numeric-array parameters, issue #4284) to a List.
     if (operator == Operator.ADD) {
       final List<Object> leftList = MultiValue.getMultiValueAsList(leftValue);
       final List<Object> rightList = MultiValue.getMultiValueAsList(rightValue);
+      if (leftList != null || rightList != null)
+        ExpressionHeapLimit.checkElements(context, "list concatenation",
+            (leftList != null ? (long) leftList.size() : 1L) + (rightList != null ? rightList.size() : 1));
       if (leftList != null && rightList != null) {
         final List<Object> combined = new ArrayList<>(leftList);
         combined.addAll(rightList);
@@ -184,7 +196,10 @@ public class ArithmeticExpression implements Expression {
       final String refusedType = notConcatenableTypeName(leftValue instanceof String ? rightValue : leftValue);
       if (refusedType != null)
         throw new TypeMismatchException("Type mismatch: expected Float, Integer, String or List<T> but was " + refusedType);
-      return concatenationText(leftValue) + concatenationText(rightValue);
+      final String leftText = concatenationText(leftValue);
+      final String rightText = concatenationText(rightValue);
+      ExpressionHeapLimit.checkText(context, "string concatenation", (long) leftText.length() + rightText.length());
+      return leftText + rightText;
     }
 
     // Numeric operations. Temporal arithmetic - date/time ± duration, duration ± duration, duration * number -
@@ -315,16 +330,23 @@ public class ArithmeticExpression implements Expression {
    * while {@code ||} cannot - that too is a type error, matching Neo4j.
    */
   public static Object concatenate(final Object leftValue, final Object rightValue) {
+    return concatenate(leftValue, rightValue, null);
+  }
+
+  private static Object concatenate(final Object leftValue, final Object rightValue, final CommandContext context) {
     final List<Object> leftList = MultiValue.getMultiValueAsList(leftValue);
     final List<Object> rightList = MultiValue.getMultiValueAsList(rightValue);
     if (leftList != null && rightList != null) {
+      ExpressionHeapLimit.checkElements(context, "list concatenation", (long) leftList.size() + rightList.size());
       final List<Object> combined = new ArrayList<>(leftList);
       combined.addAll(rightList);
       return combined;
     }
 
-    if (leftValue instanceof String && rightValue instanceof String)
-      return (String) leftValue + rightValue;
+    if (leftValue instanceof String leftText && rightValue instanceof String rightText) {
+      ExpressionHeapLimit.checkText(context, "string concatenation", (long) leftText.length() + rightText.length());
+      return leftText + rightText;
+    }
 
     throw new CommandSemanticException(
         "Type mismatch: both operands of the '||' concatenation operator must be STRING or both must be LIST, but got "

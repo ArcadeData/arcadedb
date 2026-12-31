@@ -363,6 +363,22 @@ class CypherInRowWorkBoundsTest {
     assertThat(row.<List<Object>>getProperty("d")).containsExactly(1L, 2L, 3L, 4L, 6L, 7L, 8L, 9L, 10L);
   }
 
+  // ---- the fused count of the end vertices of one walk (#15730) ----
+
+  @Test
+  void aFusedDistinctCountStopsWhileItTestsTheEndsOfOneWalk() {
+    final String shape = "MATCH (h:Hub {id: 1})-[:HAS*1..1]->(b) WHERE rowbounds.probe(b.k) %s 0 RETURN count(DISTINCT b) AS c";
+    final Counter counter = registerCountingProbe();
+    // under another name, as the plan cached for a text keeps the probe it was planned with
+    final String profiled = "PROFILE " + String.format(shape, ">=").replace(" AS c", " AS profiled");
+    assertThat(database.query("opencypher", profiled).getExecutionPlan().orElseThrow().prettyPrint(0, 2))
+        .contains("DISTINCT ENDPOINT COUNT");
+    assertThat(counter.calls.get()).isEqualTo(ELEMENTS);
+    // every end accepted, then every end refused
+    assertStopsInsideTheRow(String.format(shape, ">="));
+    assertStopsInsideTheRow(String.format(shape, "<"));
+  }
+
   // ---- helpers ----
 
   /** What a run did: the failure it ended with (null when it ended in a result) and the work done after the stop. */

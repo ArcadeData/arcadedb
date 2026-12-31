@@ -38,8 +38,8 @@ class LSMVectorIndexMetrics {
   private final AtomicLong graphRebuildCount = new AtomicLong(0);
   private final AtomicLong compactionCount = new AtomicLong(0);
   // Queries the graph search could not fill, which then walked every ordinal. A full scan per query is the most
-  // expensive thing this index does, and until now it was only a log line (issue #5558). Counts the plain k-NN path
-  // only, which is the only one with a fallback to count: the grouped and PQ paths deliberately have none.
+  // expensive thing this index does, and until now it was only a log line (issue #5558). The PQ path counts its completion here
+  // too (issue #14506), and so does a grouped walk that ran dry and left rows of the graph out (issue #15910).
   private final AtomicLong bruteForceScans = new AtomicLong(0);
   // Queries answered by the pre-filter plan (issue #6502, extended to the groupBy and PQ-approximate paths by issue
   // #6514): the RID allow-list was narrow enough that scoring it directly was chosen up front, in place of the HNSW
@@ -67,10 +67,8 @@ class LSMVectorIndexMetrics {
   // Grouped searches that came back with fewer than `limit` distinct groups because the reachable graph (or the
   // allow-list, on the pre-filter plan) ran out on its own - not because a fixed candidate budget cut the walk short.
   // Raising efSearch cannot help here: there is nothing further to find. A steady, non-zero rate is expected and
-  // requires no action when the groupBy cardinality is genuinely below `limit`. It is also the signal issue #6559
-  // item 4 asked for: a grouped query that comes up short for a reason other than "the cap is doing its job" - e.g. a
-  // degraded graph after a corrupted rebuild (issue #3722) - shows up here rather than nowhere at all, since a
-  // grouped search deliberately skips the brute-force fallback the plain k-NN path uses to self-heal from that case.
+  // requires no action when the groupBy cardinality is genuinely below `limit`. A degraded graph that leaves rows out of the
+  // walk (issue #3722) shows up in bruteForceScans, since the grouped search then scores those rows itself (issue #15910).
   private final AtomicLong groupedSearchesGroupsUnavailable = new AtomicLong(0);
   // Grouped searches that merged at least one row out of the delta buffer into their answer (issue #6501). Before
   // that issue the grouped path skipped the buffer outright, so a groupBy query silently answered from the corpus as

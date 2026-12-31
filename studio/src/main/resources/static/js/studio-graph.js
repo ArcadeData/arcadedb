@@ -77,6 +77,15 @@ var globalGraphSettings = {
   types: {},
 };
 
+// renderGraph() reloads the saved styles over globalGraphSettings, so imported settings have to be saved first or the
+// attributes saved earlier win over the imported ones.
+function applyImportedGraphSettings(settings) {
+  if (settings.types == null) settings.types = {};
+  globalGraphSettings = settings;
+  saveGraphTypeStyles();
+  saveGraphGlobalSettings();
+}
+
 function importGraph(format) {
   var html = "<center><h5>Copy below the " + format.toUpperCase() + " of the graph to import or upload a file</h5>";
   html += "<input id='uploadFile' type='file' accept='.json, .txt, .js' />";
@@ -92,7 +101,7 @@ function importGraph(format) {
         globalResultset = JSON.parse($("#importContent").val());
 
         if (globalResultset.settings) {
-          globalGraphSettings = globalResultset.settings;
+          applyImportedGraphSettings(globalResultset.settings);
           delete globalResultset.settings;
         }
 
@@ -146,7 +155,7 @@ function exportGraph(format) {
       break;
 
     case "json":
-      var json = JSON.parse(JSON.stringify(globalResultset));
+      var json = studioParseJson(JSON.stringify(globalResultset));
       json.records = [];
       json.settings = globalGraphSettings;
       var jsonBlob = new Blob([JSON.stringify(json)], { type: "application/javascript;charset=utf-8" });
@@ -286,7 +295,7 @@ function importSettings() {
 
   $("#importSettings").on("click", function () {
     let imported = JSON.parse($("#importContent").val());
-    globalGraphSettings = imported;
+    applyImportedGraphSettings(imported);
     renderGraph();
     $("#popup").modal("hide");
   });
@@ -357,7 +366,7 @@ function exportSettings() {
   $("#popup").on("shown.bs.modal", function () {
     $("#exportContent").focus();
   });
-  $("#popup").modal();
+  $("#popup").modal("show");
 }
 
 function updateGraphStatus(warning) {

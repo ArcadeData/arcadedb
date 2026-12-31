@@ -19,6 +19,8 @@
 package com.arcadedb.server.gremlin;
 
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.security.ServerSecurityUser;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -42,6 +44,7 @@ class Issue9962GremlinRequestClientTest {
   @AfterEach
   void clear() {
     GremlinAuthContext.setClient(null);
+    GremlinAuthContext.clear();
   }
 
   @Test
@@ -63,6 +66,25 @@ class Issue9962GremlinRequestClientTest {
 
     assertThat(seen).containsExactly(CLIENT);
     assertThat(GremlinAuthContext.getClient()).as("a reused Netty thread must not keep it for the next channel").isNull();
+  }
+
+  @Test
+  void aReadLeavesNoUserToTheNextOneOnTheThread() throws Exception {
+    final ServerSecurityUser user = new ServerSecurityUser(null, new JSONObject().put("name", "albert"));
+    final List<ServerSecurityUser> seen = new ArrayList<>();
+
+    // The authorizer publishes the user upstream of the read that submits the evaluation
+    GremlinAuthContext.set(user);
+    GremlinAuthContext.publishing(CLIENT, () -> seen.add(GremlinAuthContext.get()));
+
+    assertThat(seen).containsExactly(user);
+    assertThat(GremlinAuthContext.get()).as("cleared once the read is over").isNull();
+
+    GremlinAuthContext.set(user);
+    assertThatThrownBy(() -> GremlinAuthContext.publishing(CLIENT, () -> {
+      throw new IllegalStateException("evaluation could not be submitted");
+    })).hasMessage("evaluation could not be submitted");
+    assertThat(GremlinAuthContext.get()).as("cleared when the read fails too").isNull();
   }
 
   @Test

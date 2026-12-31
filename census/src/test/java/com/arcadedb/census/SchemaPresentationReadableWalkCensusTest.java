@@ -65,6 +65,8 @@ class SchemaPresentationReadableWalkCensusTest {
   private static final String GRAPH_INTERNAL    = "graph engine: resolves the edge or vertex types its own walk covers, answers no caller";
   private static final String GAV_INTERNAL      = "graph analytical view: resolves the types the view covers to build and maintain it, answers no caller";
   private static final String PLANNER           = "query planning or execution: resolves the types a pattern can match and reads their records through the per-bucket gate";
+  private static final String PATTERN_CHECK     =
+      "the permission check of a pattern predicate: refuses a user who may not read a type the pattern walks, describes no type (issue #15730)";
   private static final String MAINTENANCE       = "a maintenance walk over every type (check, compare, repair, validation): an administrative operation, not a listing";
   private static final String CLIENT            = "a client: the listing it walks is the one the server answered it, or an embedded database it owns";
   private static final String IMPORT_EXPORT     = "an import or an export: writes or reads the records through the per-bucket gate";
@@ -77,7 +79,10 @@ class SchemaPresentationReadableWalkCensusTest {
       // THE READABLE WALK ITSELF
       Map.entry("security/SecurityHelper#readableTypes", "the readable walk itself: every type, filtered for the bound user"),
       Map.entry("security/SecurityHelper#canReadEveryType", "answers a yes/no on the grants of the user: describes no type"),
+      Map.entry("security/SecurityHelper#canReadEveryVertexType", "answers a yes/no on the grants of the user: describes no type"),
+      Map.entry("security/SecurityHelper#checkCreateOnAnyGraphType", "answers a yes/no on the grants of the user: describes no type"),
       Map.entry("server/security/ServerSecurityDatabaseUser#withFileAccess", "derives the per-type permissions themselves"),
+      Map.entry("database/GlobalVariableStore#requireWriteGrant", "answers a yes/no on the grants of the user: describes no type"),
       // SCHEMA
       Map.entry("schema/Schema#hasUnidirectionalEdgeTypes", "answers a yes/no for the engine's own edge handling"),
       Map.entry("schema/MultiTypeIndexes#entries", SCHEMA_INTERNAL),
@@ -86,6 +91,8 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("schema/LocalSchema#getTypeNameDependants",
           "collects the properties declared OF a type for the DROP TYPE guard and the rename carry: a schema write, asked by a "
               + "user granted UPDATE_SCHEMA (issue #11305)"),
+      Map.entry("schema/LocalSchema#getPropertyNamesMissingFromDictionary",
+          "the recovery at open: collects the declared names the dictionary lost, for the warning it logs, answers no caller (issue #16334)"),
       Map.entry("engine/Dictionary#updateName", "renames a dictionary entry in every type that uses it: a schema write"),
       Map.entry("engine/UnreferencedFiles#collectClaimedFileIds", "collects the files a type claims, to tell the unreferenced ones apart"),
       Map.entry("engine/timeseries/TimeSeriesShardOrder#typesOf", "orders the time series types for the engine's own locking"),
@@ -96,6 +103,8 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("schema/LocalEdgeType#findLightweightEdge",
           "DDL: looks for the lightweight edges an ALTER TYPE ... lightweight = false or unique = true would strand or duplicate (issue #12248)"),
       // MAINTENANCE
+      Map.entry("database/LocalDatabase#getExternalBucketFilesOutsideDatabase",
+          "the drop: collects the files of the external buckets to delete with the database, describes no type (issue #16272)"),
       Map.entry("database/DatabaseComparator#compareTypes", MAINTENANCE),
       Map.entry("database/DatabaseComparatorErrorsReporter#compareTypes", MAINTENANCE),
       Map.entry("database/DocumentValidator#findUnsatisfiableDateRegexps", MAINTENANCE),
@@ -106,6 +115,7 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("graph/GraphDatabaseChecker#collectEdgeSegmentBucketIds", MAINTENANCE),
       Map.entry("graph/GraphDatabaseChecker#collectEdgesToReconnect", MAINTENANCE),
       Map.entry("graph/GraphDatabaseChecker#reclaimOrphanedEdgeSegments", MAINTENANCE),
+      Map.entry("graph/LinkedEdgesCheck#findEdgesInto", MAINTENANCE),
       Map.entry("query/opencypher/procedures/db/DbMigrateLegacyTemporals#execute", "a maintenance write, through the per-bucket gate"),
       // GRAPH ENGINE
       Map.entry("graph/GraphEngine#forEachLightEdgeFarCopy", GRAPH_INTERNAL),
@@ -131,8 +141,14 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("graph/olap/GraphAnalyticalView#registerChangeListeners", GAV_INTERNAL),
       Map.entry("graph/olap/GraphAnalyticalView#unlistedVertexBuckets", GAV_INTERNAL),
       // QUERY PLANNING AND EXECUTION
+      Map.entry("query/opencypher/Labels#areTypesDisjoint",
+          "query planning: answers whether a record can be of two types, to choose the relationships a plan tells apart; describes no "
+              + "type to the caller (issue #15731)"),
       Map.entry("query/opencypher/Labels#matchingVertexTypes", PLANNER),
-      Map.entry("query/opencypher/executor/HopEdgeTrackingAnalyzer#labelsAreTypeDisjoint", PLANNER),
+      Map.entry("query/opencypher/ast/PatternPredicateExpression#checkScanOfTheFirstNodeReadable", PATTERN_CHECK),
+      Map.entry("query/opencypher/ast/PatternPredicateExpression#checkTypesReadable", PATTERN_CHECK),
+      Map.entry("query/opencypher/ast/PatternPredicateExpression#checkUntypedRelationshipsReadable", PATTERN_CHECK),
+      Map.entry("query/opencypher/ast/PatternPredicateExpression#readsEveryEdgeType", PATTERN_CHECK),
       Map.entry("query/opencypher/executor/IdSeekValues#relationshipsHaveRecords",
           "query planning: answers whether any edge type holds lightweight edges, which a RID cannot fetch, to choose the id seek "
               + "or the walk; describes no type to the caller (issue #12134)"),
@@ -141,6 +157,9 @@ class SchemaPresentationReadableWalkCensusTest {
           "query planning: sums the vertices of every vertex type into a cost estimate that picks a plan, answers no caller "
               + "(issue #11874)"),
       Map.entry("query/opencypher/executor/operators/GAVEdgeRef#trackedEdgeTypes", PLANNER),
+      Map.entry("query/opencypher/executor/operators/MultiTypeNodeSeek#countVertices",
+          "query execution: counts every vertex type through countType, which refuses a denied type, to weigh a computed IN list "
+              + "against the scan (issue #15730): a count that picks a lookup, answers no caller"),
       Map.entry("query/opencypher/executor/steps/MatchNodeStep#countOfLabels",
           "query planning: sums the vertices of the labels, or of every vertex type for a node with none, into the number of records "
               + "the scan reads, to weigh an index seek of a computed IN list against it (issue #13966): a count that picks a plan, "
@@ -148,7 +167,14 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/opencypher/executor/steps/PairHashJoinOp#executeOLTP", PLANNER),
       Map.entry("query/opencypher/executor/steps/PartitionedTriangleOp#executeOLTP", PLANNER),
       Map.entry("query/opencypher/executor/steps/TypeCountStep#countAllVertices", "counts each type through countType, which refuses a denied type"),
-      Map.entry("query/opencypher/optimizer/statistics/StatisticsProvider#calculateAverageDegree", PLANNER),
+      Map.entry("query/opencypher/optimizer/CypherOptimizer#mayWalkAUnidirectionalEdge",
+          "query planning: answers whether any edge type is unidirectional, to choose the node a pattern starts from; describes no "
+              + "type to the caller (issue #15730)"),
+      Map.entry("query/opencypher/optimizer/statistics/StatisticsProvider#coverOfVertexTypes",
+          "query planning: weighs the indexes that answer a lookup over the vertex types a node pattern's labels select, counting "
+              + "only the types the user may read (issues #15730, #15778)"),
+      Map.entry("query/opencypher/optimizer/statistics/StatisticsProvider#getReadableVertexCardinality",
+          "query planning: sums the vertices of the types the user may read into a cost estimate (issue #15730)"),
       Map.entry("query/sql/executor/FetchFromLightweightEdgeTypeStep#init", PLANNER),
       Map.entry("query/sql/executor/MatchExecutionPlanner#createRootPlan",
           "the untyped MATCH root scans every vertex bucket through the per-bucket gate, which refuses a denied type as MATCH (n) does"),
@@ -160,6 +186,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("gremlin/LightweightEdges#exist", GRAPH_INTERNAL),
       Map.entry("gremlin/LightweightEdges#lightweightTypeNames", GRAPH_INTERNAL),
       // IMPORT / EXPORT / CLIENTS
+      Map.entry("gremlin/integration/importer/format/GraphSONImporterFormat#typeNames",
+          "an import: collects the names of the types the target had before it, to tell an embedded document of a known type from a "
+              + "plain map (issue #14830): describes no type to the caller"),
       Map.entry("integration/exporter/format/JsonlExporterFormat#exportDatabase", IMPORT_EXPORT),
       Map.entry("integration/importer/format/AbstractImporterFormat#countRecordsOfKind", IMPORT_EXPORT),
       Map.entry("integration/importer/format/CSVImporterFormat#findVertexByKey", IMPORT_EXPORT),

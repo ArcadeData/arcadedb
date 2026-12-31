@@ -20,10 +20,12 @@ package com.arcadedb.mcp.tools;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.mcp.MCPConfiguration;
+import com.arcadedb.mcp.MCPDispatcher;
 import com.arcadedb.mcp.MCPRefusalException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.query.search.HybridSearch;
 import com.arcadedb.query.search.VectorLeg;
@@ -149,8 +151,19 @@ public class HybridSearchTool {
     return HybridSearch.legLimit(k);
   }
 
+  /** Charges the answer only while it is built: for a caller that does not keep it accounted while it is sent. */
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
+    try (final ResponseHeap heap = new ResponseHeap(MCPDispatcher.HEAP_OPERATION)) {
+      return execute(server, user, args, config, heap);
+    }
+  }
+
+  /**
+   * @param heap what the answer is charged to while it is built, until the caller has sent it
+   */
+  public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
+      final MCPConfiguration config, final ResponseHeap heap) {
     if (!config.isAllowReads())
       throw new MCPRefusalException("Read operations are not allowed by MCP configuration");
 
@@ -168,6 +181,6 @@ public class HybridSearchTool {
     // raises that refusal only, which names no schema object; every other refusal of the search stays the engine's (issue #15496)
     MCPToolUtils.validateArguments(() -> VectorLeg.validateQueryAgainstIndex(database, args, "vectorIndexName"));
 
-    return HybridSearch.search(database, args);
+    return HybridSearch.search(database, args, heap.encodingBudget(database));
   }
 }

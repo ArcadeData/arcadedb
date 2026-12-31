@@ -336,6 +336,11 @@ public class BinaryCondition extends BooleanExpression {
         && right.isCheapOperand();
   }
 
+  @Override
+  public boolean keepsNoReferenceToTheRow() {
+    return left != null && right != null && left.isCheapOperand() && right.isCheapOperand();
+  }
+
   /**
    * A bare call of a function that sets {@code $score} on either side sets it, as evaluating the condition runs both sides:
    * the full-text searches, and the more-like-this functions that answer from no index (issue #11773).

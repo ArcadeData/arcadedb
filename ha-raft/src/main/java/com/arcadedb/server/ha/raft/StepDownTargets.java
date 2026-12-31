@@ -162,6 +162,23 @@ final class StepDownTargets {
   }
 
   /**
+   * Whether some follower of {@code followerStates} has not acknowledged an append of this leader yet (issue #15802): its
+   * match index is unknown or still the -1 Ratis starts every follower at on a new leader. {@link #handoffReachablePeerIds}
+   * drops such a peer, rightly, but right after the election it is only a peer whose first answer is on its way. An empty
+   * list says the same: this leader has not published its followers yet. A follower that answered and went silent since is
+   * not counted, waiting would not bring it back.
+   */
+  static boolean isAnyFollowerYetToAnswer(final List<Map<String, Object>> followerStates) {
+    for (final Map<String, Object> entry : followerStates) {
+      final RaftClusterStatusExporter.FollowerReplicationState state = RaftClusterStatusExporter.FollowerReplicationState.of(
+          entry);
+      if (!state.matchIndexKnown || state.matchIndex < 0)
+        return true;
+    }
+    return followerStates.isEmpty();
+  }
+
+  /**
    * The window of {@link #handoffReachablePeerIds}: the minimum election timeout, the interval within which a follower
    * that stopped hearing from this leader would already have started an election, capped at the peer-unreachable
    * threshold when that is enabled and shorter.

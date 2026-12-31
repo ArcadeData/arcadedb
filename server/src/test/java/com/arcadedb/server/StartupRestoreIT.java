@@ -53,6 +53,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
@@ -679,6 +680,46 @@ class StartupRestoreIT {
 
       assertReservable(target);
       assertThat(getServer(0).existsDatabase(target)).isFalse();
+    }
+
+    /** Issue #16273: the existing database used to be dropped before the archive was read. */
+    @Test
+    @Timeout(180)
+    void aStartupRestoreThatFailsLeavesTheExistingDatabase() throws Exception {
+      final String target = "kept16273";
+      databasesToDrop.add(target);
+      createDatabaseWithMarker(target);
+      final Database existing = getServer(0).getDatabaseForOperator(target);
+
+      final byte[] bytes = Files.readAllBytes(archive().toPath());
+      final File truncated = new File("./target/backups/truncated-16273.zip");
+      Files.write(truncated.toPath(), Arrays.copyOf(bytes, bytes.length / 2));
+
+      for (final File refused : new File[] { truncated, new File("./target/does-not-exist-16273.zip") }) {
+        assertThatThrownBy(() -> getServer(0).restoreDatabaseFromStartupCommand(target, "file://" + refused.getAbsolutePath(),
+            databaseDirectory() + File.separator + target)).isInstanceOf(RuntimeException.class);
+
+        assertThat(existing.isOpen()).isTrue();
+        assertThat(getServer(0).getDatabaseForOperator(target).countType("Marker7454", false)).isEqualTo(1);
+        assertReservable(target);
+      }
+      assertThat(new File(databaseDirectory()).list((dir, name) -> name.contains("restore-tmp"))).isEmpty();
+    }
+
+    /** A directory the server has no database open for is not the command's to delete. */
+    @Test
+    @Timeout(180)
+    void aStartupRestoreDoesNotReplaceADirectoryThatIsNotAnOpenDatabase() throws Exception {
+      final File directory = new File(databaseDirectory(), "unknown16273");
+      try {
+        Files.createDirectories(directory.toPath());
+        Files.writeString(directory.toPath().resolve("notes.txt"), "keep");
+        assertThatThrownBy(() -> getServer(0).restoreDatabaseFromStartupCommand(directory.getName(), localArchiveUrl(),
+            directory.getPath())).hasMessageContaining("already exists");
+        assertThat(new File(directory, "notes.txt")).exists();
+      } finally {
+        FileUtils.deleteRecursively(directory);
+      }
     }
 
     /**

@@ -23,6 +23,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionIndexContext;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.HeapEstimator;
@@ -184,7 +185,7 @@ public final class LSMTreeIndexBulkLoader implements AutoCloseable {
   public void addEntry(final LSMTreeIndex index, final Object[] rawKeys, final RID rid) {
     if (rid == null)
       throw new IndexException("Cannot bulk-index a non-persistent record in '" + indexName + "'");
-    final Object[] normalizedKeys = index.normalizeKeysForBulkBuild(rawKeys);
+    final Object[] normalizedKeys = index.normalizeKeysForBulkBuild(rawKeys, rid);
     index.getMutableIndex().checkForNulls(normalizedKeys);
     final boolean containsNull = LSMTreeIndexAbstract.isKeyNull(normalizedKeys);
     if (containsNull && index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.SKIP)
@@ -272,10 +273,10 @@ public final class LSMTreeIndexBulkLoader implements AutoCloseable {
     } catch (final InterruptedException error) {
       Thread.currentThread().interrupt();
       throw new IndexException("Sorted build for '" + indexName + "' was interrupted", error);
-    } catch (final IndexException | DuplicatedKeyException error) {
+    } catch (final IndexException | DuplicatedKeyException | ValidationException error) {
       // The typed failures keep their own message and type. DuplicatedKeyException is not an IndexException, and it is
       // the one this build exists to raise: wrapped, the key and the record holding it would be two levels down the cause
-      // chain instead of in the message the caller reads (issue #10382)
+      // chain instead of in the message the caller reads (issue #10382). ValidationException is a key too big for a page (#14927)
       throw error;
     } catch (final Exception error) {
       // The reason travels in the message too: a full spill directory is an IOException that would otherwise read as a

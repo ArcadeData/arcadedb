@@ -29,6 +29,9 @@ import com.arcadedb.engine.OwnTransaction;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.utility.IntHashSet;
@@ -53,6 +56,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.logging.Level;
 
@@ -258,6 +262,9 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
   record PartitionPlan(RID[] boundaries, int reservedWorkers) {
   }
 
+  /** How the errors of the heap limits name what a search holds. */
+  private static final String CURSOR_HEAP_OPERATION = "sparse vector query dimensions";
+
   /**
    * Queries that took the partitioned path (issue #4085). Whether a query is split depends on how
    * busy the scoring pool was at that instant, so this is the only way to tell after the fact which
@@ -339,6 +346,10 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
   // registered, merge not started), both under mutatorLock.
   private volatile Runnable mutationHookForTest;
 
+  // The ids of the segments a rebuild has written and not published yet, under mutatorLock. A refresh of this thread's own query
+  // (a callback of the rebuild) must not take them for segments of the index: the swap publishes them, and retires the others
+  private final LongHashSet stagedRebuildSegments = new LongHashSet(8);
+
   private volatile boolean closed;
 
   /**
@@ -414,6 +425,11 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     this.tierBasePostings = tierBasePostings;
     loadExistingSegments();
     discoverPostingLogs();
+  }
+
+  /** The postings a memtable holds before it is sealed, and a chunk of a rebuild. */
+  long memtableFlushThreshold() {
+    return memtableFlushThreshold;
   }
 
   /**
@@ -537,6 +553,10 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     if (queryDims.length != queryWeights.length)
       throw new IllegalArgumentException("queryDims and queryWeights must have equal length");
 
+    final SparseQueryTerms terms = queryTerms(queryDims, queryWeights);
+    final int[] dims = terms.dims();
+    final float[] weights = terms.weights();
+
     refreshSegmentsFromFileManager();
 
     final MemSnapshot mtSnapshot = captureMemtables();
@@ -546,19 +566,19 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     // ThreadPoolExecutor that this JVM has just been told it will never use, which an embedded
     // deployment that disabled the feature should not be paying for.
     if (GlobalConfiguration.SPARSE_VECTOR_SCORING_MAX_PARTITIONS.getValueAsInteger() == 1)
-      return rangeTopK(queryDims, queryWeights, k, mtSnapshot, segSnapshot, null, null, guard);
+      return rangeTopK(dims, weights, k, mtSnapshot, segSnapshot, null, null, guard);
 
     // Registered for the whole call, split or not: the split decision is made against how many
     // queries are running, and a query that stays serial still occupies its caller's thread.
     final SparseVectorScoringPool pool = SparseVectorScoringPool.getInstance();
     pool.queryStarted();
     try {
-      final PartitionPlan plan = planPartitionBoundaries(queryDims, segSnapshot);
+      final PartitionPlan plan = planPartitionBoundaries(dims, segSnapshot);
       if (plan != null) {
         partitionedQueries.incrementAndGet();
         pool.querySplit();
         try {
-          return parallelTopK(queryDims, queryWeights, k, mtSnapshot, segSnapshot, plan.boundaries(), guard);
+          return parallelTopK(dims, weights, k, mtSnapshot, segSnapshot, plan.boundaries(), guard);
         } finally {
           // Hand back exactly what the pool recorded, not what the split asked for: leaking it would
           // permanently shrink what later queries believe is free, and over-releasing would let them
@@ -567,7 +587,7 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
         }
       }
 
-      return rangeTopK(queryDims, queryWeights, k, mtSnapshot, segSnapshot, null, null, guard);
+      return rangeTopK(dims, weights, k, mtSnapshot, segSnapshot, null, null, guard);
     } finally {
       pool.queryFinished();
     }
@@ -588,16 +608,55 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
       throws IOException {
     // A range that starts on a bound already reached opens no cursor at all
     guard.check();
+    final OperationHeapLimit heap = cursorHeap(guard);
     final DimCursor[] cursors = new DimCursor[queryDims.length];
     try {
-      for (int i = 0; i < queryDims.length; i++)
-        cursors[i] = openMergedCursor(queryDims[i], mtSnapshot, segSnapshot);
+      openCursors(cursors, queryDims, mtSnapshot, segSnapshot, heap, guard);
       return BmwScorer.topK(queryDims, queryWeights, cursors, k, startInclusive, endExclusive, guard);
     } finally {
-      for (final DimCursor c : cursors)
-        if (c != null)
-          c.close();
+      closeCursors(cursors);
+      heap.release();
     }
+  }
+
+  /**
+   * The dimensions a search opens cursors for: each one once, and no more of them than
+   * {@link GlobalConfiguration#QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP} allows.
+   */
+  private SparseQueryTerms queryTerms(final int[] queryDims, final float[] queryWeights) {
+    final SparseQueryTerms terms = SparseQueryTerms.of(queryDims, queryWeights);
+    OperationHeapLimit.of(database, CURSOR_HEAP_OPERATION).check(terms.dims().length);
+    return terms;
+  }
+
+  /**
+   * What the cursors of one traversal are charged to: the heap budget of the query {@code guard} belongs to, or one of its
+   * own for a call that runs outside a command.
+   */
+  private static OperationHeapLimit cursorHeap(final WorkGuard guard) {
+    QueryHeapTracker tracker = null;
+    if (QueryHeapBudget.isEnabled()) {
+      tracker = guard.getQueryHeapTracker();
+      if (tracker == null)
+        tracker = new QueryHeapTracker();
+    }
+    return OperationHeapLimit.ofBytes(tracker, CURSOR_HEAP_OPERATION);
+  }
+
+  private void openCursors(final DimCursor[] cursors, final int[] queryDims, final MemSnapshot mtSnapshot,
+      final PaginatedSegmentReader[] segSnapshot, final OperationHeapLimit heap, final WorkGuard guard) throws IOException {
+    for (int i = 0; i < queryDims.length; i++) {
+      guard.checkPeriodically(i);
+      cursors[i] = openMergedCursor(queryDims[i], mtSnapshot, segSnapshot);
+      if (cursors[i] != null)
+        heap.charge(cursors[i].estimatedHeapBytes(params.blockSize()));
+    }
+  }
+
+  private static void closeCursors(final DimCursor[] cursors) {
+    for (final DimCursor c : cursors)
+      if (c != null)
+        c.close();
   }
 
   /** Number of {@link #topK} calls that were split into parallel RID ranges. */
@@ -921,8 +980,9 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     if (queryDims.length != queryWeights.length)
       throw new IllegalArgumentException("queryDims and queryWeights must have equal length");
 
-    return groupedSearch(queryDims, cursors -> BmwScorer.topKGrouped(queryDims, queryWeights, cursors, limit, groupSize,
-        groupKeyResolver, allowedRIDs, excludedRIDs, guard));
+    final SparseQueryTerms terms = queryTerms(queryDims, queryWeights);
+    return groupedSearch(terms.dims(), guard, cursors -> BmwScorer.topKGrouped(terms.dims(), terms.weights(), cursors, limit,
+        groupSize, groupKeyResolver, allowedRIDs, excludedRIDs, guard));
   }
 
   /**
@@ -952,7 +1012,8 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     if (queryDims.length != queryWeights.length)
       throw new IllegalArgumentException("queryDims and queryWeights must have equal length");
 
-    return groupedSearch(queryDims, cursors -> BmwScorer.topKForGroups(queryDims, queryWeights, cursors,
+    final SparseQueryTerms terms = queryTerms(queryDims, queryWeights);
+    return groupedSearch(terms.dims(), guard, cursors -> BmwScorer.topKForGroups(terms.dims(), terms.weights(), cursors,
         new BmwScorer.FixedGroups(groupKeys, groupSize, floor), groupKeyResolver, allowedRIDs, excludedRIDs, guard));
   }
 
@@ -965,7 +1026,8 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
    * Runs a grouped search against one snapshot of the memtable and segments. The search may traverse more than once
    * (issue #8002), and every traversal must read the same snapshot, so the cursors are opened from it on demand.
    */
-  private List<RidScore> groupedSearch(final int[] queryDims, final GroupedSearch search) throws IOException {
+  private List<RidScore> groupedSearch(final int[] queryDims, final WorkGuard guard, final GroupedSearch search)
+      throws IOException {
     refreshSegmentsFromFileManager();
 
     final MemSnapshot mtSnapshot = captureMemtables();
@@ -981,21 +1043,22 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     if (pool != null)
       pool.queryStarted();
 
+    final OperationHeapLimit heap = cursorHeap(guard);
     try {
       return search.run(() -> {
+        // A second traversal opens its cursors after the first closed its own
+        heap.release();
         final DimCursor[] cursors = new DimCursor[queryDims.length];
         try {
-          for (int i = 0; i < queryDims.length; i++)
-            cursors[i] = openMergedCursor(queryDims[i], mtSnapshot, segSnapshot);
+          openCursors(cursors, queryDims, mtSnapshot, segSnapshot, heap, guard);
         } catch (final IOException | RuntimeException e) {
-          for (final DimCursor c : cursors)
-            if (c != null)
-              c.close();
+          closeCursors(cursors);
           throw e;
         }
         return cursors;
       });
     } finally {
+      heap.release();
       if (pool != null)
         pool.queryFinished();
     }
@@ -1810,6 +1873,132 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     } finally {
       mutatorLock.unlock();
       localMutations.decrementAndGet();
+    }
+  }
+
+  /**
+   * Receives the postings of a rebuild, in scan order, the postings of one record together: a later {@code (dim, rid)} replaces an
+   * earlier one, as a write of the record does.
+   */
+  @FunctionalInterface
+  public interface PostingSink {
+    void put(int dim, RID rid, float weight);
+  }
+
+  /**
+   * Replaces everything the engine holds - segments, memtables, posting logs - with the postings {@code fill} produces: the
+   * {@code REBUILD INDEX} of the index, without dropping it.
+   * <p>
+   * What the memtables and the logs hold is sealed first, so from here on every committed posting is in a segment. The new
+   * postings are then written into new segments - in chunks of the flush threshold, so a rebuild holds one chunk in memory, not
+   * the corpus - and published together, in one swap that retires every previous segment. A reader sees the previous content or
+   * the new one, never a mix. A process death before the swap leaves the previous segments and the new ones written so far:
+   * those hold the postings of the records as they are, so the answers do not change (a posting a segment of the previous
+   * content carries for a record that no longer has it stays in it, as before). A chunk is sealed only between two records,
+   * never inside one, so it holds the weight a write of the record leaves for a dimension the record repeats, never an earlier
+   * one. A death while the previous segments are dropped leaves the rest of them next to the new ones, the same state. A
+   * rebuild that fails drops the new segments and leaves the previous content.
+   * <p>
+   * The caller holds the commit locks of the index's files and of the records' bucket: no commit adds to the index while this
+   * runs, which is what makes the postings of {@code fill} the whole content. The new segments are encoded with the engine's
+   * parameters, as every flush and compaction of it is: a chunk encoded otherwise would be re-encoded by the first merge.
+   * <p>
+   * The lock of the engine's mutations is held for the whole scan. Queries of other threads are not held by it (they answer
+   * from the published segments), but a flush or a compaction of this engine waits for the end of the rebuild.
+   *
+   * @param fill scans the records and hands each posting to the sink it is given; it runs under the lock of the engine's
+   *             mutations, and what it throws aborts the rebuild
+   *
+   * @return the number of postings written into the new segments
+   */
+  public long rebuildFrom(final Consumer<PostingSink> fill) {
+    return rebuildFrom(fill, memtableFlushThreshold);
+  }
+
+  /** {@link #rebuildFrom(Consumer)} with the postings a chunk holds before it is sealed, at the next record. */
+  long rebuildFrom(final Consumer<PostingSink> fill, final long chunkPostings) {
+    ensureOpen();
+    ensurePostingLogReplayed();
+    localMutations.incrementAndGet();
+    mutatorLock.lock();
+    try {
+      flush();
+      if (!memtable.get().isEmpty() || sealedMemtable.get() != null)
+        throw new NeedRetryException(
+            "Cannot rebuild the sparse vector index '" + indexName + "': it still holds postings that are not in a segment");
+
+      final List<PaginatedSegmentReader> rebuilt = new ArrayList<>();
+      final long[] postings = { 0L };
+      final boolean ranOnLeader;
+      try {
+        ranOnLeader = database.getWrappedDatabaseInstance().runWithCompactionReplication(() -> {
+          runMutationHookForTest();
+          final Memtable[] chunk = { new Memtable() };
+          final RID[] lastRid = { null };
+          try {
+            fill.accept((dim, rid, weight) -> {
+              // A full chunk is sealed when the next record starts, so the postings of one record are always in one chunk, where
+              // a repeated dimension resolves to its last weight as a write of the record does
+              if (!rid.equals(lastRid[0])) {
+                if (chunk[0].totalPostings() >= chunkPostings) {
+                  postings[0] += chunk[0].totalPostings();
+                  rebuilt.add(sealRebuildChunk(chunk[0]));
+                  chunk[0] = new Memtable();
+                }
+                lastRid[0] = rid;
+              }
+              chunk[0].put(dim, rid, weight);
+            });
+            if (!chunk[0].isEmpty()) {
+              postings[0] += chunk[0].totalPostings();
+              rebuilt.add(sealRebuildChunk(chunk[0]));
+            }
+          } catch (final Throwable failure) {
+            // Nothing was published: the segments written so far are not part of the index, and would be taken for it at the next open
+            for (final PaginatedSegmentReader reader : rebuilt)
+              try {
+                dropComponent(reader.component());
+              } catch (final RuntimeException dropFailure) {
+                failure.addSuppressed(dropFailure);
+              }
+            throw failure;
+          } finally {
+            stagedRebuildSegments.clear();
+          }
+          // The swap: one publication of the new segments with the retirement of every previous one. The previous segments are
+          // dropped in recency order, oldest first, so a death part way leaves the newest of them: a tombstone that masks a
+          // posting of a deleted record is never dropped before the posting it masks
+          replaceSegmentsWith(segments.get(), rebuilt);
+          return Boolean.TRUE;
+        });
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IndexException("Failed to rebuild sparse vector engine '" + indexName + "'", e);
+      } catch (final IOException e) {
+        throw new IndexException("Failed to rebuild sparse vector engine '" + indexName + "'", e);
+      }
+      if (!ranOnLeader)
+        return -1L;
+      // The chunks are sized by the flush threshold, as flushes are: the same merge keeps the shape of the index healthy
+      while (compactSizeTiered() != -1L)
+        ;
+      return postings[0];
+    } finally {
+      mutatorLock.unlock();
+      localMutations.decrementAndGet();
+    }
+  }
+
+  /** Writes {@code chunk}, a part of what a rebuild produces, as a segment of its own and opens it; not published yet. */
+  private PaginatedSegmentReader sealRebuildChunk(final Memtable chunk) {
+    final long segmentId = nextSegmentId.getAndIncrement();
+    stagedRebuildSegments.add(segmentId);
+    final SparseSegmentComponent component = buildSegmentComponent(segmentId, chunk);
+    try {
+      return new PaginatedSegmentReader(component);
+    } catch (final IOException e) {
+      dropComponent(component);
+      throw new IndexException("Failed to open freshly-built sparse segment '" + indexName + "_seg" + segmentId + "'", e);
     }
   }
 
@@ -2708,8 +2897,17 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     // Drain the page cache so the synthetic WAL HA's runWithCompactionReplication ships in this
     // recording session sees on-disk pages instead of zeros from the async writer. If the bounded wait
     // gives up (#4928), shipping would send zeros to followers: abort, compaction retries later.
-    if (!database.getPageManager().waitAllPagesOfDatabaseAreFlushed(database))
-      throw new IndexException("Sparse-vector compaction aborted: pages are still pending flush after the no-progress timeout");
+    if (!database.getPageManager().waitAllPagesOfDatabaseAreFlushed(database)) {
+      // The component is registered and no caller has it yet: left, the pages that finish later would make a refresh admit it
+      final IndexException aborted = new IndexException(
+          "Sparse-vector compaction aborted: pages are still pending flush after the no-progress timeout");
+      try {
+        dropComponent(component);
+      } catch (final RuntimeException dropFailure) {
+        aborted.addSuppressed(dropFailure);
+      }
+      throw aborted;
+    }
     return component;
   }
 
@@ -2797,6 +2995,9 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
 
       for (final var componentFile : database.getFileManager().getFiles()) {
         if (!isOurSegmentFile(componentFile))
+          continue;
+        // Written by the rebuild this thread is running, and published by its swap, not before
+        if (!stagedRebuildSegments.isEmpty() && stagedRebuildSegments.contains(parseSegmentId(componentFile.getComponentName())))
           continue;
         final var component = database.getSchema().getFileByIdIfExists(componentFile.getFileId());
         if (!(component instanceof SparseSegmentComponent ssc))
@@ -3076,18 +3277,22 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
    * (issue #6379) - hence the sort rather than an append.
    */
   private void replaceSegments(final PaginatedSegmentReader[] toRemove, final PaginatedSegmentReader maybeNew) {
+    replaceSegmentsWith(toRemove, maybeNew == null ? List.of() : List.of(maybeNew));
+  }
+
+  /** {@link #replaceSegments} for the several segments a rebuild publishes at once. */
+  private void replaceSegmentsWith(final PaginatedSegmentReader[] toRemove, final List<PaginatedSegmentReader> added) {
     final LongHashSet removeIds = new LongHashSet(Math.max(8, toRemove.length * 2));
     for (final PaginatedSegmentReader r : toRemove)
       removeIds.add(r.segmentId());
 
     final PaginatedSegmentReader[] curr = segments.get();
-    final List<PaginatedSegmentReader> next = new ArrayList<>(curr.length);
+    final List<PaginatedSegmentReader> next = new ArrayList<>(curr.length + added.size());
     for (final PaginatedSegmentReader r : curr) {
       if (!removeIds.contains(r.segmentId()))
         next.add(r);
     }
-    if (maybeNew != null)
-      next.add(maybeNew);
+    next.addAll(added);
     next.sort(RECENCY_ORDER);
     segments.set(next.toArray(new PaginatedSegmentReader[0]));
 

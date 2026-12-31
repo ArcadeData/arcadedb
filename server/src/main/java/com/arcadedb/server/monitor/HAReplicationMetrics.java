@@ -252,8 +252,8 @@ public final class HAReplicationMetrics implements MeterBinder, Closeable {
     Gauge.builder("arcadedb.ha.security.database_refresh_failures",
             () -> securityRefresh().databaseRefreshFailures())
         .description("Databases a sweep could not re-derive, summed over every sweep. The sweep continues past "
-            + "each, so this rises while sweeps_failed stays at 0 - e.g. a database dropped mid-iteration, or one "
-            + "still carrying an interrupted-snapshot marker.")
+            + "each, so this rises while sweeps_failed stays at 0. A database that is not open is not one: it has "
+            + "nothing to re-derive until it is opened.")
         .register(registry);
 
     Gauge.builder("arcadedb.ha.security.last_entry_applied_at", () -> securityRefresh().lastEntryAppliedAt())

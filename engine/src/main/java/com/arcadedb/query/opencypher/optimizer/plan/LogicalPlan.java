@@ -20,8 +20,10 @@ package com.arcadedb.query.opencypher.optimizer.plan;
 
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
+import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
@@ -31,12 +33,16 @@ import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
+import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
+import com.arcadedb.query.opencypher.planner.KnownLabels;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -57,6 +63,10 @@ import java.util.TreeSet;
  */
 public class LogicalPlan {
   private final CypherStatement statement;
+  /** The MATCH clauses the plan is made of: the statement's, or those of one of its segments (#15769). */
+  private final List<MatchClause> matchClauses;
+  /** Whether the WHERE of the statement itself is one of the filters: not for a segment, which is only some of its clauses. */
+  private final boolean wholeStatement;
   private final Map<String, LogicalNode> nodes;
   /**
    * Every node written in a pattern, anonymous ones included, keyed by the variable the plan binds it
@@ -66,25 +76,63 @@ public class LogicalPlan {
    */
   private final Map<String, LogicalNode> patternNodes;
   private final List<LogicalRelationship> relationships;
+  // By identity: see isAPathOfItsOwn()
+  private final Set<LogicalRelationship> pathsOfOneHop = Collections.newSetFromMap(new IdentityHashMap<>());
   private final List<WhereClause> whereFilters;
+  /** What the names a plan gives to the unnamed hops of its named paths start with. */
+  private static final String HOP_NAME = "  __hop";
+
+  /** The named paths a {@code BindPath} assembles when every hop of the pattern is done (#15593), in the order they are written. */
+  private final List<NamedPath> namedPaths = new ArrayList<>();
+  /** The conjuncts of the WHERE clauses that read one of {@link #namedPaths}: only the rows a {@code BindPath} made hold it. */
+  private final List<BooleanExpression> pathFilters = new ArrayList<>();
   /**
    * The inline property map of every node occurrence, paired with the plan variable it constrains,
    * in the order the patterns wrote them. Kept alongside the merged {@link #patternNodes} because a
    * variable written twice carries two maps and both are predicates on the same vertex.
    */
   private final List<Map.Entry<String, Map<String, Object>>> inlinePropertyOccurrences = new ArrayList<>();
-  /** Variables whose merged label set combines a disjunction with a further label - see {@link #hasRepresentableLabelSets()}. */
-  private final Set<String> mixedLabelDisjunctions = new HashSet<>();
+  /**
+   * For each node with labels in the pattern, the groups of labels it must carry one of each: {@code (n:A:B)} and
+   * {@code (n:A), (n:B)} are {@code [A], [B]}, {@code (n:A|B), (n:C)} is {@code [A, B], [C]} (#15593). In the order they are written.
+   */
+  private final Map<String, List<List<String>>> labelGroups = new LinkedHashMap<>();
+  /** The named paths of the patterns nothing reads: planned as patterns with no path (#15593). */
+  private final Set<String> unreadPaths;
+  private final KnownLabels knownLabels;
   private final ReturnClause returnClause;
   private int anonNodeCounter = 0;
+  /** Its rows hold the names of the segments before it, so no two segments of a statement may make up the same one. */
+  private String anonNodePrefix = "  __anon";
+  private int pathHopCounter = 0;
+  /** The names the hops of the named paths bind their relationships and parts to: told apart per segment, as the anonymous nodes are. */
+  private String pathHopPrefix = HOP_NAME;
 
-  private LogicalPlan(final CypherStatement statement) {
+  /**
+   * A named path the plan assembles from what its hops bind (#15593): one made of a variable-length hop alone is bound by the hop.
+   *
+   * @param variable the name of the path
+   * @param nodes    the plan variables of its nodes, in the order they are written
+   * @param hops     its relationships, in the same order: a fixed one binds its relationship to {@link LogicalRelationship#getVariable()},
+   *                 a variable-length one the path it walked to {@link LogicalRelationship#getPathVariable()}
+   * @param acyclic  whether a path that visits a node twice is no match
+   * @param ownNames the names among those its hops bind that the plan made up: they are for the path alone, not for the row
+   */
+  public record NamedPath(String variable, List<String> nodes, List<LogicalRelationship> hops, boolean acyclic, List<String> ownNames) {
+  }
+
+  private LogicalPlan(final CypherStatement statement, final List<MatchClause> matchClauses, final boolean wholeStatement,
+      final Set<String> unreadPaths, final KnownLabels knownLabels) {
     this.statement = statement;
+    this.unreadPaths = unreadPaths;
+    this.knownLabels = knownLabels;
+    this.matchClauses = matchClauses;
+    this.wholeStatement = wholeStatement;
     this.nodes = new HashMap<>();
     this.patternNodes = new LinkedHashMap<>();
     this.relationships = new ArrayList<>();
     this.whereFilters = new ArrayList<>();
-    this.returnClause = statement.getReturnClause();
+    this.returnClause = wholeStatement ? statement.getReturnClause() : null;
   }
 
   /**
@@ -95,6 +143,10 @@ public class LogicalPlan {
    */
   LogicalPlan(final Map<String, LogicalNode> nodes) {
     this.statement = null;
+    this.unreadPaths = Set.of();
+    this.knownLabels = KnownLabels.NONE;
+    this.matchClauses = null;
+    this.wholeStatement = true;
     this.nodes = new HashMap<>(nodes);
     this.patternNodes = new LinkedHashMap<>(nodes);
     this.relationships = new ArrayList<>();
@@ -120,10 +172,42 @@ public class LogicalPlan {
    * @return logical plan
    */
   public static LogicalPlan fromAST(final CypherStatement statement) {
-    final LogicalPlan plan = new LogicalPlan(statement);
+    return fromAST(statement, Set.of(), KnownLabels.NONE);
+  }
+
+  /**
+   * As {@link #fromAST(CypherStatement)}, without the named paths of {@code unreadPaths}, and with the dynamic labels of
+   * {@code knownLabels} written out.
+   */
+  public static LogicalPlan fromAST(final CypherStatement statement, final Set<String> unreadPaths, final KnownLabels knownLabels) {
+    return build(new LogicalPlan(statement, statement.getMatchClauses(), true, unreadPaths, knownLabels));
+  }
+
+  /**
+   * Extracts the logical plan of some MATCH clauses of a statement, one of its segments (#15769): their patterns and the WHERE of
+   * each of them, without the WHERE of the statement itself. The relationships are numbered by their clause among {@code matches}.
+   *
+   * @param statement the statement the clauses are part of
+   * @param matches   the clauses
+   * @param firstClause the position of the first of them in the statement, which tells the made-up names of its anonymous nodes from
+   *                    those of the other segments
+   * @param unreadPaths the named paths nothing reads, which the plan leaves out
+   * @param knownLabels the dynamic labels the plan is made for
+   */
+  public static LogicalPlan fromMatches(final CypherStatement statement, final List<MatchClause> matches, final int firstClause,
+      final Set<String> unreadPaths, final KnownLabels knownLabels) {
+    final LogicalPlan plan = new LogicalPlan(statement, matches, false, unreadPaths, knownLabels);
+    plan.anonNodePrefix = "  __anon" + firstClause + "_";
+    plan.pathHopPrefix = HOP_NAME + firstClause + "_";
+    return build(plan);
+  }
+
+  private static LogicalPlan build(final LogicalPlan plan) {
     plan.extractPatterns();
+    plan.settleNodesOfOneLabelGroup();
     plan.extractFilters();
     plan.lowerInlinePropertiesToFilters();
+    plan.setPathFiltersApart();
     return plan;
   }
 
@@ -131,7 +215,6 @@ public class LogicalPlan {
    * Extracts node and relationship patterns from MATCH clauses.
    */
   private void extractPatterns() {
-    final List<MatchClause> matchClauses = statement.getMatchClauses();
     if (matchClauses == null || matchClauses.isEmpty()) {
       return;
     }
@@ -152,9 +235,7 @@ public class LogicalPlan {
    * Extracts nodes and relationships from a single path pattern.
    * Anonymous nodes (no variable) receive a synthetic internal name so that
    * consecutive hops can refer to the same intermediate vertex, but they are
-   * NOT added to the nodes map. Only named nodes go into the map so that the
-   * AnchorSelector keeps its existing behavior (anonymous-only patterns fall
-   * back via an empty nodes map, which is relied on by count push-down).
+   * NOT added to the nodes map, which holds what the query named.
    * The synthetic prefix "  __anon" (two leading spaces) mirrors the convention
    * in CypherExecutionPlan and cannot collide with user-defined variable names.
    * <p>
@@ -170,15 +251,19 @@ public class LogicalPlan {
     // Named nodes are registered in the nodes map for AnchorSelector.
     // Anonymous nodes receive a synthetic name for relationship tracking only.
     final String[] nodeVars = new String[nodePatterns.size()];
+    boolean namesOnlyNewNodes = true;
     for (int i = 0; i < nodePatterns.size(); i++) {
-      final NodePattern np = nodePatterns.get(i);
+      final NodePattern np = knownLabels.resolve(nodePatterns.get(i));
       final String variable = np.getVariable();
-      nodeVars[i] = variable != null ? variable : "  __anon" + anonNodeCounter++;
+      nodeVars[i] = variable != null ? variable : anonNodePrefix + anonNodeCounter++;
 
+      namesOnlyNewNodes &= !patternNodes.containsKey(nodeVars[i]);
       final LogicalNode merged = mergeOccurrence(patternNodes.get(nodeVars[i]), nodeVars[i], np);
       patternNodes.put(nodeVars[i], merged);
-      if (variable != null)
-        nodes.put(variable, merged);
+      addLabelGroups(nodeVars[i], np);
+      // A nameless node that no relationship reaches is found by its properties, which are predicates on the name the plan makes up
+      if (variable != null || relPatterns.isEmpty() && np.hasProperties())
+        nodes.put(nodeVars[i], merged);
 
       // Every occurrence's own property map is lowered, not just the merged one: two occurrences
       // pinning the same property to different values are a contradiction the merged map cannot
@@ -187,11 +272,31 @@ public class LogicalPlan {
         inlinePropertyOccurrences.add(Map.entry(nodeVars[i], np.getProperties()));
     }
 
+    // Each hop of a path the plan assembles binds what the path is made of, under a name the plan makes up when it has none
+    final String path = pathPattern.hasPathVariable() && !unreadPaths.contains(pathPattern.getPathVariable()) ?
+        pathPattern.getPathVariable() : null;
+    final boolean assembled = path != null && isAssembled(pathPattern);
+    final List<LogicalRelationship> hops = assembled ? new ArrayList<>(relPatterns.size()) : null;
+    final List<String> ownNames = assembled ? new ArrayList<>(relPatterns.size()) : null;
+
     // Extract relationships using the resolved (never-null) variable names.
     for (int i = 0; i < relPatterns.size(); i++) {
       final RelationshipPattern relPattern = relPatterns.get(i);
+      String variable = relPattern.getVariable();
+      String pathVariable = path;
+      if (assembled) {
+        pathVariable = null;
+        if (relPattern.isVariableLength() || variable == null || variable.isEmpty()) {
+          final String ownName = pathHopPrefix + pathHopCounter++;
+          ownNames.add(ownName);
+          if (relPattern.isVariableLength())
+            pathVariable = ownName;
+          else
+            variable = ownName;
+        }
+      }
       final LogicalRelationship logicalRel = new LogicalRelationship(
-          relPattern.getVariable(),
+          variable,
           nodeVars[i],
           nodeVars[i + 1],
           relPattern.getTypes(),
@@ -202,10 +307,17 @@ public class LogicalPlan {
           pathPattern.getEffectivePathMode(),
           clauseIndex,
           relPattern,
-          pathPattern.getPathVariable()
+          pathVariable
       );
       relationships.add(logicalRel);
+      if (assembled)
+        hops.add(logicalRel);
+      if (relPatterns.size() == 1 && namesOnlyNewNodes)
+        pathsOfOneHop.add(logicalRel);
     }
+    if (assembled)
+      namedPaths.add(new NamedPath(path, List.of(nodeVars), List.copyOf(hops),
+          pathPattern.needsAcyclicPathCheck(), List.copyOf(ownNames)));
   }
 
   /**
@@ -213,17 +325,14 @@ public class LogicalPlan {
    * repeats a variable to mean the same vertex, so the constraints accumulate: the labels are ANDed
    * and the inline property maps are unioned.
    * <p>
-   * The union of two disjunctions, or of a disjunction with a plain label, is not a shape a single
-   * {@link LogicalNode} can express - it carries one flag for the whole list - so the variable is
-   * recorded as one {@link #hasRepresentableLabelSets()} rejects, which sends the query to the
-   * ordinary pipeline. The merge never drops a constraint, so no caller can under-filter on the
-   * strength of it.
+   * A scan, a seek or a hop takes one label, or several of which a node carries any. The merged node holds every label written, and
+   * {@link #findNodeBy} leaves it the ones it is found by when they are more than that.
    */
   private LogicalNode mergeOccurrence(final LogicalNode existing, final String variable,
       final NodePattern occurrence) {
     if (existing == null)
       return new LogicalNode(variable, occurrence.getLabels(), occurrence.getProperties(),
-          occurrence.isLabelDisjunction());
+          occurrence.isLabelDisjunction(), occurrence.hasDynamicLabels() ? occurrence : null);
 
     final List<String> labels;
     final boolean disjunction;
@@ -236,9 +345,7 @@ public class LogicalPlan {
     } else if (existing.isLabelDisjunction() == occurrence.isLabelDisjunction()
         && sameLabelSet(existing.getLabels(), occurrence.getLabels())) {
       // The same constraint written twice - `(a:A|B)-[:R]->(b), (a:A|B)-[:S]->(c)` - intersects with itself,
-      // so there is nothing to fold in and nothing about it a single node cannot express. Taking the union
-      // below would reach the same list, but would also record the variable as a mixed disjunction and
-      // decline a query the operators can perfectly well run.
+      // so there is nothing to fold in.
       labels = existing.getLabels();
       disjunction = existing.isLabelDisjunction();
     } else {
@@ -248,8 +355,6 @@ public class LogicalPlan {
           union.add(label);
       labels = union;
       disjunction = existing.isLabelDisjunction() || occurrence.isLabelDisjunction();
-      if (disjunction)
-        mixedLabelDisjunctions.add(variable);
     }
 
     final Map<String, Object> properties;
@@ -269,11 +374,12 @@ public class LogicalPlan {
     // occurrence is bare - so the node the plan already holds is returned rather than an identical
     // copy of it. Reference comparison, because every branch above either reuses one of the two lists
     // as-is or builds a new one.
+    final NodePattern rowLabels = existing.getRowLabels() != null || !occurrence.hasDynamicLabels() ? existing.getRowLabels() : occurrence;
     if (labels == existing.getLabels() && properties == existing.getProperties()
-        && disjunction == existing.isLabelDisjunction())
+        && disjunction == existing.isLabelDisjunction() && rowLabels == existing.getRowLabels())
       return existing;
 
-    return new LogicalNode(variable, labels, properties, disjunction);
+    return new LogicalNode(variable, labels, properties, disjunction, rowLabels);
   }
 
   /**
@@ -291,29 +397,69 @@ public class LogicalPlan {
     return first.containsAll(second) && second.containsAll(first);
   }
 
+  /** Adds what one occurrence of a node asks of its labels, without what the others ask already: a group implies any that holds it. */
+  private void addLabelGroups(final String variable, final NodePattern occurrence) {
+    final List<String> labels = occurrence.getLabels();
+    if (labels == null || labels.isEmpty())
+      return;
+    final List<List<String>> groups = labelGroups.computeIfAbsent(variable, ignored -> new ArrayList<>(2));
+    if (occurrence.isLabelDisjunction())
+      addLabelGroup(groups, labels);
+    else
+      for (final String label : labels)
+        addLabelGroup(groups, List.of(label));
+  }
+
+  private static void addLabelGroup(final List<List<String>> groups, final List<String> group) {
+    for (final List<String> other : groups)
+      if (group.containsAll(other))
+        return;
+    groups.removeIf(other -> other.containsAll(group));
+    groups.add(group);
+  }
+
+  /** The nodes that come down to one group of labels are found by it, whatever their occurrences wrote: {@code (n:A), (n:A|B)}. */
+  private void settleNodesOfOneLabelGroup() {
+    for (final Map.Entry<String, List<List<String>>> entry : labelGroups.entrySet())
+      if (entry.getValue().size() == 1 && !sameLabelSet(patternNodes.get(entry.getKey()).getLabels(), entry.getValue().getFirst()))
+        findNodeBy(entry.getKey(), entry.getValue().getFirst(), false);
+    labelGroups.values().removeIf(groups -> groups.size() == 1);
+  }
+
   /**
-   * Returns true when every node in the pattern carries a label set the physical operators can
-   * represent: exactly one label, a disjunction the anchor scan can enumerate, or no label at all on a
-   * node a relationship reaches.
-   * <p>
-   * {@code (a:A:B)} - written that way, or arrived at by merging {@code (a:A)} with a later
-   * {@code (a:B)} - names the composite type {@code A~B}, which a vertex labelled {@code A:B:C} does
-   * not extend, so a scan of it would miss rows. A disjunction merged with any further label is not
-   * expressible at all. Both send the query to the ordinary pipeline, which evaluates the labels one
-   * by one (issue #6322). A node with no label is only ever reached by an expansion, which accepts any
-   * vertex: the anchor selection never starts from it (issue #11904). A lone one would have to be a scan of
-   * every vertex type, which no anchor operator is.
+   * The nodes that must carry a label of each of several groups, with their groups (#15593). No operator finds a node by more than
+   * one: {@link #findNodeBy} is to be called for each before the pattern is planned. The scan of the composite type {@code A~B} is no
+   * way to find {@code (n:A:B)}, which a node labelled {@code A:B:C} is as well (#6322).
    */
-  public boolean hasRepresentableLabelSets() {
-    if (!mixedLabelDisjunctions.isEmpty())
-      return false;
-    for (final LogicalNode node : patternNodes.values()) {
-      if (node.getLabels().isEmpty() && !isNodeConnected(node.getVariable()))
-        return false;
-      if (node.getLabels().size() > 1 && !node.isLabelDisjunction())
-        return false;
-    }
-    return true;
+  public Map<String, List<List<String>>> getNodesOfSeveralLabelGroups() {
+    return labelGroups;
+  }
+
+  /** The node of {@code variable} as it is when it is found by {@code group} alone. */
+  public LogicalNode nodeFoundBy(final String variable, final List<String> group) {
+    return new LogicalNode(variable, group, patternNodes.get(variable).getProperties(), group.size() > 1,
+        patternNodes.get(variable).getRowLabels());
+  }
+
+  /**
+   * Makes the plan find the node by {@code group}: one of its groups of labels, the others being tested as {@code WHERE n:B} is, or the
+   * types that carry a label of each, which leave nothing to test.
+   *
+   * @param carriesAll whether {@code group} is those types: it may read as one of the groups, {@code A~B} in {@code (n:A:`A~B`)}
+   */
+  public void findNodeBy(final String variable, final List<String> group, final boolean carriesAll) {
+    final LogicalNode node = nodeFoundBy(variable, group);
+    patternNodes.put(variable, node);
+    if (nodes.containsKey(variable))
+      nodes.put(variable, node);
+    final List<List<String>> groups = labelGroups.get(variable);
+    if (carriesAll)
+      return;
+    for (final List<String> other : groups)
+      if (other != group) // NOPMD: by identity, the group is one of them
+        whereFilters.add(new WhereClause(new LabelCheckExpression(new VariableExpression(variable), other,
+            other.size() > 1 ? LabelCheckExpression.LabelOperator.OR : LabelCheckExpression.LabelOperator.AND,
+            variable + ":" + String.join("|", other))));
   }
 
   /**
@@ -321,13 +467,12 @@ public class LogicalPlan {
    */
   private void extractFilters() {
     // Statement-level WHERE clause
-    final WhereClause statementWhere = statement.getWhereClause();
+    final WhereClause statementWhere = wholeStatement ? statement.getWhereClause() : null;
     if (statementWhere != null) {
       whereFilters.add(statementWhere);
     }
 
     // MATCH-level WHERE clauses
-    final List<MatchClause> matchClauses = statement.getMatchClauses();
     if (matchClauses != null) {
       for (final MatchClause matchClause : matchClauses) {
         final WhereClause matchWhere = matchClause.getWhereClause();
@@ -372,6 +517,34 @@ public class LogicalPlan {
       conjunction = new LogicalExpression(LogicalExpression.Operator.AND, conjunction, predicates.get(i));
 
     whereFilters.add(new WhereClause(conjunction));
+  }
+
+  /**
+   * Takes the conjuncts that read a named path out of the WHERE filters: no scan, hop or join can decide one. A conjunct whose reads
+   * cannot all be listed counts as reading it.
+   */
+  private void setPathFiltersApart() {
+    if (namedPaths.isEmpty())
+      return;
+    final Set<String> names = new HashSet<>();
+    for (final NamedPath path : namedPaths)
+      names.add(path.variable());
+
+    for (int i = 0; i < whereFilters.size(); i++) {
+      final BooleanExpression condition = whereFilters.get(i).getConditionExpression();
+      if (condition == null || !CypherReferencedVariables.freeOf(condition).referencesAny(names))
+        continue;
+      BooleanExpression rest = null;
+      for (final BooleanExpression conjunct : WhereClause.conjuncts(condition))
+        if (CypherReferencedVariables.freeOf(conjunct).referencesAny(names))
+          pathFilters.add(conjunct);
+        else
+          rest = rest == null ? conjunct : new LogicalExpression(LogicalExpression.Operator.AND, rest, conjunct);
+      if (rest != null)
+        whereFilters.set(i, new WhereClause(rest));
+      else
+        whereFilters.remove(i--);
+    }
   }
 
   /**
@@ -441,8 +614,47 @@ public class LogicalPlan {
     return relationships;
   }
 
+  /** Whether the relationship is a path pattern by itself, and no path before it names one of its nodes. */
+  public boolean isAPathOfItsOwn(final LogicalRelationship relationship) {
+    return pathsOfOneHop.contains(relationship);
+  }
+
+  /** Whether the path of a named pattern is assembled when its hops are done: a single hop of variable length binds it itself. */
+  public static boolean isAssembled(final PathPattern pattern) {
+    return pattern.getRelationshipCount() != 1 || !pattern.getRelationship(0).isVariableLength();
+  }
+
+  /** The named paths the plan assembles above its hops, in the order they are written. */
+  public List<NamedPath> getNamedPaths() {
+    return namedPaths;
+  }
+
+  /** Whether the plan binds a named path, assembled above its hops or walked by one. */
+  public boolean bindsAPath() {
+    if (!namedPaths.isEmpty())
+      return true;
+    for (final LogicalRelationship relationship : relationships)
+      if (relationship.getPathVariable() != null)
+        return true;
+    return false;
+  }
+
+  /** Whether the relationship is a hop of one of {@link #getNamedPaths()}, which needs what it binds. */
+  public boolean isHopOfANamedPath(final LogicalRelationship relationship) {
+    for (final NamedPath path : namedPaths)
+      for (final LogicalRelationship hop : path.hops())
+        if (hop == relationship)
+          return true;
+    return false;
+  }
+
+  /** The conjuncts of the WHERE clauses that read one of {@link #getNamedPaths()}, which {@link #getWhereFilters()} leaves out. */
+  public List<BooleanExpression> getPathFilters() {
+    return pathFilters;
+  }
+
   /**
-   * Returns all WHERE filters in the logical plan.
+   * Returns all WHERE filters in the logical plan, but the conjuncts of {@link #getPathFilters()}.
    */
   public List<WhereClause> getWhereFilters() {
     return whereFilters;

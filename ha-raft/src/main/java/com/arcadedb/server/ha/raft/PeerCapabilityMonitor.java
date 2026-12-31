@@ -129,6 +129,12 @@ final class PeerCapabilityMonitor {
   private void scheduledRound() {
     refreshPeerCapabilities();
     try {
+      ha.reviewClusterToken();
+    } catch (final Exception e) {
+      // Never let the scheduled task die, for the reason refreshPeerCapabilities gives for its own catch
+      LogManager.instance().log(ha, Level.WARNING, "Could not review the cluster token of this node: %s", e.getMessage());
+    }
+    try {
       ha.rerunOwedSecuritySeedIfDue();
     } catch (final Exception e) {
       // Never let the scheduled task die, for the reason refreshPeerCapabilities gives for its own catch
@@ -554,6 +560,15 @@ final class PeerCapabilityMonitor {
    */
   public boolean canWriteFixedWidthFloatArrays() {
     return ha.fixedWidthFloatArraysCapability.isCapable();
+  }
+
+  /**
+   * Whether every peer reads a sealed TimeSeries file holding a block that records its downsampling granularity (issue #12669). Asked
+   * once per downsampled block a rewrite writes and not on every commit, so it is not cached: a peer that comes back on an older build
+   * is a "no" as soon as the registry knows.
+   */
+  public boolean canWriteDownsampledGranularity() {
+    return allPeersSupportOnceAsked(PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY, false);
   }
 
   /** Substitutes how a capability probe is made, so the fan-out can be driven without a network. */

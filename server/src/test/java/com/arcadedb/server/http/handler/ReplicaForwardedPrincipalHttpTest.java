@@ -163,10 +163,10 @@ class ReplicaForwardedPrincipalHttpTest extends BaseGraphServerTest {
   }
 
   /** The follower the request lands on: it is not the leader, and it knows where the leader is and the token it is relayed with. */
-  private static final class ReplicaStub implements HAServerPlugin {
+  static class ReplicaStub implements HAServerPlugin {
     private final String leaderAddress;
 
-    private ReplicaStub(final String leaderAddress) {
+    ReplicaStub(final String leaderAddress) {
       this.leaderAddress = leaderAddress;
     }
 

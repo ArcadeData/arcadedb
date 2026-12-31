@@ -26,6 +26,8 @@ import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.QueryHeapBudgetTestSupport;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -44,6 +46,7 @@ class CypherWriteResultHeapLimitTest extends TestHelper {
   private static final int    BIG_ROWS      = 3_000;
   private static final String FILLER        = "x".repeat(400);
   private static final long   BUDGET_MB     = 1L;
+  private static final long   WRITES_MB     = 6L;
   private static final String LIMIT_SETTING = GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey();
   private static final String CREATE_ROWS   = "UNWIND range(1, %d) AS i CREATE (:W {k: i}) RETURN i";
   private static final String CREATE_BIG    = "MATCH (p:P) CREATE (:W {k: p.id}) RETURN p.name AS name";
@@ -141,11 +144,33 @@ class CypherWriteResultHeapLimitTest extends TestHelper {
     assertRefusedByTheBudget(UNION_BIG);
   }
 
+  /** The nodes a relationship reaches are loaded as the rows of an earlier branch leave it: their content is charged (issue #16027). */
+  @ParameterizedTest
+  @ValueSource(strings = { "MATCH (h:N {id: 0})-[:K]->(p) RETURN p AS r", "MATCH q = (h:N {id: 0})-[:K]->(p) RETURN q AS r",
+      "MATCH (h:N {id: 0})-[:K]->(p) RETURN {node: p} AS r" })
+  void theRecordsLoadedForARowOfAnEarlierBranchAreChargedToTheHeapBudget(final String branch) {
+    database.command("sql", "CREATE EDGE TYPE K").close();
+    database.transaction(() -> database.command("opencypher", "MATCH (h:N {id: 0}), (p:P) CREATE (h)-[:K]->(p)").close());
+    QueryHeapBudgetTestSupport.awaitNoReservationLeft();
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, -1L);
+
+    final String union = branch + " UNION ALL CREATE (:W) RETURN 1 AS r";
+    for (final String statement : new String[] { union, "PROFILE " + union, "UNWIND [1] AS k CALL (k) { " + union + " } RETURN r" }) {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", statement)) {
+          assertThat(QueryHeapBudget.getReservedBytes()).as(statement).isGreaterThan((long) BIG_ROWS * FILLER.length());
+        }
+      });
+      assertThat(QueryHeapBudget.getReservedBytes()).as(statement).isZero();
+    }
+  }
+
   @Test
   void aWriteStatementThatAnswersNoRowHoldsNoneOfTheHeapBudget() {
     QueryHeapBudgetTestSupport.awaitNoReservationLeft();
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, -1L);
-    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(BUDGET_MB);
+    // Room for what the transaction writes, not for the rows next to it
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(WRITES_MB);
 
     assertThat(drain("MATCH (p:P) CREATE (:W {name: p.name})")).isZero();
     assertThat(countOf("W")).isEqualTo(BIG_ROWS);

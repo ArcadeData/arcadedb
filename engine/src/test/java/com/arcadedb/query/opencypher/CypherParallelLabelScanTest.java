@@ -94,6 +94,17 @@ class CypherParallelLabelScanTest extends TestHelper {
     assertThat(column(count)).containsExactly(1111L).isEqualTo(sequential(count));
   }
 
+  /**
+   * The first run of MATCH clauses of a statement with a MATCH after another clause hands its rows to the aggregation of the WITH
+   * after it in the workers of a parallel scan, as the MATCH of a statement of one run does (#15769).
+   */
+  @Test
+  void theFirstRunOfMatchClausesOfAStatementAggregatesInParallel() {
+    final String query = "MATCH (n:T) WHERE toString(n.k) STARTS WITH '12' WITH count(*) AS c MATCH (m:T) WHERE m.k = c RETURN m.k AS k";
+    assertThat(profile(query)).contains("OPTIMIZED MATCH (physical operators, clause 0)").contains("[parallel]");
+    assertThat(column(query)).containsExactly(1111).isEqualTo(sequential(query));
+  }
+
   // Regression: #11873
   @Test
   void aFilterCallingAFunctionTheWorkersCannotRunStaysSequential() {

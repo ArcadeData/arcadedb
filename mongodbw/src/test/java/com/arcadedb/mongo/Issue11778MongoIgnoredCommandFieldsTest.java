@@ -761,6 +761,15 @@ class Issue11778MongoIgnoredCommandFieldsTest extends BaseMongoServerTest {
 
     for (final String context : served()) {
       final de.bwaldvogel.mongo.bson.Document command = new de.bwaldvogel.mongo.bson.Document(context, "c");
+      // a write names its batch, as mongod requires: one without it is refused whatever else it carries (issue #14388)
+      final String batch = switch (context) {
+        case "insert" -> "documents";
+        case "update" -> "updates";
+        case "delete" -> "deletes";
+        default -> null;
+      };
+      if (batch != null)
+        command.put(batch, List.of(new de.bwaldvogel.mongo.bson.Document()));
       for (final String argument : generic)
         command.put(argument, 1);
       MongoCommandFields.check(context, command);

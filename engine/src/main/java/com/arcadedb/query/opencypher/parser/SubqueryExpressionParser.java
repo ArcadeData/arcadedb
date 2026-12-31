@@ -205,7 +205,8 @@ final class SubqueryExpressionParser {
       CypherASTBuilder.validateNoParameterProperties(patterns, "MATCH");
       final StatementBuilder builder = new StatementBuilder();
       builder.addMatch(CypherASTBuilder.newMatchClause(patterns, false, whereCtx != null ? astBuilder.visitWhereClause(whereCtx) : null));
-      return builder.build();
+      return builder.build().withTextLength(
+          CypherASTBuilder.textLength(patternCtx) + (whereCtx != null ? CypherASTBuilder.textLength(whereCtx) : 0));
     } catch (final FeatureNotImplementedException | NonBooleanPatternExpressionException | UnconfirmedSubqueryCallException
                    | InvalidParameterUseException e) {
       // A construct the engine refuses by name is refused in a body too. Falling back to the text deferred it to the first

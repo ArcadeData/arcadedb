@@ -23,6 +23,8 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.query.sql.executor.HeapEstimator;
+import com.arcadedb.schema.Property;
 import com.arcadedb.utility.NumberUtils;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Timestamp;
@@ -130,6 +132,51 @@ class GrpcTypeConverter {
   }
 
   /**
+   * The approximate heap the properties of a record take once {@link #fromGrpcValue} has converted them, for a caller that bounds
+   * the records it buffers. Every value is counted, none is sampled: the number and the size of the values are the caller's.
+   */
+  static long heapSizeOf(final Map<String, GrpcValue> properties) {
+    long bytes = 0;
+    for (final Map.Entry<String, GrpcValue> entry : properties.entrySet())
+      bytes += 2 * HeapEstimator.REFERENCE_BYTES + heapSizeOf(entry.getKey()) + heapSizeOf(entry.getValue());
+    return bytes;
+  }
+
+  /** The approximate heap a text takes: the String, its byte array and one byte a character. */
+  static long heapSizeOf(final String text) {
+    return 40L + text.length();
+  }
+
+  private static long heapSizeOf(final GrpcValue value) {
+    return switch (value.getKindCase()) {
+      case STRING_VALUE -> heapSizeOf(value.getStringValue());
+      case BYTES_VALUE -> 16L + value.getBytesValue().size();
+      case DECIMAL_VALUE -> 80L + value.getDecimalValue().getUnscaledBytes().size();
+      case FLOAT_ARRAY_VALUE -> 16L + 4L * value.getFloatArrayValue().getValuesCount();
+      case DOUBLE_ARRAY_VALUE -> 16L + 8L * value.getDoubleArrayValue().getValuesCount();
+      case LIST_VALUE -> {
+        // An ArrayList, and the ten slots of its first growth
+        long bytes = 64L;
+        for (final GrpcValue element : value.getListValue().getValuesList())
+          bytes += HeapEstimator.REFERENCE_BYTES + heapSizeOf(element);
+        yield bytes;
+      }
+      case MAP_VALUE -> heapSizeOfMap(value.getMapValue().getEntriesMap());
+      case EMBEDDED_VALUE -> heapSizeOf(value.getEmbeddedValue().getType()) + heapSizeOfMap(value.getEmbeddedValue().getFieldsMap());
+      case BOOL_VALUE, KIND_NOT_SET -> 0L;
+      default -> 24L;
+    };
+  }
+
+  private static long heapSizeOfMap(final Map<String, GrpcValue> entries) {
+    // A LinkedHashMap, and the sixteen slots of its table
+    long bytes = 128L;
+    for (final Map.Entry<String, GrpcValue> entry : entries.entrySet())
+      bytes += HeapEstimator.HASH_ENTRY_BYTES + heapSizeOf(entry.getKey()) + heapSizeOf(entry.getValue());
+    return bytes;
+  }
+
+  /**
    * Convert a GrpcValue to a Java Object.
    */
   static Object fromGrpcValue(final GrpcValue v) {
@@ -180,7 +227,16 @@ class GrpcTypeConverter {
     }
     case EMBEDDED_VALUE: {
       final var out = new LinkedHashMap<String, Object>();
+      // Issue #14733: the type travels as the "@type" entry an HTTP client sends, from which the engine builds the embedded
+      // document and checks it against the property's ofType. Without it the map was stored as a plain map, or as the ofType.
+      // Reserved first, so it leads the map as it does in the JSON of HTTP, and set again after the fields: the type the message
+      // declares wins over a field that happens to be named "@type", as it does on a CreateRecord of a declared EMBEDDED property
+      final String type = v.getEmbeddedValue().getType();
+      if (!type.isEmpty())
+        out.put(Property.TYPE_PROPERTY, type);
       v.getEmbeddedValue().getFieldsMap().forEach((k, vv) -> out.put(k, fromGrpcValue(vv)));
+      if (!type.isEmpty())
+        out.put(Property.TYPE_PROPERTY, type);
       return out;
     }
     case KIND_NOT_SET:
@@ -282,7 +338,7 @@ class GrpcTypeConverter {
       return temporal;
 
     if (o instanceof RID rid)
-      return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(rid.toString()).build()).setLogicalType("rid")
+      return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(GrpcLinkedRIDsInterceptor.text(rid)).build()).setLogicalType("rid")
           .build();
 
     if (o instanceof BigDecimal v)
