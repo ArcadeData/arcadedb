@@ -164,6 +164,11 @@ public class BucketIndexBuilder extends IndexBuilder<Index> {
         final String actualPropertyName = isByItem ? propertyName.substring(0, propertyName.length() - 8) : propertyName;
 
         final Property property = type.getPolymorphicPropertyIfExists(actualPropertyName);
+        if (property == null && puttingBack) {
+          // the index was over an undeclared property, and keyed it as text as every such index does (issue #16374)
+          keyTypes[i++] = Type.STRING;
+          continue;
+        }
         if (property == null)
           throw new SchemaException(
               "Cannot create the index on type '" + typeName + "." + actualPropertyName + "' because the property does not exist");

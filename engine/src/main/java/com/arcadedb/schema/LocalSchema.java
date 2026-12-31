@@ -4207,6 +4207,10 @@ public class LocalSchema implements Schema {
     // HASH index predating #5713 can hold a page size that path refuses - which must not make copyType() fail.
     builder.withPageSize(index.getPageSizeForNewFile());
     builder.withNullStrategy(index.getNullStrategy());
+    // a property the source type indexes without declaring it is keyed as text there, and undeclared on the copy too (issue #16374)
+    final Type[] textKeys = new Type[properties.length];
+    Arrays.fill(textKeys, Type.STRING);
+    builder.withDefaultKeyTypesForUndeclaredProperties(textKeys);
 
     final IndexMetadata sourceMetadata = index.getMetadataForNewFile();
     if (sourceMetadata != null) {

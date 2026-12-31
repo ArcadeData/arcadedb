@@ -30,7 +30,7 @@ import java.util.function.Consumer;
 
 /**
  * The definition of an index that was dropped to be created again, as data: what TRUNCATE TYPE keeps while the index is gone
- * (issue #14339). It is written as JSON into the schema, so a crash between the drop and the rebuild leaves the definition, and
+ * (issue #14339), and an openCypher constraint while its unique index takes the place of the index (issue #16374). It is written as JSON into the schema, so a crash between the drop and the rebuild leaves the definition, and
  * the next open builds the index from it.
  * <p>
  * The JSON is the index's own {@link TypeIndex#toJSON()} (the definition the schema persists for it, so a setting that survives a
@@ -244,6 +244,13 @@ public final class PendingIndexRebuild {
     return new PendingIndexRebuild(name, renamed);
   }
 
+  /** The same definition without the name the user gave the index: it is created under the one derived from the type. */
+  public PendingIndexRebuild withoutManualName() {
+    final JSONObject unnamed = json.copy();
+    unnamed.remove(TYPE_INDEX_NAME);
+    return new PendingIndexRebuild(LocalDocumentType.defaultIndexName(typeName, propertyNames, indexType), unnamed);
+  }
+
   /** The same definition, marked as one whose creation failed for {@code reason}. */
   public PendingIndexRebuild withFailure(final String reason) {
     final JSONObject failed = json.copy();
@@ -278,6 +285,8 @@ public final class PendingIndexRebuild {
     builder.withUnique(unique);
     builder.withPageSize(pageSize);
     builder.withNullStrategy(nullStrategy);
+    // an index over an undeclared property is created again over an undeclared property (issue #16374)
+    builder.withPuttingBack(true);
 
     // Type-specific metadata must be carried over, otherwise the recreated index loses its configuration: a vector
     // index comes back with dimensions 0 and rejects every insert (issue #4359), a full-text one with a different

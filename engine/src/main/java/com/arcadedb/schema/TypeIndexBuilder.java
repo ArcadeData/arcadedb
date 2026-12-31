@@ -100,6 +100,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
   private PendingIndexRebuild pendingDefinition;
   // Whether the request puts back an index the type itself declared and that was just dropped, see withReplayOfOwnIndex()
   private boolean        replayOfOwnIndex;
+  // The index the last create() took away to build its own, see getReplacedIndex()
+  private PendingIndexRebuild replacedIndex;
 
   protected TypeIndexBuilder(final DatabaseInternal database, final String typeName, final String[] propertyNames) {
     super(database, TypeIndex.class);
@@ -420,6 +422,15 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     return builtInCallerTransaction;
   }
 
+  /**
+   * The definition of the index the last {@link #create()} replaced with the one it built ({@link #withReplaceIfIncompatible}), to
+   * create it again when what replaced it is dropped (issue #16374). Null when it replaced none, or when the build failed, which puts
+   * the replaced index back by itself.
+   */
+  public PendingIndexRebuild getReplacedIndex() {
+    return replacedIndex;
+  }
+
   @Override
   public TypeIndex create() {
     // withType(COLUMNAR) records the type on this builder too (a caller may ignore the builder it returns): the COLUMNAR checks of
@@ -429,6 +440,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
 
     built = false;
     builtInCallerTransaction = false;
+    replacedIndex = null;
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
     // Checked before the existing-index lookup below, which needs the requested index type to decide whether an index
@@ -549,6 +561,11 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
             i++;
             continue;
           }
+          if (isCreatedAgain()) {
+            // The index being put back was over an undeclared property, and keyed it as text as every such index does (issue #16374)
+            keyTypes[i++] = Type.STRING;
+            continue;
+          }
           throw new SchemaException(
               "Cannot create the index on type '" + metadata.typeName + "." + actualPropertyName
                   + "' because the property does not exist");
@@ -618,7 +635,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     //
     // Only an explicit withReplaceIfIncompatible reaches here, so nothing is exposed to this window without asking.
     // Set once the replaced index has been dropped: the definition to put back if the new index cannot be built.
-    final ReplacedIndexDefinition[] replaced = new ReplacedIndexDefinition[1];
+    final PendingIndexRebuild[] replaced = new PendingIndexRebuild[1];
 
     // Asked here because below this line there is ALWAYS a transaction, and the answer is about the one that was
     // already there (issue #6324, item 1), and about the buckets this build scans (issue #10450). See
@@ -697,7 +714,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
         }
         if (current != null) {
           // Recorded only once dropped: a refused drop takes nothing away, so there is nothing to put back
-          final ReplacedIndexDefinition definition = ReplacedIndexDefinition.of(current);
+          final PendingIndexRebuild definition = PendingIndexRebuild.of(current);
           current.drop();
           replaced[0] = definition;
         }
@@ -832,6 +849,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       if (builtConcurrently[0] == null && refusedOverConcurrent[0] == null) {
         created = type.getIndexByProperties(metadata.propertyNames, indexType);
         built = true;
+        replacedIndex = replaced[0];
         // A sorted build writes its pages outside any transaction (see the sortedBuild branch above), so nothing of it
         // is left queued on the caller's even when the caller had pending writes
         builtInCallerTransaction = sharesCallerTransaction && !sortedBuild;
@@ -937,9 +955,14 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     return own != null || replayOfOwnIndex ? own : type.getPolymorphicIndexByProperties(metadata.propertyNames, indexType);
   }
 
+  /** Whether the request creates again an index that was dropped, or whose definition is kept, rather than a new one. */
+  private boolean isCreatedAgain() {
+    return puttingBack || replayOfOwnIndex || pendingDefinition != null;
+  }
+
   /** What the index adds to the schema document: nothing when it was just dropped, or a definition of it is kept, and it is put back. */
   private long documentGrowth(final LocalSchema schema, final LocalDocumentType type, final TypeIndex replaced) {
-    if (puttingBack || replayOfOwnIndex || pendingDefinition != null)
+    if (isCreatedAgain())
       return 0L;
     return SchemaDocumentSize.ofIndex(metadata, type.getBuckets(true).size()) - (replaced != null ?
         schema.sizeOfIndexes(List.of(replaced.getName())) :
@@ -1040,35 +1063,6 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
   }
 
   /**
-   * The definition of an index dropped to make room for a replacement, kept so it can be rebuilt if the replacement
-   * fails. Enough to reproduce it: the kind, the uniqueness, the null strategy, the page size, the properties, and the
-   * metadata that carries the collations plus whatever settings the index type keeps of its own (analyzers,
-   * geospatial precision, vector dimensions, ...).
-   */
-  private record ReplacedIndexDefinition(Schema.INDEX_TYPE indexType, boolean unique,
-                                         LSMTreeIndexAbstract.NULL_STRATEGY nullStrategy, int pageSize, String typeName,
-                                         String[] propertyNames, IndexMetadata metadata) {
-
-    static ReplacedIndexDefinition of(final TypeIndex index) {
-      final IndexInternal[] onBuckets = index.getIndexesOnBuckets();
-
-      // Templated off a BUCKET-level metadata rather than built fresh, deliberately: only its concrete subclass knows
-      // the settings of that index type (analyzers, geospatial precision, vector dimensions), and there is no generic
-      // way to copy them onto a new instance. It is read as a TEMPLATE, exactly like the one the normal path builds:
-      // LocalSchema.createBucketIndex takes the collations and the TypeIndex name off it and leaves the rest to the
-      // per-bucket index it creates, so the bucket id it happens to carry never reaches the restored index. Nothing
-      // else reads it either - the index it belongs to is dropped before the restore can run.
-      final IndexMetadata metadata = onBuckets.length > 0 ? onBuckets[0].getMetadata() : null;
-
-      // getPageSizeForNewFile(), not getPageSize(): the value goes back through the creation path, which validates it,
-      // and an index whose current page size is not one creation would accept answers with a legal one instead. Asking
-      // for the raw current size could make the restore fail on exactly the index the restore exists to save (#5713).
-      return new ReplacedIndexDefinition(index.getType(), index.isUnique(), index.getNullStrategy(),
-          index.getPageSizeForNewFile(), index.getTypeName(), index.getPropertyNames().toArray(new String[0]), metadata);
-    }
-  }
-
-  /**
    * Renders why a build failed as the suffix of the reported message: {@code ": <message>"} for the failure and each cause
    * under it that says something the text so far does not, so a wrapper that only names the step ("Cannot build sorted
    * index") cannot hide the reason sitting below it. A cause whose message is already contained in the text, as for a
@@ -1096,27 +1090,19 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
    * A failure to restore is attached to the original error rather than raised: what the caller has to act on is why the
    * new index could not be built, and hiding that behind the second failure would leave them with neither answer.
    */
-  private void restoreReplacedIndex(final ReplacedIndexDefinition replaced, final Throwable failure) {
+  private void restoreReplacedIndex(final PendingIndexRebuild replaced, final Throwable failure) {
     if (replaced == null)
       return;
 
     try {
-      final TypeIndexBuilder restore = database.getSchema().getEmbedded()
-          .buildTypeIndex(replaced.typeName(), replaced.propertyNames()).withType(replaced.indexType());
       // the type's own index, which an index of a super type on the same properties must not refuse (issue #15279)
-      restore.withReplayOfOwnIndex(true);
-      restore.withUnique(replaced.unique());
-      restore.withNullStrategy(replaced.nullStrategy());
-      restore.withPageSize(replaced.pageSize());
-      if (replaced.metadata() != null)
-        restore.withMetadata(replaced.metadata());
-      restore.create();
+      replaced.create(database.getSchema().getEmbedded(), restore -> restore.withReplayOfOwnIndex(true));
     } catch (final Throwable restoreError) {
       failure.addSuppressed(restoreError);
       LogManager.instance().log(this, Level.SEVERE,
           "Cannot restore the index on type '%s' properties %s that was replaced by a failed CREATE INDEX. The type is "
               + "left without an index on those properties", restoreError, replaced.typeName(),
-          Arrays.asList(replaced.propertyNames()));
+          replaced.propertyNames());
     }
   }
 
@@ -1433,7 +1419,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
    * still there, and publishing them is not the answer), for an {@link Error}, and for the sorted build, which never runs on
    * a replicated database and writes outside any transaction.
    */
-  private Callable<Object> restoringReplacedIndexOnFailure(final LocalDocumentType type, final ReplacedIndexDefinition[] replaced,
+  private Callable<Object> restoringReplacedIndexOnFailure(final LocalDocumentType type, final PendingIndexRebuild[] replaced,
       final Boolean[] cleanedInSession, final boolean[] deferralHeld, final boolean sortedBuild, final Throwable[] refusal,
       final Callable<Object> build) {
     return () -> {
