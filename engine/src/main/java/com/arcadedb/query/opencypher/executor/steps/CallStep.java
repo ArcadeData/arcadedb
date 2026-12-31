@@ -25,6 +25,7 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.UnknownProcedureException;
@@ -32,6 +33,7 @@ import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.SimpleCypherStatement;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
@@ -41,6 +43,7 @@ import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
 import com.arcadedb.query.sql.executor.*;
 import com.arcadedb.utility.CollectionUtils;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -73,6 +76,16 @@ import java.util.stream.Stream;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class CallStep extends AbstractExecutionStep {
+  /** What an invocation held by a call that runs up front takes beside its rows: the pair, the list with its array, its iterator. */
+  private static final int HELD_INVOCATION_BYTES = 160;
+
+  /** The heap of the invocations read is given back once it reaches this many bytes, not one invocation at a time. */
+  private static final int GIVE_BACK_BYTES = 16 * 1024;
+
+  /** An invocation held by a call that runs up front: its input row with its rows, and the bytes charged for them. */
+  private record HeldInvocation(Map.Entry<Result, Iterator<?>> pair, long chargedBytes) {
+  }
+
   /** The namespace of an explicit call to a built-in SQL function, {@code CALL sql.abs(-1)}. */
   private static final String SQL_NAMESPACE = "sql";
 
@@ -112,6 +125,12 @@ public class CallStep extends AbstractExecutionStep {
   /** Whether a chained call runs as its rows are read rather than for every input row up front, see {@link #setRunsAsRowsAreRead}. */
   private boolean runsAsRowsAreRead     = false;
   private final CallClause callClause;
+  /**
+   * What a chained call holds when it runs for every input row up front, under the heap budget of all the queries and, when it
+   * only reads, the per-operation cap (issues #15499 and #15808). On the step: the close() of a query reaches the steps, not
+   * their result sets.
+   */
+  private OperationHeapLimit heldRowsLimit;
   /**
    * The procedure streams this step has opened and nobody has read to the end. Concurrent because {@link #close()} may be called
    * from a thread other than the one reading the rows.
@@ -219,7 +238,8 @@ public class CallStep extends AbstractExecutionStep {
    * input rows, which ended the JVM with an {@code OutOfMemoryError} before any step that counts its rows had seen one. The
    * planner asks for it when no later clause writes, or when an eager barrier stands between the call and the next write: the
    * barrier then has the call read for every row before that write, with the rows it holds under both heap limits. A call that
-   * can write, and one a later clause writes behind with no barrier, keep running up front.
+   * can write, and one a later clause writes behind with no barrier, keep running up front, and hold their rows
+   * under the heap limits themselves (see {@link #holdRowsOfEveryInputRow}).
    */
   public void setRunsAsRowsAreRead(final boolean runsAsRowsAreRead) {
     this.runsAsRowsAreRead = runsAsRowsAreRead;
@@ -281,26 +301,8 @@ public class CallStep extends AbstractExecutionStep {
     // (a LIMIT) must not stop the writes, and the rows are pointed at the records as every call left them. A call that only
     // reads runs for an input row when the rows of the one before it were read (see setRunsAsRowsAreRead)
     final Iterator<Map.Entry<Result, Iterator<?>>> pairIter;
-    // Rows of the invocations answered by a count alone (count-only mode), emitted ahead of the materialized ones
-    long countedRows = 0;
     if (!runsAsRowsAreRead) {
-      // Each entry pairs the originating inputRow with the procedure's result iterator.
-      // Pairing is required so variables carried in from preceding WITH/MATCH clauses
-      // can be merged into every yielded result (issue #3996).
-      // Capacity is bounded by nRecords (the upstream batch limit); capped at 1M to guard
-      // against Integer.MAX_VALUE being passed as a "fetch all" sentinel.
-      final List<Map.Entry<Result, Iterator<?>>> allPairs = new ArrayList<>(nRecords > 0 && nRecords < 1000000 ? nRecords : 10);
-      while (prevResults.hasNext()) {
-        final Map.Entry<Result, Iterator<?>> pair = invokeFor(context, prevResults.next());
-        if (pair == null)
-          continue;
-        if (pair.getValue() instanceof CountedRows counted)
-          // Summed per invocation: every input row runs the procedure once and contributes its own rows
-          countedRows += counted.rows;
-        else
-          allPairs.add(pair);
-      }
-      pairIter = allPairs.iterator();
+      pairIter = holdRowsOfEveryInputRow(context, prevResults);
     } else {
       pairIter = new Iterator<>() {
         private Map.Entry<Result, Iterator<?>> nextPair;
@@ -389,6 +391,10 @@ public class CallStep extends AbstractExecutionStep {
             currentIter = pair.getValue();
             currentYielded = false;
           } else {
+            // Every row was handed on: nothing is held anymore, even if the consumer keeps the result set open
+            currentInputRow = null;
+            currentIter = null;
+            releaseHeldRows();
             return false;
           }
         }
@@ -405,7 +411,123 @@ public class CallStep extends AbstractExecutionStep {
       }
     };
 
-    return countedRows > 0 ? countedRowsThen(countedRows, lazyIter) : new IteratorResultSet(lazyIter);
+    return new IteratorResultSet(lazyIter);
+  }
+
+  /**
+   * Runs the call for every input row before the first of its rows is handed on. A call that can write does: a consumer that stops
+   * reading must not stop the writes. So does a call that only reads, ahead of a later clause that writes with no eager barrier in
+   * between: a procedure may read anything, and it reads for every row before that write.
+   * <p>
+   * The rows of an invocation are read, and its stream closed, as soon as another input row follows, and they are held under the
+   * heap budget, with the input row they are merged with: a statement that holds too many is refused instead of exhausting the heap
+   * (issues #15499 and #15808). The per-operation element cap applies to a call that only reads, which is refused before any write.
+   * It does not to one that can write: a bulk load that fits the budget runs whatever its number of rows. One that does not fit is
+   * refused after some of its calls wrote, and the failure of the statement takes those writes back. The rows are pointed at the
+   * records the later calls left when they are handed on, not here.
+   * <p>
+   * The rows of the last invocation are read as they are handed on, as those of a call that streams are: they are not held behind
+   * another's, and the only call of a statement can answer any number of them.
+   *
+   * @return the (input row, rows) pairs, each let go of once it is read, with the heap charged for it: a later step that holds the
+   * rows charges them itself
+   */
+  private Iterator<Map.Entry<Result, Iterator<?>>> holdRowsOfEveryInputRow(final CommandContext context, final ResultSet prevResults) {
+    final ArrayDeque<HeldInvocation> held = new ArrayDeque<>();
+    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+    if (heldRowsLimit == null)
+      heldRowsLimit = SimpleCypherStatement.isWriteProcedureCall(callClause) ?
+          OperationHeapLimit.ofBytes(context, "rows of a procedure call that can write") :
+          OperationHeapLimit.of(context, "procedure call rows ahead of a write");
+    // Charged to an operation of their own, under the limits of the rows the calls answer
+    final OperationHeapLimit inputRowsLimit = heldRowsLimit.child("input rows of a procedure call");
+    try {
+      long rowsHeld = 0;
+      while (prevResults.hasNext()) {
+        guard.check();
+        final Map.Entry<Result, Iterator<?>> pair = invokeFor(context, prevResults.next());
+        if (pair == null)
+          continue;
+        final Iterator<?> rows = pair.getValue();
+        if (rows instanceof CountedRows || !prevResults.hasNext()) {
+          held.add(new HeldInvocation(pair, 0L));
+          continue;
+        }
+
+        final long chargedBefore = heldRowsLimit.getChargedBytes();
+
+        if (rows == PASS_INPUT_ROW) {
+          heldRowsLimit.check(++rowsHeld);
+          inputRowsLimit.chargeElement(pair.getKey(), HELD_INVOCATION_BYTES);
+          held.add(new HeldInvocation(pair, heldRowsLimit.getChargedBytes() - chargedBefore));
+          continue;
+        }
+
+        final long begin = context.isProfiling() ? System.nanoTime() : 0;
+        final List<Object> read = new ArrayList<>();
+        while (rows.hasNext()) {
+          guard.check();
+          final Object row = rows.next();
+          read.add(row);
+          heldRowsLimit.add(++rowsHeld, row);
+        }
+        if (context.isProfiling())
+          cost += System.nanoTime() - begin;
+
+        if (read.isEmpty()) {
+          if (!callClause.isOptional())
+            continue;
+          // The input row goes on once, with the null row
+          ++rowsHeld;
+        }
+        heldRowsLimit.check(rowsHeld);
+        inputRowsLimit.chargeElement(pair.getKey(), HELD_INVOCATION_BYTES);
+        held.add(new HeldInvocation(Map.entry(pair.getKey(), read.iterator()), heldRowsLimit.getChargedBytes() - chargedBefore));
+      }
+    } catch (final RuntimeException e) {
+      held.clear();
+      releaseHeldRows();
+      for (final ProcedureRows rows : openRows)
+        if (openRows.remove(rows))
+          closeAfterFailure(rows.stream, e);
+      // A CALL that ends the statement fails while it is first pulled: there is no result set yet whose close reaches the steps
+      // before it, and an eager barrier among them holds the heap of the rows not read
+      try {
+        super.close();
+      } catch (final RuntimeException closing) {
+        e.addSuppressed(closing);
+      }
+      throw e;
+    }
+
+    return new Iterator<>() {
+      // The invocation being read, and those read before it whose heap was not given back yet
+      private long bytesInUse = 0;
+      private long bytesRead  = 0;
+
+      @Override
+      public boolean hasNext() {
+        return !held.isEmpty();
+      }
+
+      @Override
+      public Map.Entry<Result, Iterator<?>> next() {
+        // Asked for once the rows of the invocation before were all read
+        final HeldInvocation next = held.remove();
+        bytesRead += bytesInUse;
+        bytesInUse = next.chargedBytes();
+        if (bytesRead >= GIVE_BACK_BYTES) {
+          heldRowsLimit.release(bytesRead);
+          bytesRead = 0;
+        }
+        return next.pair();
+      }
+    };
+  }
+
+  private void releaseHeldRows() {
+    if (heldRowsLimit != null)
+      heldRowsLimit.release();
   }
 
   /**
@@ -777,7 +899,7 @@ public class CallStep extends AbstractExecutionStep {
         return null;
 
       // Execute the function with arguments
-      final Object result = function.execute(args.toArray());
+      final Object result = StatementDeadlineScope.call(function, args.toArray(), context);
       if (result == null)
         return functionResult(null);
 
@@ -800,6 +922,9 @@ public class CallStep extends AbstractExecutionStep {
       // a conflict keeps its type, OPTIONAL or not: Database.transaction(..., retries) retries on it (#9487). So does a refusal of
       // the heap limits (#10160)
       throw refusal;
+    } catch (final TimeoutException | QueryTerminatedException stopped) {
+      // the statement has to stop, OPTIONAL or not: it is not a failure of the function
+      throw stopped;
     } catch (final Exception e) {
       if (callClause.isOptional())
         return null;
@@ -1010,10 +1135,11 @@ public class CallStep extends AbstractExecutionStep {
 
   /**
    * Closes the streams of the procedures this step called whose rows were not read to the end, which gives back what they hold
-   * (issue #10150), then the steps before it.
+   * (issue #10150), gives back the heap of the rows held by a call that ran up front, then closes the steps before it.
    */
   @Override
   public void close() {
+    releaseHeldRows();
     RuntimeException failure = null;
     for (final ProcedureRows rows : openRows)
       try {

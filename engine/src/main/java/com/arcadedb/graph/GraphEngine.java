@@ -22,10 +22,12 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.DeferredExistenceChecks;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.ImmutableDocument;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
@@ -34,10 +36,11 @@ import com.arcadedb.database.RecordEventsRegistry;
 import com.arcadedb.database.RecordInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
-import com.arcadedb.exception.BrokenChunkChainException;
-import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.engine.MutablePage;
+import com.arcadedb.exception.BrokenChunkChainException;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
@@ -48,6 +51,7 @@ import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.exception.VertexNotFoundException;
 import com.arcadedb.graph.olap.NodeIdMapping;
+import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -77,6 +81,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.LongConsumer;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 /**
@@ -116,7 +121,7 @@ public class GraphEngine {
   private static final boolean[]        SKIP_SELF_LOOPS  = { true };
 
   // THE ENTRIES THE EDGE LIST OF THE NEAR END OF A BOUND PAIR IS WALKED ALONE BEFORE THE FAR END IS LOOKED AT, SEE
-  // shorterFarEnd(): A SHORT LIST ANSWERS WITHOUT LOADING THE OTHER VERTEX OR ITS LIST (ISSUE #11699)
+  // farEndIfShorter(): A SHORT LIST ANSWERS WITHOUT LOADING THE OTHER VERTEX OR ITS LIST (ISSUE #11699)
   private static final int              BOUND_PAIR_HEAD_START = 64;
   private static final String[]           ANY_EDGE_TYPE = new String[0];
   private static final Vertex.DIRECTION[] ONLY_OUT      = { Vertex.DIRECTION.OUT };
@@ -230,7 +235,8 @@ public class GraphEngine {
     if (type instanceof EdgeType edgeType && !edgeType.isBidirectional()) {
       final TransactionContext tx = database.getTransactionIfExists();
       // THE TARGET HOLDS NO TRACE OF THE EDGE, SO THE COMMIT HAS TO CHECK IT STILL EXISTS (ISSUE #8986)
-      if (tx != null)
+      // A TARGET IN A LINKED DATABASE IS NOT CHECKED AT COMMIT: THE TWO DATABASES SHARE NO TRANSACTION (#15819)
+      if (tx != null && RID.linkOf(target.getBucketId()) == 0)
         tx.addUnidirectionalEdgeTarget(target);
       // ONLY WHILE A QUERY OF THE TRANSACTION HOLDS A SCAN: A BULK LOAD THAT NEVER READS THE INCOMING SIDE KEEPS NOTHING
       final UnidirectionalEdgeChanges changes = tx != null ? tx.getUnidirectionalEdgeChangesIfAny() : null;
@@ -313,6 +319,9 @@ public class GraphEngine {
 
   private ImmutableLightEdge newLightEdge(final VertexInternal fromVertex, final String edgeTypeName, final Identifiable toVertex,
                                           final boolean wireIncoming) {
+    if (startsOwnTransaction())
+      return inOwnTransaction(() -> newLightEdge(fromVertex, edgeTypeName, toVertex, wireIncoming));
+
     if (toVertex == null)
       throw new IllegalArgumentException("Destination vertex is null");
 
@@ -330,15 +339,23 @@ public class GraphEngine {
     checkCreateGrant(database, edgeType);
     if (!edgeType.isBidirectional())
       checkUnidirectionalDestinationExists(database.getTransactionIfExists(), toVertex.getIdentity());
+    else if (RID.linkOf(toVertex.getIdentity().getBucketId()) > 0)
+      throw lightweightIntoLinkedDatabase(toVertex.getIdentity());
 
     checkLightEdgeUniqueness(fromVertex, edgeType, toVertex.getIdentity());
 
     final ImmutableLightEdge edge = new ImmutableLightEdge(database, edgeType, edgeType.getFirstBucketId(),
         fromVertexRID, toVertex.getIdentity());
 
+    // the edge is its entries in the two lists, so nothing is there yet when the first one is refused
     connectOutgoingEdge(fromVertex, toVertex, edge);
-    if (wireIncoming && edgeType.isBidirectional())
-      connectIncomingEdge(toVertex, fromVertex.getIdentity(), edge.getIdentity());
+    try {
+      if (wireIncoming && edgeType.isBidirectional())
+        connectIncomingEdge(toVertex, fromVertex.getIdentity(), edge.getIdentity());
+    } catch (final RuntimeException | Error e) {
+      failedHalfway(database, "creating an edge of type '" + edgeTypeName + "'", e);
+      throw e;
+    }
 
     return edge;
   }
@@ -472,6 +489,12 @@ public class GraphEngine {
   private void checkUnidirectionalDestinationExists(final TransactionContext tx, final RID toVertexRID) {
     if (toVertexRID == null)
       throw new IllegalArgumentException("Target vertex is not persistent. Call save() on vertex first");
+    if (RID.linkOf(toVertexRID.getBucketId()) > 0) {
+      // #15819: THROWS WHEN THE RECORD DOES NOT EXIST IN THE LINKED DATABASE
+      if (!(database.lookupByRID(toVertexRID, true) instanceof Vertex))
+        throw new IllegalArgumentException("Record " + toVertexRID + " is not a vertex");
+      return;
+    }
     // A destination this transaction deleted was refused before this, by checkEndpointsNotDeletedInTransaction: a cached copy is a
     // live record
     if (tx != null && tx.getRecordFromCache(toVertexRID) != null)
@@ -496,6 +519,11 @@ public class GraphEngine {
   private MutableEdge createEdge(final VertexInternal fromVertex, String edgeTypeName, final Identifiable toVertex,
                                  final boolean wireIncoming, final Consumer<MutableEdge> initializer,
                                  final Object... edgeProperties) {
+    if (startsOwnTransaction()) {
+      final String typeName = edgeTypeName;
+      return inOwnTransaction(() -> createEdge(fromVertex, typeName, toVertex, wireIncoming, initializer, edgeProperties));
+    }
+
     if (toVertex == null)
       throw new IllegalArgumentException("Destination vertex is null");
 
@@ -529,6 +557,8 @@ public class GraphEngine {
     checkCreateGrant(database, type);
     if (!type.isBidirectional())
       checkUnidirectionalDestinationExists(database.getTransactionIfExists(), toVertex.getIdentity());
+    else
+      checkLinkedDestination(type, toVertex.getIdentity());
 
     if (type.isLightweight()) {
       // The storage shape is a property of the type, not of the call: on a LIGHTWEIGHT type every edge is stored
@@ -545,9 +575,15 @@ public class GraphEngine {
       final MutableLightEdge lightEdge = new MutableLightEdge(database, type, fromVertexRID, toVertex.getIdentity());
       if (initializer != null)
         initializer.accept(lightEdge);
+      // the edge is its entries in the two lists, so nothing is there yet when the first one is refused
       connectOutgoingEdge(fromVertex, toVertex, lightEdge);
-      if (wireIncoming && type.isBidirectional())
-        connectIncomingEdge(toVertex, fromVertexRID, lightEdge.getIdentity());
+      try {
+        if (wireIncoming && type.isBidirectional())
+          connectIncomingEdge(toVertex, fromVertexRID, lightEdge.getIdentity());
+      } catch (final RuntimeException | Error e) {
+        failedHalfway(database, "creating an edge of type '" + type.getName() + "'", e);
+        throw e;
+      }
 
       return lightEdge;
     }
@@ -563,15 +599,62 @@ public class GraphEngine {
     final VertexInternal source = (VertexInternal) newEdgeEndpoint(edge, Vertex.DIRECTION.OUT, fromVertex);
     final Identifiable destination = newEdgeEndpoint(edge, Vertex.DIRECTION.IN, toVertex);
 
-    // A VETO LEAVES THE EDGE WITHOUT AN IDENTITY: WIRING IT WOULD HAND THE ADJACENCY LIST A null RID (issue #10085)
-    if (!(bucketName != null ? edge.saveReportingVeto(bucketName) : edge.saveReportingVeto()))
-      return null;
+    try {
+      // A VETO LEAVES THE EDGE WITHOUT AN IDENTITY: WIRING IT WOULD HAND THE ADJACENCY LIST A null RID (issue #10085)
+      if (!(bucketName != null ? edge.saveReportingVeto(bucketName) : edge.saveReportingVeto()))
+        return null;
 
-    connectOutgoingEdge(source, destination, edge);
-    if (wireIncoming && type.isBidirectional())
-      connectIncomingEdge(destination, source.getIdentity(), edge.getIdentity());
+      connectOutgoingEdge(source, destination, edge);
+      if (wireIncoming && type.isBidirectional())
+        connectIncomingEdge(destination, source.getIdentity(), edge.getIdentity());
+    } catch (final RuntimeException | Error e) {
+      // without an identity the record was not stored, or its save took it back
+      if (edge.getIdentity() != null)
+        failedHalfway(database, "creating an edge of type '" + type.getName() + "'", e);
+      throw e;
+    }
 
     return edge;
+  }
+
+  /** Whether a write is asked with no transaction running, on a database that opens one by itself (auto-transaction). */
+  private boolean startsOwnTransaction() {
+    return database.isAutoTransaction() && !database.isTransactionActive();
+  }
+
+  /**
+   * Runs an operation of several writes in one transaction of its own. Left to each write, the implicit transaction committed the record
+   * of an edge before the lists of its vertices were written, so a failure there had nothing to take back (issue #16036).
+   */
+  private <T> T inOwnTransaction(final Supplier<T> operation) {
+    final DatabaseInternal db = database.getWrappedDatabaseInstance();
+    db.begin();
+    try {
+      final T result = operation.get();
+      db.commit();
+      return result;
+    } catch (final RuntimeException | Error e) {
+      try {
+        if (db.isTransactionActive())
+          db.rollback();
+      } catch (final RuntimeException rollbackFailure) {
+        // the caller is told why the operation failed, not that its rollback did too
+        e.addSuppressed(rollbackFailure);
+      }
+      throw e;
+    }
+  }
+
+  private static boolean isDeletedInTransaction(final DatabaseInternal database, final RID rid) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    return tx != null && rid != null && tx.isDeletedInTransaction(rid);
+  }
+
+  /** {@link TransactionContext#failedHalfway} of the transaction that runs, if one does. */
+  private static void failedHalfway(final DatabaseInternal database, final String operation, final Throwable cause) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null && tx.isActive())
+      tx.failedHalfway(operation, cause);
   }
 
   /**
@@ -605,6 +688,12 @@ public class GraphEngine {
     }
     if (!(record instanceof Vertex vertex))
       throw new IllegalArgumentException("Cannot create an edge whose " + side + " is " + named + ": it is not a vertex");
+    if (direction == Vertex.DIRECTION.IN && vertex instanceof LinkedVertex) {
+      // #15819: AN EDGE CAN END IN A LINKED DATABASE, ON THE SAME TERMS AS WITH A TO THAT NAMES ITS VERTEX
+      if (edge.getType() instanceof EdgeType type && type.isBidirectional())
+        checkLinkedDestination(type, named);
+      return vertex;
+    }
     return getMostUpdatedVertex(asVertexInternal(vertex));
   }
 
@@ -656,9 +745,15 @@ public class GraphEngine {
     // EVERY LIGHTWEIGHT EDGE IS CREATED THROUGH HERE (Java API, SQL, Cypher, async): A REGULAR ONE WAS ALREADY REPORTED
     // BY ITS RECORD'S save(). A LISTENER THAT THROWS FAILS THE CREATION, AS A RECORD LISTENER DOES: THE APPEND ABOVE IS
     // IN THE SAME TRANSACTION, SO ITS ROLLBACK TAKES THE EDGE BACK OUT
+    // (a caller that handles the failure cannot commit the entry, issue #16036)
     if (edge instanceof LightEdge)
-      for (final EdgeWriteListener listener : edgeWriteListeners)
-        listener.onLightEdgeCreated(edge);
+      try {
+        for (final EdgeWriteListener listener : edgeWriteListeners)
+          listener.onLightEdgeCreated(edge);
+      } catch (final RuntimeException | Error e) {
+        failedHalfway(database, "creating an edge of type '" + edge.getTypeName() + "'", e);
+        throw e;
+      }
   }
 
   /**
@@ -671,9 +766,9 @@ public class GraphEngine {
    *                      {@link MutableVertex#newEdge(String, Identifiable, boolean, Object...)} refuses it. This check runs on
    *                      every connection before any edge of the batch is created, as do the checks of every destination (one
    *                      this transaction deleted, or one of a unidirectional type that does not exist), so these refusals leave
-   *                      nothing behind; a failure met later while creating the edges (a property, a duplicated key) can still
-   *                      leave the earlier edges of the batch in the caller's transaction. {@code true} is
-   *                      what every type accepts, and a unidirectional type still gets no incoming side.
+   *                      nothing behind; after a failure met later, once an edge of the batch was created (a property of the next
+   *                      one), the caller's transaction cannot be committed (see {@link TransactionContext#failedHalfway}).
+   *                      {@code true} is what every type accepts, and a unidirectional type still gets no incoming side.
    *
    * @throws IllegalArgumentException if {@code bidirectional} is {@code false} and a connection names a bidirectional edge type
    */
@@ -682,6 +777,11 @@ public class GraphEngine {
 
     if (connections == null || connections.isEmpty())
       return Collections.emptyList();
+
+    if (startsOwnTransaction()) {
+      final VertexInternal source = sourceVertex;
+      return inOwnTransaction(() -> newEdges(source, connections, bidirectional));
+    }
 
     final RID sourceVertexRID = sourceVertex.getIdentity();
     checkEndpointsNotDeletedInTransaction(database, sourceVertexRID, null);
@@ -701,6 +801,8 @@ public class GraphEngine {
       checkDestinationNotDeletedInTransaction(tx, destinationRID);
       if (!edgeType.isBidirectional())
         checkUnidirectionalDestinationExists(tx, destinationRID);
+      else
+        checkLinkedDestination(edgeType, destinationRID);
       edgeTypes[i] = edgeType;
     }
 
@@ -708,87 +810,103 @@ public class GraphEngine {
     final List<Pair<Identifiable, Identifiable>> outEdgePairs = new ArrayList<>();
     List<Pair<Identifiable, Identifiable>> inEdgePairs = null;
 
-    for (int i = 0; i < size; ++i) {
-      final CreateEdgeOperation connection = connections.get(i);
-      final Identifiable destinationVertex = connection.destinationVertex;
-
-      final EdgeType edgeType = edgeTypes[i];
-
-      // THE STORAGE SHAPE IS A PROPERTY OF THE TYPE, NOT OF THE CALL: A LIGHTWEIGHT EDGE TAKES THE SINGLE-EDGE PATH, WHICH REFUSES
-      // PROPERTIES, CHECKS UNIQUENESS AND CREATE_RECORD AND NOTIFIES THE LIGHT-EDGE LISTENERS, INSTEAD OF STORING A RECORD (issue #10136)
-      if (edgeType.isLightweight()) {
-        // AN EARLIER LIGHT EDGE OF THIS BATCH MAY HAVE CREATED THE OUT LIST ON THE TRANSACTION'S COPY OF THE VERTEX: THE UNIQUENESS
-        // CHECK HAS TO READ THAT COPY, OR A UNIQUE TYPE ACCEPTS THE SAME PAIR TWICE IN ONE BATCH
-        final MutableEdge lightEdge = createEdge(getMostUpdatedVertex(sourceVertex), connection.edgeTypeName, destinationVertex,
-            true, null, connection.edgeProperties);
-        if (lightEdge != null)
-          edges.add(lightEdge);
-        continue;
-      }
-
-      final MutableEdge edge = new MutableEdge(database, edgeType, sourceVertexRID, destinationVertex.getIdentity());
-
-      if (connection.edgeProperties != null && connection.edgeProperties.length > 0)
-        setProperties(edge, connection.edgeProperties);
-
-      // AN @out / @in AMONG THE PROPERTIES NAMED ANOTHER ENDPOINT FOR THE RECORD: THE LISTS FOLLOW THE RECORD (issue #12247), AND A
-      // REFUSED ENDPOINT STORES NOTHING OF THIS EDGE
-      final Identifiable source = newEdgeEndpoint(edge, Vertex.DIRECTION.OUT, sourceVertex);
-      final Identifiable destination = newEdgeEndpoint(edge, Vertex.DIRECTION.IN, destinationVertex);
-
-      // A REFUSED EDGE HAS NO IDENTITY TO WIRE: IT IS LEFT OUT, AND THE RETURNED LIST HOLDS ONLY THE EDGES CREATED (issue #10085)
-      if (!edge.saveReportingVeto())
-        continue;
-
-      if (source != sourceVertex) {
-        // THE RECORD NAMES ANOTHER SOURCE: THE EDGE BELONGS TO THE OUT LIST OF THAT VERTEX, NOT TO THE BATCH OF sourceVertex
-        connectOutgoingEdge((VertexInternal) source, destination, edge);
-        if (edgeType.isBidirectional())
-          connectIncomingEdge(destination, source.getIdentity(), edge.getIdentity());
-        edges.add(edge);
-        continue;
-      }
-
-      recordCreated(edgeType, edge, sourceVertexRID, destination.getIdentity());
-
-      final Pair<Identifiable, Identifiable> pair = new Pair<>(edge, destination);
-      outEdgePairs.add(pair);
-      // THE INCOMING SIDE IS A PROPERTY OF THE TYPE, NOT OF THE CALL: A UNIDIRECTIONAL TYPE HAS NONE (issue #10268)
-      if (edgeType.isBidirectional()) {
-        if (inEdgePairs == null)
-          inEdgePairs = new ArrayList<>(size);
-        inEdgePairs.add(pair);
-      }
-
-      edges.add(edge);
-    }
-
-    // EVERY EDGE WAS REFUSED: NOTHING TO WIRE, AND NO EDGE LIST TO CREATE FOR IT
-    if (outEdgePairs.isEmpty())
-      return edges;
-
-    // No eager modify() - see connectOutgoingEdge.
-    // #11590: inside the edge-append window, see appendToEdgeList
-    if (tx != null)
-      tx.beginEdgeAppend();
+    MutableEdge last = null;
     try {
-      getOrCreateEdgeList(sourceVertex, Vertex.DIRECTION.OUT).addAll(outEdgePairs);
-    } finally {
-      if (tx != null)
-        tx.endEdgeAppend();
-    }
+      for (int i = 0; i < size; ++i) {
+        final CreateEdgeOperation connection = connections.get(i);
+        final Identifiable destinationVertex = connection.destinationVertex;
 
-    if (inEdgePairs != null)
-      for (int i = 0; i < inEdgePairs.size(); ++i) {
-        final Pair<Identifiable, Identifiable> edge = inEdgePairs.get(i);
-        // (destination, SOURCE VERTEX, EDGE): THE LAST TWO WERE PASSED SWAPPED, SO THE IN LIST NAMED THE VERTEX AS THE EDGE
-        connectIncomingEdge(edge.getSecond(), sourceVertexRID, edge.getFirst().getIdentity());
+        final EdgeType edgeType = edgeTypes[i];
+
+        // THE STORAGE SHAPE IS A PROPERTY OF THE TYPE, NOT OF THE CALL: A LIGHTWEIGHT EDGE TAKES THE SINGLE-EDGE PATH, WHICH REFUSES
+        // PROPERTIES, CHECKS UNIQUENESS AND CREATE_RECORD AND NOTIFIES THE LIGHT-EDGE LISTENERS, INSTEAD OF STORING A RECORD (issue #10136)
+        if (edgeType.isLightweight()) {
+          // AN EARLIER LIGHT EDGE OF THIS BATCH MAY HAVE CREATED THE OUT LIST ON THE TRANSACTION'S COPY OF THE VERTEX: THE UNIQUENESS
+          // CHECK HAS TO READ THAT COPY, OR A UNIQUE TYPE ACCEPTS THE SAME PAIR TWICE IN ONE BATCH
+          final MutableEdge lightEdge = createEdge(getMostUpdatedVertex(sourceVertex), connection.edgeTypeName, destinationVertex,
+              true, null, connection.edgeProperties);
+          if (lightEdge != null)
+            edges.add(lightEdge);
+          continue;
+        }
+
+        final MutableEdge edge = new MutableEdge(database, edgeType, sourceVertexRID, destinationVertex.getIdentity());
+        last = edge;
+
+        if (connection.edgeProperties != null && connection.edgeProperties.length > 0)
+          setProperties(edge, connection.edgeProperties);
+
+        // AN @out / @in AMONG THE PROPERTIES NAMED ANOTHER ENDPOINT FOR THE RECORD: THE LISTS FOLLOW THE RECORD (issue #12247), AND A
+        // REFUSED ENDPOINT STORES NOTHING OF THIS EDGE
+        final Identifiable source = newEdgeEndpoint(edge, Vertex.DIRECTION.OUT, sourceVertex);
+        final Identifiable destination = newEdgeEndpoint(edge, Vertex.DIRECTION.IN, destinationVertex);
+
+        // A REFUSED EDGE HAS NO IDENTITY TO WIRE: IT IS LEFT OUT, AND THE RETURNED LIST HOLDS ONLY THE EDGES CREATED (issue #10085)
+        if (!edge.saveReportingVeto())
+          continue;
+
+        if (source != sourceVertex) {
+          // THE RECORD NAMES ANOTHER SOURCE: THE EDGE BELONGS TO THE OUT LIST OF THAT VERTEX, NOT TO THE BATCH OF sourceVertex
+          connectOutgoingEdge((VertexInternal) source, destination, edge);
+          if (edgeType.isBidirectional())
+            connectIncomingEdge(destination, source.getIdentity(), edge.getIdentity());
+          edges.add(edge);
+          continue;
+        }
+
+        recordCreated(edgeType, edge, sourceVertexRID, destination.getIdentity());
+
+        final Pair<Identifiable, Identifiable> pair = new Pair<>(edge, destination);
+        outEdgePairs.add(pair);
+        // THE INCOMING SIDE IS A PROPERTY OF THE TYPE, NOT OF THE CALL: A UNIDIRECTIONAL TYPE HAS NONE (issue #10268)
+        if (edgeType.isBidirectional()) {
+          if (inEdgePairs == null)
+            inEdgePairs = new ArrayList<>(size);
+          inEdgePairs.add(pair);
+        }
+
+        edges.add(edge);
       }
 
-    return edges;
+      // EVERY EDGE WAS REFUSED: NOTHING TO WIRE, AND NO EDGE LIST TO CREATE FOR IT
+      if (outEdgePairs.isEmpty())
+        return edges;
+
+      // No eager modify() - see connectOutgoingEdge.
+      // #11590: inside the edge-append window, see appendToEdgeList
+      if (tx != null)
+        tx.beginEdgeAppend();
+      try {
+        getOrCreateEdgeList(sourceVertex, Vertex.DIRECTION.OUT).addAll(outEdgePairs);
+      } finally {
+        if (tx != null)
+          tx.endEdgeAppend();
+      }
+
+      if (inEdgePairs != null)
+        for (int i = 0; i < inEdgePairs.size(); ++i) {
+          final Pair<Identifiable, Identifiable> edge = inEdgePairs.get(i);
+          // (destination, SOURCE VERTEX, EDGE): THE LAST TWO WERE PASSED SWAPPED, SO THE IN LIST NAMED THE VERTEX AS THE EDGE
+          connectIncomingEdge(edge.getSecond(), sourceVertexRID, edge.getFirst().getIdentity());
+        }
+
+      return edges;
+    } catch (final RuntimeException | Error e) {
+      if (!edges.isEmpty() || last != null && last.getIdentity() != null)
+        failedHalfway((DatabaseInternal) database, "creating " + size + " edges", e);
+      throw e;
+    }
   }
 
   public void connectIncomingEdge(final Identifiable toVertex, final RID fromVertexRID, final RID edgeRID) {
+    if (RID.linkOf(toVertex.getIdentity().getBucketId()) > 0) {
+      // #15819: WRITTEN IN THE LINKED DATABASE BY THE COMMIT
+      if (edgeRID.getPosition() < 0)
+        throw lightweightIntoLinkedDatabase(toVertex.getIdentity());
+      LinkedCommit.edgeCreated(database, edgeRID, toVertex.getIdentity(), fromVertexRID);
+      return;
+    }
+
     // No eager modify() - see connectOutgoingEdge. On a super-node target the eager MutableVertex would
     // serialise every concurrent append on the target vertex file's commit lock, which measured as THE
     // bottleneck (all writers queueing one replication round each) regardless of the edge-list layout.
@@ -796,6 +914,28 @@ public class GraphEngine {
     // ONLY THE RID REACHES HERE: A LIGHTWEIGHT EDGE HAS NO RECORD, SO ITS RID CARRIES A NEGATIVE POSITION (see disconnectEndpoint)
     if (edgeRID.getPosition() < 0)
       lightEdgeEntryAppended(toVertex.getIdentity(), Vertex.DIRECTION.IN, edgeRID.getBucketId(), fromVertexRID);
+  }
+
+  /** Takes the entry of {@code edgeRID}, an edge of a linked database, out of the incoming list of {@code vertex} (issue #15819). */
+  public void disconnectIncomingEdge(final Vertex vertex, final RID edgeRID) {
+    final EdgeLinkedList list = getEdgeHeadChunkForWrite(getMostUpdatedVertex(asVertexInternal(vertex)), Vertex.DIRECTION.IN);
+    if (list != null)
+      list.removeEdgeRID(edgeRID);
+  }
+
+  static UnsupportedOperationException lightweightIntoLinkedDatabase(final RID destination) {
+    return new UnsupportedOperationException("An edge of a LIGHTWEIGHT type cannot end in " + destination
+        + ", a vertex of a linked database, unless the type is UNIDIRECTIONAL");
+  }
+
+  /** Refuses, before anything is stored, an edge whose destination is in a linked database that cannot hold its other end (issue #15819). */
+  private void checkLinkedDestination(final EdgeType type, final RID destination) {
+    if (destination == null || RID.linkOf(destination.getBucketId()) == 0)
+      return;
+    if (type.isLightweight())
+      throw lightweightIntoLinkedDatabase(destination);
+    LinkedCommit.checkDestination(database, destination);
+    checkUnidirectionalDestinationExists(null, destination);
   }
 
   /**
@@ -825,6 +965,8 @@ public class GraphEngine {
    */
   private static VertexInternal asVertexInternal(final Identifiable identifiable) {
     final Vertex vertex = identifiable.asVertex();
+    if (vertex instanceof LinkedVertex)
+      throw DatabaseLinks.readOnly("Writing the edges of", vertex.getIdentity());
     return vertex instanceof VertexInternal vertexInternal ? vertexInternal : (VertexInternal) vertex.getRecord();
   }
 
@@ -1500,7 +1642,7 @@ public class GraphEngine {
     // THE HEADS ARE READ FROM THE TRANSACTION'S INSTANCE: A HANDLE TAKEN BEFORE AN APPEND WOULD HIDE THE NEWEST EDGES
     final VertexInternal source = getMostUpdatedVertex(vertex);
     final EdgeBucketMask mask;
-    if (edgeTypes != null && edgeTypes.length > 0) {
+    if (edgeTypes != null && edgeTypes.length > 0 || DatabaseLinks.canHideEdges(database)) {
       mask = EdgeBucketMask.of(database, edgeTypes);
       if (mask == null)
         return 0L;
@@ -1529,9 +1671,11 @@ public class GraphEngine {
    * edge: one edge too many in the endpoint's degree and one integrity error, under concurrency only. Splitting the
    * resolution from the mutation, and reading the head through the strict {@link #getEdgeHeadChunkForWrite}, makes
    * that window a retry instead.
+   *
+   * @return whether the delete removed the edge (see {@link #deleteEdge(Edge, RID, Vertex.DIRECTION)})
    */
-  public void deleteEdge(final Edge edge) {
-    deleteEdge(edge, null, null);
+  public boolean deleteEdge(final Edge edge) {
+    return deleteEdge(edge, null, null);
   }
 
   /**
@@ -1567,21 +1711,38 @@ public class GraphEngine {
    * disconnect at all.
    *
    * @param skipDirection the one list of {@code skipEndpoint} to leave alone, or {@code null} for both of them
+   *
+   * @return false when the edge record was not there to remove (issue #13190): the entries the endpoints still held are
+   * disconnected all the same, but no record was removed, so the caller must not count the delete in the bucket's record
+   * counter nor report it to the delete listeners. True when the record was removed, and for a lightweight edge, which
+   * has no record
    */
-  public void deleteEdge(final Edge edge, final RID skipEndpoint, final Vertex.DIRECTION skipDirection) {
-    final Database database = edge.getDatabase();
+  public boolean deleteEdge(final Edge edge, final RID skipEndpoint, final Vertex.DIRECTION skipDirection) {
     if (edge.getType() instanceof EdgeType edgeType && !edgeType.isBidirectional()
-        && this.database.getTransactionIfExists() instanceof TransactionContext tx
+        && database.getTransactionIfExists() instanceof TransactionContext tx
         && tx.getUnidirectionalEdgeChangesIfAny() instanceof UnidirectionalEdgeChanges changes && changes.isRecording())
       changes.edgeDeleted(edge.getIdentity());
 
     checkEdgeRecordNotReplaced(edge);
 
-    disconnectEndpoint(edge, Vertex.DIRECTION.OUT, skipEndpoint, skipDirection);
-    disconnectEndpoint(edge, Vertex.DIRECTION.IN, skipEndpoint, skipDirection);
+    boolean changed = false;
+    try {
+      changed = disconnectEndpoint(edge, Vertex.DIRECTION.OUT, skipEndpoint, skipDirection);
+      changed |= disconnectEndpoint(edge, Vertex.DIRECTION.IN, skipEndpoint, skipDirection);
+      return deleteEdgeRecord(edge);
+    } catch (final RuntimeException | Error e) {
+      // a part of the delete is in the transaction: counted, for the delete of the record to see it (LocalDatabase.failedInDelete)
+      if (changed)
+        database.getTransaction().countCompletedRecordWrite();
+      throw e;
+    }
+  }
 
+  /** The record alone. @return false when it was gone already */
+  private boolean deleteEdgeRecord(final Edge edge) {
     final RID edgeRID = edge.getIdentity();
-    if (edgeRID != null && !(edge instanceof LightEdge))
+    // A RECORD-LESS RID NAMES NO SLOT: THERE IS NO RECORD TO REMOVE (THE BUCKET ANSWERED IT WITH A NOT-FOUND THAT WAS IGNORED)
+    if (edgeRID != null && !(edge instanceof LightEdge) && edgeRID.getPosition() >= 0)
       // DELETE EDGE RECORD TOO
       try {
         // The physical removal only: on the DELETE PATH the index cleanup has already happened. This method is
@@ -1598,22 +1759,28 @@ public class GraphEngine {
         // coincidence - the bucket handed the just-freed slot straight back, so the stale entry landed on the new
         // record with the same key - which a second bucket, a concurrent allocation taking the slot, or a UNIQUE
         // index all break. A NEW caller inherits the same obligation.
-        final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(edge.getIdentity().getBucketId());
+        final LocalBucket bucket = (LocalBucket) edge.getDatabase().getSchema().getBucketById(edge.getIdentity().getBucketId());
         bucket.deleteRecord(edge.getIdentity());
       } catch (final RecordNotFoundException e) {
-        // ALREADY DELETED: IGNORE IT, unless a concurrent transaction deleted the edge this one READ (#10263, as #8984 does
-        // for a document). The caller counts the delete in the bucket's record counter, so a delete of a record that is no
-        // longer there drifts count(*) one behind the bucket for good. Retrying re-reads the data and no longer sees it
+        // A concurrent transaction deleted the edge this one READ (#10263, as #8984 does for a document): retrying re-reads
+        // the data and no longer sees it
         if (wasDeletedConcurrently(edge))
           throw concurrentEdgeDelete(edgeRID, e);
+        // ALREADY GONE: deleted before this transaction read it, through a handle loaded by an earlier transaction (issue
+        // #13190), or the ghost of entries that outlived it. Nothing was removed, and the caller is told: counting the delete
+        // in the bucket's record counter drifts count(*) one behind the bucket for good
+        return false;
       }
+    return true;
   }
 
   /**
    * Removes {@code edge} from the edge list of its endpoint in {@code direction}, unless that list is the one the
    * caller handles itself (see {@link #deleteEdge(Edge, RID, Vertex.DIRECTION)}).
+   *
+   * @return whether an entry was removed
    */
-  private void disconnectEndpoint(final Edge edge, final Vertex.DIRECTION direction, final RID skipEndpoint,
+  private boolean disconnectEndpoint(final Edge edge, final Vertex.DIRECTION direction, final RID skipEndpoint,
       final Vertex.DIRECTION skipDirection) {
     final boolean lightweight = edge instanceof LightEdge || edge.getIdentity().getPosition() < 0;
     if (skipEndpoint != null && (skipDirection == null || skipDirection == direction) && skipEndpoint.equals(
@@ -1624,12 +1791,19 @@ public class GraphEngine {
         // trigger that took it out first, through this transaction. Counting it then over-counts by one, which can only
         // hide a stale view (the delete lost, as before #10302), never invent a conflict
         lightEdgeEntriesRemoved(skipEndpoint, direction, edge, 1);
-      return;
+      return false;
+    }
+
+    if (direction == Vertex.DIRECTION.IN && !lightweight && edge.getIn() != null && RID.linkOf(edge.getIn().getBucketId()) > 0
+        && edge.getType() instanceof EdgeType type && type.isBidirectional()) {
+      // #15819: THE LIST IS IN THE LINKED DATABASE, THE COMMIT WRITES IT
+      LinkedCommit.edgeDeleted(database, edge.getIdentity(), edge.getIn());
+      return true;
     }
 
     final VertexInternal endpoint = resolveEndpointToDisconnect(edge, direction);
     if (endpoint == null)
-      return;
+      return false;
 
     final EdgeLinkedList list;
     try {
@@ -1645,34 +1819,38 @@ public class GraphEngine {
       // Narrow on purpose: ONLY the endpoint vertex being absent. A RecordNotFoundException from anywhere else in
       // the read - a chunk of a list that does exist - is the #5670 case and must keep reaching the caller as the
       // retryable conflict getEdgeHeadChunkForWrite turned it into, or the back-reference outlives its edge again.
+      refuseIfEndpointWasBeingPublished(edge, direction, endpoint.getIdentity());
       LogManager.instance()
           .log(this, Level.FINE, "Cannot disconnect edge %s from its %s endpoint %s: the vertex no longer exists", e,
               edge.getIdentity(), direction, endpoint.getIdentity());
-      return;
+      return false;
     }
     final int removed = list == null ? 0 : list.removeEdge(edge);
     if (removed > 0) {
       if (lightweight)
         // ONE ENTRY AT MOST, STRIPED OR NOT (#10314)
         lightEdgeEntriesRemoved(endpoint.getIdentity(), direction, edge, removed);
-      return;
+      return true;
     }
 
     if (direction == Vertex.DIRECTION.IN && edge.getType() instanceof EdgeType edgeType && !edgeType.isBidirectional())
       // A UNIDIRECTIONAL EDGE IS NEVER IN THE IN LIST: NOTHING WAS MISSED
-      return;
+      return false;
+
+    // #16313: THE COMMITTED LIST THE CHECKS BELOW READ CAN BE THE ONE A HALF PUBLISHED COMMIT IS ABOUT TO REPLACE, WITH THE ENTRY IN IT
+    awaitOpenPublication(edge);
 
     if (lightweight) {
       // A LIGHTWEIGHT EDGE HAS NO RECORD TO OUTLIVE ITS ENTRY OR TO REUSE ITS RID, AND ITS TWINS (SAME TYPE, SAME NEIGHBOUR)
       // ARE INDISTINGUISHABLE: AN ENTRY IN THE COMMITTED LIST CAN BE ONE THIS TRANSACTION HAS ALREADY REMOVED, SO IT IS
       // COUNTED INSTEAD (#10302)
       checkLightEdgeListNotStale(endpoint, direction, edge);
-      return;
+      return false;
     }
 
     if (database.getTransactionIfExists() instanceof TransactionContext tx && tx.isDeletedInTransaction(edge.getIdentity()))
       // THIS TRANSACTION HAS ALREADY DELETED THE EDGE, AND REMOVED THE ENTRY WITH IT: THE COMMITTED LIST STILL HOLDS IT
-      return;
+      return false;
 
     if (committedEdgeListHolds(endpoint, direction, edge))
       // #10263: the list this transaction reads does not hold the entry, the committed one does. The transaction read
@@ -1685,6 +1863,7 @@ public class GraphEngine {
               + " but not in the one this transaction read: the list changed after it was read");
 
     keepEdgeRecordPageOutOfSlotMerge(edge);
+    return false;
   }
 
   /**
@@ -1979,8 +2158,13 @@ public class GraphEngine {
       // the case that raises nothing at all: a handle already MATERIALISED earlier in this transaction answers its
       // head pointer from the buffer it holds, without going back to the bucket, so a delete committed since would
       // have this method hand back a vertex that is gone and the caller write chunks of a dead list.
-      if (!edge.getDatabase().existsRecord(endpointRID))
+      if (RID.linkOf(endpointRID.getBucketId()) > 0)
+        // A VERTEX OF A LINKED DATABASE (ISSUE #15819), OF AN EDGE STORED ON THIS SIDE ONLY: disconnectEndpoint ANSWERED THE OTHERS
         return null;
+      if (!edge.getDatabase().existsRecord(endpointRID)) {
+        refuseIfEndpointWasBeingPublished(edge, direction, endpointRID);
+        return null;
+      }
       final Vertex endpoint = direction == Vertex.DIRECTION.OUT ? edge.getOutVertex() : edge.getInVertex();
       if (endpoint == null)
         return null;
@@ -1997,6 +2181,34 @@ public class GraphEngine {
               edge.getIdentity());
       return null;
     }
+  }
+
+  /**
+   * Refuses, with a retryable {@link ConcurrentModificationException}, the removal of an edge whose endpoint was not found only
+   * because the commit that created it was half published (#16313). The pages of a commit become visible one at a time: this
+   * transaction can have read the edge in the list of one endpoint before the page of the other endpoint was there. Taken for a
+   * vertex that is gone, that endpoint kept its entry while the edge was deleted. Once the publication is over the vertex is there;
+   * one that is still missing is gone for good (a dangling endpoint, or a vertex this transaction deleted), and is tolerated.
+   */
+  private void refuseIfEndpointWasBeingPublished(final Edge edge, final Vertex.DIRECTION direction, final RID endpointRID) {
+    if (database.getTransactionIfExists() instanceof TransactionContext tx && tx.isDeletedInTransaction(endpointRID))
+      return;
+    awaitOpenPublication(edge);
+    if (committedRecordContent(endpointRID) != null)
+      throw new ConcurrentModificationException(
+          "The " + direction + " vertex " + endpointRID + " of edge " + edge.getIdentity()
+              + " was not visible yet when the edge was being removed (concurrent commit in flight)");
+  }
+
+  /**
+   * Waits for the end of a commit being published, for a caller about to conclude from the committed pages that a record or an
+   * entry is not there (#16313). Reached only after a removal found nothing, and it costs a volatile read when no commit is being
+   * published. One that does not end in time leaves the question open, so the removal is refused with a retryable conflict.
+   */
+  private void awaitOpenPublication(final Edge edge) {
+    if ((database.getPageManager().awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS) & 1) != 0)
+      throw new ConcurrentModificationException(
+          "Edge " + edge.getIdentity() + " cannot be removed while a concurrent commit is being published");
   }
 
   /**
@@ -2029,44 +2241,92 @@ public class GraphEngine {
     final RID newOut = direction == Vertex.DIRECTION.OUT ? newVertexRID : edge.getOut();
     final RID newIn = direction == Vertex.DIRECTION.IN ? newVertexRID : edge.getIn();
 
-    cleanUpBeforePhysicalDelete(edge);
-    deleteEdge(edge);
+    final RID edgeRID = edge.getIdentity();
+    final boolean recordBacked = edgeRID != null && !(edge instanceof LightEdge) && edgeRID.getPosition() >= 0;
+    if (recordBacked)
+      // A HANDLE TO AN EDGE ANOTHER TRANSACTION DELETED (issue #13190): refused before the cleanup writes anything, as the delete
+      // of one is (LocalDatabase.storedImageForCleanup)
+      refuseMoveOfMissingEdge(edgeRID);
 
-    final EdgeType edgeType = (EdgeType) database.getSchema().getType(typeName);
-    final VertexInternal fromVertex = (VertexInternal) database.lookupByRID(newOut, false);
-    final Identifiable toVertex = database.lookupByRID(newIn, false);
+    final long writesBefore = database.getTransaction().getCompletedRecordWrites();
+    boolean written = false;
+    try {
+      written = cleanUpBeforePhysicalDelete(edge);
+      final boolean deleted = deleteEdge(edge);
+      written = true;
+      if (!deleted)
+        // THE BACKSTOP OF THE CHECK ABOVE: the replacement would bring the deleted edge back
+        throw missingEdgeOnMove(edgeRID);
 
-    final MutableEdge newEdge = new MutableEdge(database, edgeType, newOut, newIn);
-    if (!properties.isEmpty())
-      // Every property, an `@special` one included, which set(Map) would skip as metadata. Only a reserved name is
-      // left behind: an edge persisted before #9799 can carry a phantom "@in"/"@out" key, which would otherwise be
-      // taken for an endpoint assignment and point the replacement somewhere else
-      for (final Map.Entry<String, Object> entry : properties.entrySet())
-        if (!MutableDocument.isReservedName(entry.getKey()))
-          newEdge.set(entry.getKey(), entry.getValue());
-    newEdge.save();
+      // The replacement folds its own +1 when it is created, so without this the move inflates the cached record count of the
+      // type by one for every edge ever moved. Only once the record is known to be removed: a -1 for a record that was not
+      // there drifts the counter behind the bucket (issue #13190)
+      if (recordBacked)
+        database.getTransaction().updateBucketRecordDelta(database.getSchema().getBucketById(edgeRID.getBucketId()).getFileId(), -1);
 
-    connectOutgoingEdge(fromVertex, toVertex, newEdge);
-    if (edgeType.isBidirectional())
-      connectIncomingEdge(toVertex, newOut, newEdge.getIdentity());
+      final EdgeType edgeType = (EdgeType) database.getSchema().getType(typeName);
+      final VertexInternal fromVertex = (VertexInternal) database.lookupByRID(newOut, false);
+      final Identifiable toVertex = database.lookupByRID(newIn, false);
 
-    // Once the replacement exists, so a move that fails half-way has told no listener of a removal. Still the record being
-    // replaced: its identity and endpoints change only on the next line
-    ((RecordEventsRegistry) database.getEvents()).onAfterDelete(edge);
-    ((LocalDocumentType) edge.getType()).fireAfterDelete(edge);
+      final MutableEdge newEdge = new MutableEdge(database, edgeType, newOut, newIn);
+      if (!properties.isEmpty())
+        // Every property, an `@special` one included, which set(Map) would skip as metadata. Only a reserved name is
+        // left behind: an edge persisted before #9799 can carry a phantom "@in"/"@out" key, which would otherwise be
+        // taken for an endpoint assignment and point the replacement somewhere else
+        for (final Map.Entry<String, Object> entry : properties.entrySet())
+          if (!MutableDocument.isReservedName(entry.getKey()))
+            newEdge.set(entry.getKey(), entry.getValue());
+      newEdge.save();
 
-    edge.updateIdentity(newEdge.getIdentity(), newOut, newIn, newEdge.getBuffer());
+      connectOutgoingEdge(fromVertex, toVertex, newEdge);
+      if (edgeType.isBidirectional())
+        connectIncomingEdge(toVertex, newOut, newEdge.getIdentity());
+
+      // Once the replacement exists, so a move that fails half-way has told no listener of a removal. Still the record being
+      // replaced: its identity and endpoints change only on the next line
+      ((RecordEventsRegistry) database.getEvents()).onAfterDelete(edge);
+      ((LocalDocumentType) edge.getType()).fireAfterDelete(edge);
+
+      edge.updateIdentity(newEdge.getIdentity(), newOut, newIn, newEdge.getBuffer());
+    } catch (final RuntimeException | Error e) {
+      // the old edge is gone, in part or whole, and the new one is not there in full
+      if (written || database.getTransaction().getCompletedRecordWrites() != writesBefore)
+        database.getTransaction().failedHalfway("moving edge " + edgeRID, e);
+      throw e;
+    }
+  }
+
+  /**
+   * Refuses the move of an edge whose record is no longer there (issue #13190), before {@link #cleanUpBeforePhysicalDelete}
+   * removes the index entries and the EXTERNAL values the caller's image names: a caller that catches the not-found and commits
+   * keeps none of those writes. Pins the page the physical delete takes anyway.
+   */
+  private void refuseMoveOfMissingEdge(final RID edgeRID) {
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(edgeRID.getBucketId());
+    final MutablePage page;
+    try {
+      page = bucket.pinRecordForDelete(edgeRID);
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Error on moving the edge " + edgeRID, e);
+    }
+    if (page != null && bucket.holdsNoRecordAt(edgeRID, page))
+      throw missingEdgeOnMove(edgeRID);
+  }
+
+  private static RecordNotFoundException missingEdgeOnMove(final RID edgeRID) {
+    return new RecordNotFoundException("Cannot move edge " + edgeRID + ": the edge no longer exists", edgeRID);
   }
 
   /**
    * The bookkeeping {@code LocalDatabase.deleteRecordNoLock} performs on a record BEFORE handing it to the
-   * physical-only {@link #deleteEdge(Edge)}: its index entries, the EXTERNAL property values it owns, and the
-   * bucket record counter (#5779). It mirrors that method rather than calling it, because routing the move through
-   * the database would also fire the delete events - and a listener that vetoes them would abort the removal while
+   * physical-only {@link #deleteEdge(Edge)}: its index entries and the EXTERNAL property values it owns (#5779). The
+   * bucket record counter is folded by {@link #moveEdge} once the physical delete has removed the record (#13190).
+   * It mirrors that method rather than calling it, because routing the move through the database would also fire
+   * the delete events - and a listener that vetoes them would abort the removal while
    * {@link #moveEdge} went on to create the replacement anyway.
    * <p>
    * A LIGHTWEIGHT edge has no record to clean up after: {@link #deleteEdge(Edge)} skips the physical removal for
-   * it, so there is no index entry, no external value and no counted record, and folding a {@code -1} here would
+   * it, so there is no index entry, no external value and no counted record, and folding a {@code -1} for it would
    * drift the cached bucket count behind {@code count(*)} - persisted in {@code statistics.json}, so it would
    * survive a reopen.
    * <p>
@@ -2083,11 +2343,13 @@ public class GraphEngine {
    * being absent, not as an exception. Nothing here can then learn the key the index holds, so that entry outlives
    * the record. It is not a leak this method can close, and not one it introduces: {@code deleteRecordNoLock}
    * degrades identically on the same record, and CHECK DATABASE does not detect a dangling LSM entry either.
+   *
+   * @return whether index entries were removed
    */
-  private void cleanUpBeforePhysicalDelete(final MutableEdge edge) {
+  private boolean cleanUpBeforePhysicalDelete(final MutableEdge edge) {
     final RID edgeRID = edge.getIdentity();
     if (edgeRID == null || edge instanceof LightEdge || edgeRID.getPosition() < 0)
-      return;
+      return false;
 
     // Cascade-delete EXTERNAL property values living in the paired external bucket, while the buffer is still
     // readable. moveEdge writes FRESH external records for the replacement, so without this the old ones are
@@ -2105,16 +2367,15 @@ public class GraphEngine {
       final Bucket externalBucket = database.getSchema().getBucketByIdIfExists(externalRID.getBucketId());
       if (externalBucket != null) {
         externalBucket.deleteRecord(externalRID);
+        // a half when anything after it fails, see the catch of moveEdge
+        database.getTransaction().countCompletedRecordWrite();
+        database.getTransaction().trackExternalValueWrite(externalRID);
         database.getTransaction().updateBucketRecordDelta(externalBucket.getFileId(), -1);
       }
     }
 
-    database.getIndexer().deleteDocument(indexedImageOf(edge));
-
-    // The replacement folds its own +1 when it is created, so without this the move inflates the cached record
-    // count of the type by one for every edge ever moved.
-    database.getTransaction()
-        .updateBucketRecordDelta(database.getSchema().getBucketById(edgeRID.getBucketId()).getFileId(), -1);
+    // THE BUCKET RECORD COUNTER IS LEFT TO moveEdge, ONCE THE PHYSICAL DELETE HAS REMOVED THE RECORD (issue #13190)
+    return database.getIndexer().deleteDocument(indexedImageOf(edge));
   }
 
   /**
@@ -2872,11 +3133,24 @@ public class GraphEngine {
    * @throws RecordVetoedException when a before-delete listener refused the delete of the edge
    */
   private boolean deleteEdgeOfDeletedVertex(final Edge edge, final VertexInternal vertex, final boolean force) {
+    if (RID.linkOf(edge.getIdentity().getBucketId()) > 0) {
+      // #15819: THE EDGE IS STORED IN A LINKED DATABASE, THE COMMIT DELETES IT THERE
+      LinkedCommit.destinationDeleted(database, edge.getIdentity(), vertex.getIdentity());
+      // THE COMMIT WOULD DELETE IT EVEN IF THE DELETE OF THE VERTEX FAILED: A PART OF THAT DELETE, LIKE THE EDGES STORED HERE (#16051)
+      database.getTransaction().countCompletedRecordWrite();
+      return true;
+    }
+
+    final DatabaseInternal db = (DatabaseInternal) edge.getDatabase();
+    final long writesBefore = db.getTransaction().getCompletedRecordWrites();
     try {
-      if (!((DatabaseInternal) edge.getDatabase()).deleteEdgeSkippingEndpoint(edge, vertex.getIdentity(), null))
+      if (!db.deleteEdgeSkippingEndpoint(edge, vertex.getIdentity(), null))
         throw RecordVetoedException.ofDeleteVertexEdge(vertex.getIdentity(), edge.getIdentity());
       return true;
     } catch (final RecordNotFoundException e) {
+      // A DELETE THAT COUNTED A WRITE FOUND THE EDGE: WHAT IS MISSING WAS LOOKED FOR LATER, BY A LISTENER OF THE DELETE SAY
+      if (db.getTransaction().getCompletedRecordWrites() != writesBefore)
+        throw e;
       // ALREADY DELETED, IGNORE IT
       return true;
     } catch (final BrokenChunkChainException e) {
@@ -3070,7 +3344,7 @@ public class GraphEngine {
    * shorter (issue #11699): the walk costs O(min(degree(vertex), degree(target))) entries in the hop's direction rather
    * than the degree of the end the caller named first, which on a super-node is the difference between a probe about
    * one edge and a scan of hundreds of thousands. No list keeps a count, so the two lists are stepped in turn and the
-   * first one to run out is the shorter (see {@link #shorterFarEnd}). The edges returned are the same either way;
+   * first one to run out is the shorter (see {@link #farEndIfShorter}). The edges returned are the same either way;
    * read from the target's list they come in the order that list holds them. A self-loop and a hop over an edge type
    * declared unidirectional, whose incoming side no vertex stores (issue #8625), are always read off {@code vertex}.
    * <p>
@@ -3096,9 +3370,29 @@ public class GraphEngine {
     // resolution belongs here.
     final VertexInternal source = getMostUpdatedVertex(vertex);
 
-    final VertexInternal farEnd = shorterFarEnd(source, direction, targetRID, edgeTypes);
-    if (farEnd != null)
-      return edgesConnectedTo(farEnd, mirror(direction), source.getIdentity(), edgeTypes, true);
+    if (canReadOffEitherEnd(source, targetRID, edgeTypes)) {
+      final MultiIterator<RID> nearEntries = probedEntriesOf(source, direction, targetRID);
+      if (nearEntries != null) {
+        // THE HEAD START STEPS THE VERY ENTRIES THE WALK OF source WOULD READ, SO IT LOOKS AT THEM ON THE WAY: A LIST THAT
+        // ENDS INSIDE IT WITHOUT NAMING THE TARGET HOLDS NO EDGE TO RETURN AND IS NOT WALKED A SECOND TIME (ISSUE #15427)
+        boolean reachesTarget = false;
+        int stepped = 0;
+        while (stepped < BOUND_PAIR_HEAD_START && nearEntries.hasNext()) {
+          if (targetRID.equals(nearEntries.next()))
+            reachesTarget = true;
+          ++stepped;
+        }
+
+        if (stepped < BOUND_PAIR_HEAD_START) {
+          if (!reachesTarget)
+            return Collections.emptyIterator();
+        } else {
+          final VertexInternal farEnd = farEndIfShorter(source, direction, targetRID, nearEntries);
+          if (farEnd != null)
+            return edgesConnectedTo(farEnd, mirror(direction), source.getIdentity(), edgeTypes, true);
+        }
+      }
+    }
     return edgesConnectedTo(source, direction, targetRID, edgeTypes, false);
   }
 
@@ -3135,6 +3429,13 @@ public class GraphEngine {
     }
   }
 
+  /** Whether the edges joining {@code source} to {@code targetRID} sit in the lists of both ends, so either can answer. */
+  private boolean canReadOffEitherEnd(final VertexInternal source, final RID targetRID, final String[] edgeTypes) {
+    // A SELF-LOOP HAS ONE VERTEX TO READ IT OFF, AND A UNIDIRECTIONAL TYPE IS STORED ON ITS SOURCE ONLY (#8625)
+    return targetRID != null && !targetRID.equals(source.getIdentity()) && !IncomingEdgeLookup.isAnyUnidirectional(
+        database.getSchema(), edgeTypes);
+  }
+
   /**
    * The far end of a hop between two bound vertices when its edge list is the shorter of the two, so the edges joining
    * them are read off it; null when they are read off {@code source}, as they always were (issue #11699).
@@ -3142,8 +3443,10 @@ public class GraphEngine {
    * No edge list keeps a count of its entries, and walking one to count it costs what the walk it would save costs. So
    * the lists are stepped entry by entry in turn, the far one in the mirrored direction, and the first to run out is the
    * shorter: the race costs at most twice the shorter list, plus {@link #BOUND_PAIR_HEAD_START} entries the near list
-   * walks alone first so that the common short list answers without loading the far vertex or its list at all. Every
-   * entry counts, whatever its type: the type filter of the walk that follows reads them all the same.
+   * walks alone first so that the common short list answers without loading the far vertex or its list at all. The
+   * callers step that head start themselves, because it reads the entries the walk of {@code source} would and so can
+   * answer on the way (issues #14851, #15427): {@code nearEntries} arrives positioned past it. Every entry counts,
+   * whatever its type: the type filter of the walk that follows reads them all the same.
    * <p>
    * Each end counts only the entries a neighbour-keyed walk of its list reads ({@link EdgeLinkedList#containsVertex},
    * {@link EdgeLinkedList#edgeIteratorConnectedTo}, both selecting through {@link EdgeLinkedList#chainsForNeighbourProbe}): on a
@@ -3161,29 +3464,6 @@ public class GraphEngine {
    * race and hide the edges the unreadable part holds. The walk that follows is strict about the same heads (a retryable
    * {@link ConcurrentModificationException}, see {@code StripedEdgeList.chainsForNeighbour}), so staying on {@code source}
    * never turns an unreadable stripe of it into a missing edge either.
-   */
-  private VertexInternal shorterFarEnd(final VertexInternal source, final Vertex.DIRECTION direction, final RID targetRID,
-      final String[] edgeTypes) {
-    if (!canReadOffEitherEnd(source, targetRID, edgeTypes))
-      return null;
-
-    final MultiIterator<RID> nearEntries = probedEntriesOf(source, direction, targetRID);
-    if (nearEntries == null || !skipEntries(nearEntries, BOUND_PAIR_HEAD_START))
-      return null;
-
-    return farEndIfShorter(source, direction, targetRID, nearEntries);
-  }
-
-  /** Whether the edges joining {@code source} to {@code targetRID} sit in the lists of both ends, so either can answer. */
-  private boolean canReadOffEitherEnd(final VertexInternal source, final RID targetRID, final String[] edgeTypes) {
-    // A SELF-LOOP HAS ONE VERTEX TO READ IT OFF, AND A UNIDIRECTIONAL TYPE IS STORED ON ITS SOURCE ONLY (#8625)
-    return targetRID != null && !targetRID.equals(source.getIdentity()) && !IncomingEdgeLookup.isAnyUnidirectional(
-        database.getSchema(), edgeTypes);
-  }
-
-  /**
-   * The race of {@link #shorterFarEnd} once the near end has walked its head start: {@code nearEntries} is positioned past
-   * it. Null when the near end is not the longer one, or when the far end cannot be read.
    */
   private VertexInternal farEndIfShorter(final VertexInternal source, final Vertex.DIRECTION direction, final RID targetRID,
       final Iterator<RID> nearEntries) {
@@ -3208,16 +3488,6 @@ public class GraphEngine {
         return far;
       farEntries.next();
     }
-  }
-
-  /** Steps {@code entries} {@code count} times: false when it runs out first, so it holds fewer than {@code count} entries. */
-  private static boolean skipEntries(final Iterator<RID> entries, final int count) {
-    for (int i = 0; i < count; i++) {
-      if (!entries.hasNext())
-        return false;
-      entries.next();
-    }
-    return true;
   }
 
   /**
@@ -3521,6 +3791,37 @@ public class GraphEngine {
 
     final EdgeLinkedList edges = getEdgeHeadChunk(source, direction);
     return edges != null ? edges.edgeIteratorKnowingEndpoints(edgeTypes) : Collections.emptyIterator();
+  }
+
+  /**
+   * The edge list of a vertex for a caller that reads every edge of it, deletes the vertex and re-creates the edges on another one
+   * (a label write, issue #15729), or null when the vertex has no list in this direction. Every page of the list is in the
+   * transaction before the caller reads the first entry, as in {@link #deleteVertex}, which reads the list again: a commit that
+   * changes it after this point refuses the transaction, so what the caller read is what the delete removes.
+   */
+  public EdgeLinkedList getEdgeListForRewrite(final VertexInternal vertex, final Vertex.DIRECTION direction) {
+    final EdgeLinkedList edges = getEdgeHeadChunkForWrite(vertex, direction);
+    if (edges != null)
+      edges.anchorForFullRemoval();
+    return edges;
+  }
+
+  /**
+   * Reads the record of an edge the transaction is about to delete and re-create, from a page that is in the transaction first
+   * (issue #15729): a commit that changes the record after this read refuses the transaction. A record the transaction wrote is
+   * left as it is.
+   *
+   * @throws RecordNotFoundException when the record is not there
+   */
+  public void readEdgeForRewrite(final Edge edge) {
+    // A lightweight edge has no record, and one the transaction wrote has its page in the transaction already
+    if (!(edge instanceof ImmutableEdge stored) || edge.getIdentity().getPosition() < 0)
+      return;
+    anchorRecordPage(edge.getIdentity());
+    if (stored.getBuffer() == null)
+      stored.loadContent();
+    else
+      stored.reload();
   }
 
   /**
@@ -4045,15 +4346,17 @@ public class GraphEngine {
   // caller only asked to move. Do not "fix" this warning by switching to newEdge().
   /**
    * A delete or a create a listener or a trigger refuses raises {@link RecordVetoedException} (issue #14975). The move rolls back the
-   * transaction it opened itself; in the caller's transaction the delete already applied stays until the caller rolls back (a
-   * statement's savepoint does it for MOVE VERTEX), so a caller that catches the refusal must not commit as if nothing happened.
+   * transaction it opened itself; in the caller's transaction the delete already applied stays, so the commit of a caller that catches the
+   * refusal is refused (see {@link TransactionContext#failedHalfway}). For MOVE VERTEX the savepoint of the statement takes it back.
    *
    * @param replacement the record the vertex becomes, or null to build it from the properties the vertex holds
    */
   @SuppressWarnings("deprecation")
   private RID moveTo(final Vertex vertex, final MutableVertex replacement, final String typeName, final String bucketName) {
     final Database db = vertex.getDatabase();
-    boolean moveTx = !db.isTransactionActive();
+    final boolean moveTx = !db.isTransactionActive();
+    // A vertex this transaction deleted before cannot be moved, and that refusal writes nothing
+    final boolean deletedBefore = !moveTx && isDeletedInTransaction((DatabaseInternal) db, vertex.getIdentity());
     try {
       if (moveTx)
         db.begin();
@@ -4065,8 +4368,13 @@ public class GraphEngine {
       for (Edge edge : vertex.getEdges(Vertex.DIRECTION.OUT))
         outEdges.add(edge.asEdge(true));
       final List<Edge> inEdges = new ArrayList<>();
-      for (Edge edge : vertex.getEdges(Vertex.DIRECTION.IN))
+      for (Edge edge : vertex.getEdges(Vertex.DIRECTION.IN)) {
+        if (RID.linkOf(edge.getIdentity().getBucketId()) > 0)
+          // #15819: IT WOULD HAVE TO BE CREATED AGAIN THERE, FROM ITS SOURCE
+          throw new UnsupportedOperationException(
+              "Cannot move vertex " + oldIdentity + ": the edge " + edge.getIdentity() + ", stored in a linked database, ends in it");
         inEdges.add(edge.asEdge(true));
+      }
       // THE EDGES OF A UNIDIRECTIONAL TYPE THAT END IN THE VERTEX ARE NOT IN ITS IN LIST, AND DELETING THE VERTEX DELETES THEM
       // (ISSUE #8676): RECREATED TOWARDS THE NEW RECORD LIKE THE OTHERS. A SELF-LOOP IS IN outEdges ALREADY.
       for (final Edge edge : IncomingEdgeLookup.getIncomingUnidirectionalEdges((DatabaseInternal) db, oldIdentity))
@@ -4133,9 +4441,12 @@ public class GraphEngine {
 
       return newIdentity;
 
-    } catch (RuntimeException ex) {
+    } catch (final RuntimeException | Error ex) {
       if (moveTx)
         db.rollback();
+      else if (!deletedBefore && isDeletedInTransaction((DatabaseInternal) db, vertex.getIdentity()))
+        // Asked to the transaction and not noted after the delete returned: an after-delete listener that throws fails it once it is applied
+        failedHalfway((DatabaseInternal) db, "moving a vertex to type '" + typeName + "'", ex);
 
       throw ex;
     }

@@ -20,9 +20,14 @@ package com.arcadedb.remote;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Pair;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -85,7 +90,10 @@ class Issue8710RemoteServerSecurityRoutesFailoverTest {
       new EntryPoint("listApiTokens", "GET /api/v1/server/api-tokens", OK_LIST, false, RemoteServer::listApiTokens),
       new EntryPoint("createApiToken", "POST /api/v1/server/api-tokens", CREATED, true,
           s -> s.createApiToken("t", "db", 0L, null)),
-      new EntryPoint("deleteApiToken", "DELETE /api/v1/server/api-tokens?token=abc", OK_EMPTY, true, s -> s.deleteApiToken("abc")));
+      new EntryPoint("deleteApiToken", "DELETE /api/v1/server/api-tokens?token=abc", OK_EMPTY, true, s -> s.deleteApiToken("abc")),
+      new EntryPoint("exportSecurity", "GET /api/v1/server/security/export", OK_OBJECT, false, RemoteServer::exportSecurity),
+      new EntryPoint("importSecurity", "POST /api/v1/server/security/import?mode=replace&includeRoot=true", OK_OBJECT, true,
+          s -> s.importSecurity(new JSONObject(), "replace", true)));
 
   @Test
   void everyCallSendsItsRouteAndMethod() throws Exception {
@@ -195,6 +203,182 @@ class Issue8710RemoteServerSecurityRoutesFailoverTest {
     try {
       assertThatThrownBy(() -> client.createApiToken("t", "db", 0L, null)).isInstanceOf(SecurityException.class)
           .hasMessageContaining("cleartext");
+    } finally {
+      client.close();
+    }
+  }
+
+  /**
+   * The same guard covers the security document (issue #15716), which carries every password hash in both directions, and the
+   * refusal names it.
+   */
+  @Test
+  void theSecurityDocumentIsNeverSentOrRequestedInCleartext() {
+    final RemoteServer client = new RemoteServer("192.0.2.1", 2480, "root", "test", new ContextConfiguration()) {
+      @Override
+      void requestClusterConfiguration() {
+        // no cluster
+      }
+    };
+    try {
+      for (final ThrowingCallable call : List.<ThrowingCallable>of(client::exportSecurity,
+          () -> client.importSecurity(new JSONObject(), "merge", false)))
+        assertThatThrownBy(call).isInstanceOf(SecurityException.class).hasMessageContaining("cleartext")
+            .hasMessageContaining("192.0.2.1").hasMessageContaining("security document")
+            .hasMessageContaining("setAllowInsecureApiTokenTransport");
+    } finally {
+      client.close();
+    }
+  }
+
+  /**
+   * An incomplete import is a 503, so the client sends the same import again as it does for an election, which is what completes
+   * it. When it never completes the caller gets the server's own message, which names what is in force.
+   */
+  @Test
+  void anIncompleteImportIsSentAgainAndItsMessageReachesTheCaller() throws Exception {
+    final String incomplete = "HTTP/1.1 503 Service Unavailable\r\n" + json(new JSONObject()
+        .put("error", "The import of the security document is incomplete")
+        .put("detail", "Applied: groups. Not applied: users, API tokens")
+        .put("exception", "com.arcadedb.server.security.SecurityImportIncompleteException")
+        .put("applied", new JSONArray(List.of("groups"))));
+    final ContextConfiguration cfg = new ContextConfiguration();
+    cfg.setValue(GlobalConfiguration.HA_CLIENT_ELECTION_RETRY_DELAY_MS, 10L);
+    cfg.setValue(GlobalConfiguration.HA_CLIENT_ELECTION_RETRY_COUNT, 2);
+
+    try (final ScriptedServer server = new ScriptedServer(incomplete)) {
+      final RemoteServer client = client(server.port(), cfg);
+      try {
+        assertThatThrownBy(() -> client.importSecurity(new JSONObject(), "merge", false))
+            .isInstanceOf(NeedRetryException.class).hasMessage("Applied: groups. Not applied: users, API tokens");
+        assertThat(server.requestLines()).hasSize(3);
+      } finally {
+        client.close();
+      }
+    }
+  }
+
+  /**
+   * An incomplete import that already replaced the password of root makes the server refuse the resend. What the caller needs is
+   * the first answer, which says what is in force.
+   */
+  @Test
+  void aRefusedResendDoesNotHideAnIncompleteImportOfRoot() throws Exception {
+    final String incomplete = "HTTP/1.1 503 Service Unavailable\r\n" + json(new JSONObject()
+        .put("error", "The import of the security document is incomplete")
+        .put("detail", "Applied: groups, users. Not applied: API tokens")
+        .put("exception", "com.arcadedb.server.security.SecurityImportIncompleteException"));
+    final String refused = "HTTP/1.1 403 Forbidden\r\n" + json(new JSONObject().put("error", "Security error")
+        .put("detail", "User/Password not valid").put("exception", "com.arcadedb.server.security.ServerSecurityException"));
+    final ContextConfiguration cfg = new ContextConfiguration();
+    cfg.setValue(GlobalConfiguration.HA_CLIENT_ELECTION_RETRY_DELAY_MS, 10L);
+    cfg.setValue(GlobalConfiguration.HA_CLIENT_ELECTION_RETRY_COUNT, 2);
+
+    try (final ScriptedServer server = new ScriptedServer(incomplete, refused)) {
+      final RemoteServer client = client(server.port(), cfg);
+      try {
+        assertThatThrownBy(() -> client.importSecurity(new JSONObject(), "merge", true))
+            .isInstanceOf(NeedRetryException.class).hasMessage("Applied: groups, users. Not applied: API tokens")
+            .satisfies(e -> assertThat(e.getSuppressed()).singleElement().isInstanceOf(SecurityException.class));
+        assertThat(server.requestLines()).hasSize(2);
+      } finally {
+        client.close();
+      }
+    }
+
+    // A refusal that follows no incomplete import is the answer
+    try (final ScriptedServer server = new ScriptedServer(refused)) {
+      final RemoteServer client = client(server.port(), cfg);
+      try {
+        assertThatThrownBy(() -> client.importSecurity(new JSONObject(), "merge", true)).isInstanceOf(SecurityException.class);
+      } finally {
+        client.close();
+      }
+    }
+  }
+
+  /**
+   * A node that installs a snapshot refuses the request before it reads the credentials, so nothing was imported: a refusal of the
+   * resend is about the credentials the caller has, and is the answer.
+   */
+  @Test
+  void aRefusalAfterASnapshotInstallIsNotHidden() throws Exception {
+    final String installing = "HTTP/1.1 503 Service Unavailable\r\n" + json(new JSONObject().put("error", "Installing a snapshot")
+        .put("detail", "Installing a snapshot").put("exception", "com.arcadedb.server.http.RetryLaterException"));
+    final String incomplete = "HTTP/1.1 503 Service Unavailable\r\n" + json(new JSONObject().put("error", "Incomplete")
+        .put("detail", "Applied: groups, users")
+        .put("exception", "com.arcadedb.server.security.SecurityImportIncompleteException"));
+    final ContextConfiguration cfg = new ContextConfiguration();
+    cfg.setValue(GlobalConfiguration.HA_CLIENT_ELECTION_RETRY_DELAY_MS, 10L);
+    cfg.setValue(GlobalConfiguration.HA_CLIENT_ELECTION_RETRY_COUNT, 3);
+
+    try (final ScriptedServer server = new ScriptedServer(installing, SECURITY_REFUSAL)) {
+      final RemoteServer client = client(server.port(), cfg);
+      try {
+        assertThatThrownBy(() -> client.importSecurity(new JSONObject(), "merge", true)).isInstanceOf(SecurityException.class);
+        assertThat(server.requestLines()).hasSize(2);
+      } finally {
+        client.close();
+      }
+    }
+
+    // It does not make the client forget an import that did run before it either
+    try (final ScriptedServer server = new ScriptedServer(incomplete, installing, SECURITY_REFUSAL)) {
+      final RemoteServer client = client(server.port(), cfg);
+      try {
+        assertThatThrownBy(() -> client.importSecurity(new JSONObject(), "merge", true)).isInstanceOf(NeedRetryException.class)
+            .hasMessage("Applied: groups, users");
+        assertThat(server.requestLines()).hasSize(3);
+      } finally {
+        client.close();
+      }
+    }
+  }
+
+  /** The retries end on a node that did not run the import: the answer that says what is in force is the one before it. */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void anIncompleteImportIsStillReportedWhenTheRetriesEndOnASnapshotInstall(final boolean includeRoot) throws Exception {
+    final String installing = "HTTP/1.1 503 Service Unavailable\r\n" + json(new JSONObject().put("error", "Installing a snapshot")
+        .put("detail", "Installing a snapshot").put("exception", "com.arcadedb.server.http.RetryLaterException"));
+    final String incomplete = "HTTP/1.1 503 Service Unavailable\r\n" + json(new JSONObject().put("error", "Incomplete")
+        .put("detail", "Applied: groups, users")
+        .put("exception", "com.arcadedb.server.security.SecurityImportIncompleteException"));
+    final ContextConfiguration cfg = new ContextConfiguration();
+    cfg.setValue(GlobalConfiguration.HA_CLIENT_ELECTION_RETRY_DELAY_MS, 10L);
+    cfg.setValue(GlobalConfiguration.HA_CLIENT_ELECTION_RETRY_COUNT, 1);
+
+    try (final ScriptedServer server = new ScriptedServer(incomplete, installing)) {
+      final RemoteServer client = client(server.port(), cfg);
+      try {
+        assertThatThrownBy(() -> client.importSecurity(new JSONObject(), "merge", includeRoot))
+            .isInstanceOf(NeedRetryException.class).hasMessage("Applied: groups, users")
+            .satisfies(e -> assertThat(e.getSuppressed()).singleElement().extracting(Throwable::getMessage)
+                .isEqualTo("Installing a snapshot"));
+        assertThat(server.requestLines()).hasSize(2);
+      } finally {
+        client.close();
+      }
+    }
+
+    // No attempt ran: the refusal is the answer
+    try (final ScriptedServer server = new ScriptedServer(installing, installing)) {
+      final RemoteServer client = client(server.port(), cfg);
+      try {
+        assertThatThrownBy(() -> client.importSecurity(new JSONObject(), "merge", includeRoot))
+            .isInstanceOf(NeedRetryException.class).hasMessage("Installing a snapshot");
+      } finally {
+        client.close();
+      }
+    }
+  }
+
+  @Test
+  void anImportWithoutADocumentOrAModeIsRefusedWithoutAskingTheServer() {
+    final RemoteServer client = client(1, new ContextConfiguration());
+    try {
+      assertThatThrownBy(() -> client.importSecurity(null, "merge", false)).isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(() -> client.importSecurity(new JSONObject(), " ", false)).isInstanceOf(IllegalArgumentException.class);
     } finally {
       client.close();
     }

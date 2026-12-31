@@ -50,6 +50,8 @@ import java.util.function.Function;
 public class ParserUtils {
   // Numbers the internal variables newLabelExpressionVariable() hands out; global, see that method.
   private static final AtomicLong LABEL_EXPRESSION_VARIABLE_COUNTER = new AtomicLong();
+  // Numbers the internal path variables newPathVariable() hands out; global for the same reason
+  private static final AtomicLong PATH_VARIABLE_COUNTER             = new AtomicLong();
 
 
   /**
@@ -267,6 +269,14 @@ public class ParserUtils {
   }
 
   /**
+   * A fresh name for the path of a pattern the query left unnamed whose path has to be assembled anyway: an {@code ACYCLIC}
+   * pattern checked over its whole path (issue #14826). Kept out of {@code RETURN *} by the {@link InternalVariables#PREFIX}.
+   */
+  public static String newPathVariable() {
+    return InternalVariables.PREFIX + "path" + PATH_VARIABLE_COUNTER.getAndIncrement();
+  }
+
+  /**
    * Whether the property map of a pattern element names a key more than once, as in {@code (b:B {id: 1, id: 2})}.
    */
   public static boolean repeatsAKey(final Cypher25Parser.MapContext ctx) {
@@ -314,7 +324,7 @@ public class ParserUtils {
    */
   public static LabelCheckExpression labelCheckOn(final String variable, final LabelPredicate predicate,
       final Cypher25Parser.LabelExpressionContext ctx) {
-    return new LabelCheckExpression(new VariableExpression(variable), predicate, variable + ctx.getText());
+    return new LabelCheckExpression(new VariableExpression(variable), predicate, variable + ctx.getText()).ofPattern();
   }
 
   /**
@@ -351,7 +361,7 @@ public class ParserUtils {
         LabelCheckExpression.LabelOperator.OR :
         LabelCheckExpression.LabelOperator.AND;
     return new LabelCheckExpression(new VariableExpression(variable), staticLabels, dynamicLabels, operator,
-        variable + ctx.getText());
+        variable + ctx.getText()).ofPattern();
   }
 
   /**

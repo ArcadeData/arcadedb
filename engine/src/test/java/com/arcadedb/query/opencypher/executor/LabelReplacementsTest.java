@@ -756,10 +756,12 @@ class LabelReplacementsTest {
     context.setDatabase(database);
     final LabelReplacements replacements = LabelReplacements.of(context);
     QueryHeapBudgetTestSupport.awaitNoReservationLeft();
-    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+    // The transaction begins with the budget disabled, so it is not counted: only the replacement is refused
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(0L);
     try {
       database.transaction(() -> {
         final MutableVertex vertex = database.newVertex("A").set("name", "n".repeat(2 * 1024 * 1024)).save();
+        GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
         final RID rid = vertex.getIdentity();
 
         assertThatThrownBy(() -> replacements.replace(vertex, "B")).isInstanceOf(HeapLimitExceededException.class)

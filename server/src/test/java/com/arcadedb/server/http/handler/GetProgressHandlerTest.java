@@ -84,24 +84,43 @@ class GetProgressHandlerTest {
   }
 
   @Test
-  void returnsRunningOperationsForAuthorizedUser() {
+  void returnsRunningOperationsForServerAdministrator() {
+    final JSONObject json = runningOperationAsSeenBy(TestServerHelper.securityUser("root", "*"));
+
+    assertThat(json.getString("operation", "")).isEqualTo("check database fix");
+    assertThat(json.getString("stepName", "")).isEqualTo("Checking vertices 'Account'");
+    assertThat(json.getInt("stepIndex", -1)).isEqualTo(3);
+    assertThat(json.getInt("totalSteps", -1)).isEqualTo(9);
+    assertThat(json.getInt("percentage", -1)).isEqualTo(42);
+  }
+
+  /** This fixture holds no open database, so the types a user other than the administrator may read cannot be asked. */
+  @Test
+  void omitsStepDetailWhenTheReadableTypesAreUnknown() {
+    final JSONObject json = runningOperationAsSeenBy(userAuthorizedOn("progressdb"));
+
+    assertThat(json.getString("operation", "")).isEqualTo("check database fix");
+    assertThat(json.getString("stepName", "")).isEmpty();
+    assertThat(json.getInt("done", -1)).isZero();
+    assertThat(json.getInt("total", 0)).isEqualTo(-1);
+    assertThat(json.getInt("percentage", 0)).isEqualTo(-1);
+    assertThat(json.getInt("stepIndex", -1)).isEqualTo(3);
+    assertThat(json.getInt("totalSteps", -1)).isEqualTo(9);
+  }
+
+  private JSONObject runningOperationAsSeenBy(final ServerSecurityUser user) {
     final GetProgressHandler handler = new GetProgressHandler(httpServer());
 
     final OperationProgress op = OperationProgressRegistry.instance().register("progressdb", "check database fix");
     try {
       op.onProgress("Checking vertices 'Account'", 3, 9, 42, 100);
 
-      final ExecutionResponse response = handler.execute(exchangeFor("progressdb"), userAuthorizedOn("progressdb"), null);
+      final ExecutionResponse response = handler.execute(exchangeFor("progressdb"), user, null);
 
       assertThat(response.getCode()).isEqualTo(200);
       final JSONArray result = new JSONObject(response.getResponse()).getJSONArray("result");
       assertThat(result.length()).isEqualTo(1);
-      final JSONObject json = result.getJSONObject(0);
-      assertThat(json.getString("operation", "")).isEqualTo("check database fix");
-      assertThat(json.getString("stepName", "")).isEqualTo("Checking vertices 'Account'");
-      assertThat(json.getInt("stepIndex", -1)).isEqualTo(3);
-      assertThat(json.getInt("totalSteps", -1)).isEqualTo(9);
-      assertThat(json.getInt("percentage", -1)).isEqualTo(42);
+      return result.getJSONObject(0);
     } finally {
       OperationProgressRegistry.instance().unregister(op);
     }

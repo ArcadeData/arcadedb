@@ -367,6 +367,11 @@ class RaftPropertiesBuilder {
               + minWriteBuffer + " bytes). Increase writeBufferSize or decrease appendBufferSize");
     RaftServerConfigKeys.Log.setWriteBufferSize(properties, writeBuffer);
 
+    // The entry the leader appends after each commit advance to record the commit index. Raft does not need it: a node
+    // restarted into a majority learns the index from the leader. It only lets one restarted without a majority replay.
+    RaftServerConfigKeys.Log.setLogMetadataEnabled(properties,
+        configuration.getValueAsBoolean(GlobalConfiguration.HA_RAFT_LOG_METADATA));
+
     // #5933: the codec's decode ceiling is a wire-format constant, identical on every node, so the configured
     // entry cap must never sit above it. An entry between the two would pass the submit gate, reach a quorum
     // and COMMIT - and only then fail to decode on every node applying it. A committed entry cannot be taken

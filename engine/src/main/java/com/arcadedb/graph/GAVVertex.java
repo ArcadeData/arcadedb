@@ -234,9 +234,19 @@ public final class GAVVertex implements Vertex {
 
   @Override
   public long countEdges(final DIRECTION direction, final String... edgeTypes) {
-    if (!providerCovers(edgeTypes))
+    if (!providerAnswers(edgeTypes))
       return resolve().countEdges(direction, edgeTypes);
     return provider.countEdges(nodeId, direction, edgeTypes);
+  }
+
+  /**
+   * Whether the adjacency of this vertex can be read from the view: it holds every edge type asked for, and the calling thread's
+   * transaction has no uncommitted changes. The view serves the committed graph only, so an edge the transaction created or
+   * deleted is in the records alone, which is why {@link GraphTraversalProviderRegistry#findProvider} hands out no view in that
+   * state either. A vertex bound before the statement wrote lives on past the write (issue #15816).
+   */
+  private boolean providerAnswers(final String[] edgeTypes) {
+    return !GraphTraversalProviderRegistry.isWithheld(database) && providerCovers(edgeTypes);
   }
 
   /**
@@ -270,7 +280,7 @@ public final class GAVVertex implements Vertex {
 
   @Override
   public Iterable<RID> getConnectedVertexRIDs(final DIRECTION direction, final String... edgeTypes) {
-    if (!providerCovers(edgeTypes))
+    if (!providerAnswers(edgeTypes))
       return resolve().getConnectedVertexRIDs(direction, edgeTypes);
     // Use CSR for RID-only traversal — no OLTP
     final int[] neighborIds = provider.getNeighborIds(nodeId, direction, edgeTypes);
@@ -301,6 +311,8 @@ public final class GAVVertex implements Vertex {
 
   @Override
   public boolean isConnectedTo(final Identifiable toVertex, final DIRECTION direction, final String edgeType) {
+    if (GraphTraversalProviderRegistry.isWithheld(database))
+      return resolve().isConnectedTo(toVertex, direction, edgeType);
     final int targetNodeId = provider.getNodeId(toVertex.getIdentity());
     if (targetNodeId >= 0 && edgeType != null && provider.coversEdgeType(edgeType))
       return provider.isConnectedTo(nodeId, targetNodeId, direction, edgeType);

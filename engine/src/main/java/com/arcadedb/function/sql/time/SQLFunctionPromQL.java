@@ -26,6 +26,7 @@ import com.arcadedb.engine.timeseries.promql.PromQLResult;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.function.sql.SQLFunctionConfigurableAbstract;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -86,7 +87,7 @@ public class SQLFunctionPromQL extends SQLFunctionConfigurableAbstract {
     // SQL function shares - see PromQLEvaluator.setRegexDeadline().
     evaluator.setRegexDeadline(context.getRegexDeadline());
     // what the evaluation holds in memory is charged to this query, like the buffers of the statement it runs in
-    evaluator.setCommandContext(context);
+    evaluator.setCommandContext(context, TimeSeriesQueryBounds.forCommand(context));
     final PromQLResult result = evaluator.evaluateInstant(new PromQLParser(expr).parse(), evalTimeMs);
     return toList(result);
   }

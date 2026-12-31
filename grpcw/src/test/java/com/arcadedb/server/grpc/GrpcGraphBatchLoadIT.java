@@ -218,6 +218,58 @@ public class GrpcGraphBatchLoadIT extends BaseGrpcServerTest {
     assertThat(loadTwoVertices("o2", "o3").getVerticesCreated()).isEqualTo(2);
   }
 
+  // Regression: #14686
+  /**
+   * A lightweight edge of a UNIQUE type over a pair that already had one was stored a second time by a load, while every
+   * other write path refuses it. The load is refused with ALREADY_EXISTS, the code a duplicate key has on this endpoint.
+   */
+  @Test
+  void anEdgeOfALightweightUniqueTypeTheSourceAlreadyHoldsIsRefused() throws Exception {
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.command("sql", "CREATE VERTEX TYPE V14686");
+    database.command("sql", "CREATE EDGE TYPE UL14686 LIGHTWEIGHT UNIQUE");
+    final Vertex[] v = new Vertex[2];
+    database.transaction(() -> {
+      v[0] = database.newVertex("V14686").save();
+      v[1] = database.newVertex("V14686").save();
+      v[0].newEdge("UL14686", v[1]);
+    });
+
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final CountDownLatch done = new CountDownLatch(1);
+    final StreamObserver<GraphBatchChunk> load = asyncAuthenticatedStub.graphBatchLoad(new StreamObserver<>() {
+      @Override
+      public void onNext(final GraphBatchResult result) {
+      }
+
+      @Override
+      public void onError(final Throwable t) {
+        failure.set(t);
+        done.countDown();
+      }
+
+      @Override
+      public void onCompleted() {
+        done.countDown();
+      }
+    });
+    load.onNext(GraphBatchChunk.newBuilder()
+        .setDatabase(getDatabaseName())
+        .addRecords(GraphBatchRecord.newBuilder()
+            .setKind(GraphBatchRecord.Kind.EDGE)
+            .setTypeName("UL14686")
+            .setFromRef(v[0].getIdentity().toString())
+            .setToRef(v[1].getIdentity().toString()))
+        .build());
+    load.onCompleted();
+
+    assertThat(done.await(30, TimeUnit.SECONDS)).isTrue();
+    assertThat(failure.get()).isInstanceOf(StatusRuntimeException.class);
+    assertThat(((StatusRuntimeException) failure.get()).getStatus().getCode()).isEqualTo(Status.Code.ALREADY_EXISTS);
+    assertThat(database.query("sql", "SELECT outE('UL14686').size() AS n FROM " + v[0].getIdentity()).next()
+        .<Number>getProperty("n").longValue()).isEqualTo(1);
+  }
+
   // Regression: #14527
   /**
    * A temporary id names one vertex, as HTTP /batch refuses it since #11801. A second vertex declaring it took the id over, and

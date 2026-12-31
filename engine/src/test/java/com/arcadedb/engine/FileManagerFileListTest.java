@@ -138,7 +138,8 @@ class FileManagerFileListTest extends TestHelper {
    * race already gets at commit time, because a retry succeeds.
    * <p>
    * The window is held open deterministically by the file manager's dropped-file handler, which {@code FileManager#dropFile}
-   * calls after it raised the dropped flag and before it removes the file from its maps.
+   * calls after it raised the dropped flag and before it removes the file from its maps. The file is dropped as a compaction drops
+   * it: a drop inside a schema frame, {@code DROP INDEX} among them, deletes the file only after it left the maps (issue #14339).
    */
   private static final String INDEX_NAME = "Item[v]";
 
@@ -188,7 +189,8 @@ class FileManagerFileListTest extends TestHelper {
         return true;
       });
 
-      database.getSchema().dropIndex(INDEX_NAME);
+      db.getPageManager().deleteFile(database, fileId);
+      fileManager.dropFile(fileId);
 
       assertThat(windowReached.get()).as("the drop reached the window between closing the file and unregistering it").isTrue();
       assertThat(readInTheWindow.get()).as("a page read of a file a concurrent drop closed is retryable")
@@ -203,6 +205,8 @@ class FileManagerFileListTest extends TestHelper {
       }).get(30, TimeUnit.SECONDS);
       reader.shutdownNow();
     }
+    // Its file is gone: the index goes with it
+    database.getSchema().dropIndex(INDEX_NAME);
   }
 
   // Regression: #12139

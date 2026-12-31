@@ -55,12 +55,19 @@ public class Rid extends SimpleNode {
   @Override
   public String toString(final String prefix) {
     // The expression form has no literal bucket/position to print
-    return legacy ? "#" + bucket.getValue() + ":" + position.getValue() : toString();
+    return legacy ? literal() : toString();
+  }
+
+  private String literal() {
+    final int bucketId = bucket.getValue().intValue();
+    return bucketId > RID.MAX_LINK_BUCKET ?
+        new RID(bucketId, position.getValue().longValue()).toString() :
+        "#" + bucket.getValue() + ":" + position.getValue();
   }
 
   public void toString(final Map<String, Object> params, final StringBuilder builder) {
     if (legacy) {
-      builder.append("#" + bucket.getValue() + ":" + position.getValue());
+      builder.append(literal());
     } else {
       builder.append("{\"@rid\":");
       expression.toString(params, builder);
@@ -101,7 +108,13 @@ public class Rid extends SimpleNode {
       if (!(string.startsWith("#") && (string.contains(":"))))
         throw new TypeMismatchException("Cannot convert to RID: " + result);
 
-      final List<String> parts = CodeUtils.split(string.substring(1), ':', 3);
+      final List<String> parts = CodeUtils.split(string.substring(1), ':', 4);
+      if (parts.size() == 3)
+        try {
+          return RID.create(context.getDatabase(), string);
+        } catch (final IllegalArgumentException e) {
+          throw new TypeMismatchException("Cannot convert to RID: " + result, e);
+        }
       if (parts.size() != 2)
         throw new TypeMismatchException("Cannot convert to RID: " + result);
 

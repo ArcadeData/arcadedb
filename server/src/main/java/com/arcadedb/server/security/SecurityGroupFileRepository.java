@@ -389,10 +389,31 @@ public class SecurityGroupFileRepository {
   }
 
   /**
-   * Migrates an old configuration to the latest version.
-   * Version 1 → 2: ensures all admin groups have the "updateDatabaseSettings" permission.
+   * Migrates an old configuration to the latest version and saves it when something changed: see {@link #migrateDocument}.
    */
   private JSONObject migrateConfiguration(final JSONObject json) {
+    final int version = json.getInt("version");
+
+    if (migrateDocument(json)) {
+      LogManager.instance().log(this, Level.INFO, "Migrated security group configuration from version %d to %d", version,
+          ServerSecurity.LATEST_VERSION);
+      try {
+        save(json);
+      } catch (final IOException e) {
+        LogManager.instance().log(this, Level.SEVERE, "Error on saving migrated group configuration to file '%s'", e, FILE_NAME);
+      }
+    }
+
+    return json;
+  }
+
+  /**
+   * Migrates a group document to the latest version, in place and without saving it.
+   * Version 1 → 2: ensures all admin groups have the "updateDatabaseSettings" permission.
+   *
+   * @return {@code true} when a permission was added. The version is set in every case
+   */
+  static boolean migrateDocument(final JSONObject json) {
     final int version = json.getInt("version");
     boolean modified = false;
 
@@ -428,18 +449,7 @@ public class SecurityGroupFileRepository {
     }
 
     json.put("version", ServerSecurity.LATEST_VERSION);
-
-    if (modified) {
-      LogManager.instance().log(this, Level.INFO, "Migrated security group configuration from version %d to %d", version,
-          ServerSecurity.LATEST_VERSION);
-      try {
-        save(json);
-      } catch (final IOException e) {
-        LogManager.instance().log(this, Level.SEVERE, "Error on saving migrated group configuration to file '%s'", e, FILE_NAME);
-      }
-    }
-
-    return json;
+    return modified;
   }
 
   /**

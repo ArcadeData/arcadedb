@@ -158,6 +158,12 @@ public class NodeByLabelDisjunctionIndexSeek extends AbstractPhysicalOperator {
     return variable;
   }
 
+  /** The seeks, so that a walk over the plan reaches each of them: one after the other, they read the index as one alone does. */
+  @Override
+  public List<PhysicalOperator> getInputs() {
+    return List.copyOf(perRootSeeks);
+  }
+
   /**
    * Returns the per-root-type seeks this operator unions. Internal-only consumer API; not defensively copied.
    */

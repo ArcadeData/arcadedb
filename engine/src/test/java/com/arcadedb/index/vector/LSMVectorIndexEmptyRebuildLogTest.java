@@ -118,9 +118,10 @@ class LSMVectorIndexEmptyRebuildLogTest extends TestHelper {
    * that recovered something is a WARNING.
    */
 
-  private static final int    VECTORS        = 20;
-  private static final int    WITHOUT_VECTOR = 100;
-  private static final String SCAN_MESSAGE   = "Falling back to document scan";
+  private static final int    VECTORS             = 20;
+  private static final int    WITHOUT_VECTOR      = 100;
+  private static final String SCAN_MESSAGE        = "Falling back to document scan";
+  private static final String UNREACHABLE_MESSAGE = "Graph build left ";
 
   private final Random random = new Random(11938);
 
@@ -150,7 +151,9 @@ class LSMVectorIndexEmptyRebuildLogTest extends TestHelper {
     });
 
     assertThat(scans(builds)).as("one document scan per load of the index, not one per build (issue #11938)").isEqualTo(1);
-    assertThat(builds.stream().filter(l -> l.level() == Level.WARNING).map(ScanLogLine::message))
+    // Less the nodes a build left unreachable and re-queued on purpose (issue #7190): no outcome of the document scan
+    assertThat(builds.stream().filter(l -> l.level() == Level.WARNING).map(ScanLogLine::message)
+        .filter(m -> !m.startsWith(UNREACHABLE_MESSAGE)))
         .as("a scan that recovered nothing is no WARNING").isEmpty();
     database.transaction(() -> assertThat(index().findNeighborsFromVector(added, 1).stream().map(Pair::getFirst))
         .as("the second build, without the scan, still indexed the new vector").containsExactly(addedRid[0]));

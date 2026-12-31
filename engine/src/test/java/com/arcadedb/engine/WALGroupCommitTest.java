@@ -38,6 +38,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -55,6 +57,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class WALGroupCommitTest extends TestHelper {
   private static final String TYPE = "GroupCommit";
+  private static final String NO_WAL_TYPE = "NoWAL";
 
   @Override
   protected void beginTest() {
@@ -258,6 +261,102 @@ class WALGroupCommitTest extends TestHelper {
     database.close();
     database = factory.open();
     assertThat(((DatabaseInternal) database).isFencedForRecovery()).isFalse();
+  }
+
+  /**
+   * Issue #16328: the page of a txWAL=false commit published while a group commit is pending carries that commit's ticket, but no WAL
+   * record describes it. A fenced database must write it, once the WAL it waits for is durable, instead of leaving it to a
+   * recovery that has nothing to replay.
+   */
+  @Test
+  void aPageWithoutWALPublishedDuringAGroupCommitSurvivesAFence() throws Exception {
+    final List<PageId> written = commitWithoutWALDuringAGroupCommitThenFence(false);
+
+    database.close();
+    database = factory.open();
+    assertThat(((DatabaseInternal) database).isFencedForRecovery()).isFalse();
+    final long[] found = { 0 };
+    database.iterateType(NO_WAL_TYPE, false).forEachRemaining(r -> found[0]++);
+    assertThat(found[0]).as("the record of the committed txWAL=false transaction").isEqualTo(1);
+    assertThat(written).as("its page must have been written while the database was fenced").isNotEmpty();
+    database.transaction(() -> assertThat(database.lookupByKey(TYPE, "id", "pending").hasNext()).isTrue());
+  }
+
+  /** The WAL rule holds on a fenced database too: with the flush of the pending group commit failing, that page stays out of its file. */
+  @Test
+  void aPageWithoutWALIsNotWrittenBeforeTheGroupCommitItMayCarryIsDurable() throws Exception {
+    final List<PageId> written = commitWithoutWALDuringAGroupCommitThenFence(true);
+    assertThat(written).as("no page may reach its file before the WAL it depends on").isEmpty();
+
+    database.close();
+    ((DatabaseInternal) database).getTransactionManager().walSyncFaultInjector = null;
+    database = factory.open();
+    database.transaction(() -> assertThat(database.lookupByKey(TYPE, "id", "pending").hasNext()).isTrue());
+  }
+
+  /**
+   * Commits a txWAL=false record of {@link #NO_WAL_TYPE} while a group commit is held inside its WAL flush, fences the database, and
+   * lets the flush end or, with {@code failWALFlush}, fail from then on. The page flush is suspended meanwhile, and has written what
+   * it could when this returns.
+   *
+   * @return the pages of {@link #NO_WAL_TYPE} written to their file
+   */
+  private List<PageId> commitWithoutWALDuringAGroupCommitThenFence(final boolean failWALFlush) throws Exception {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final int noWALFileId = db.getSchema().createDocumentType(NO_WAL_TYPE, 1).getBuckets(false).getFirst().getFileId();
+    assertThat(PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(db)).isTrue();
+
+    final List<PageId> written = Collections.synchronizedList(new ArrayList<>());
+    final CountDownLatch flushing = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final TransactionManager transactionManager = db.getTransactionManager();
+    transactionManager.walSyncFaultInjector = file -> {
+      flushing.countDown();
+      try {
+        release.await(30, TimeUnit.SECONDS);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      if (failWALFlush)
+        throw new IOException("injected WAL flush failure");
+    };
+    PageManager.setPageWriteFaultInjector(pageId -> {
+      if (pageId.getFileId() == noWALFileId && db.getName().equals(pageId.getDatabase().getName()))
+        written.add(pageId);
+    });
+    try {
+      withPageFlushSuspended(() -> {
+        final Thread groupCommit = new Thread(() -> {
+          try {
+            database.transaction(() -> database.newDocument(TYPE).set("id", "pending").save());
+          } catch (final TransactionException e) {
+            // expected when its WAL flush fails
+          }
+        });
+        groupCommit.start();
+        try {
+          assertThat(flushing.await(30, TimeUnit.SECONDS)).as("the group commit must reach its WAL flush").isTrue();
+          assertThat(transactionManager.getPendingWALSyncTicket()).isPositive();
+
+          db.begin();
+          db.getTransaction().setUseWAL(false);
+          db.newDocument(NO_WAL_TYPE).set("id", "no-wal").save();
+          db.commit();
+          ((LocalDatabase) db.getEmbedded()).fenceForRecovery("test: fenced while a page with no WAL record waits for its flush");
+        } finally {
+          release.countDown();
+          groupCommit.join();
+        }
+      });
+      // written by the resume, or after it by the flush thread when that had not polled the batch yet
+      assertThat(PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(db)).isTrue();
+    } finally {
+      PageManager.setPageWriteFaultInjector(null);
+      if (!failWALFlush)
+        transactionManager.walSyncFaultInjector = null;
+    }
+    assertThat(db.isFencedForRecovery()).isTrue();
+    return written;
   }
 
   /**

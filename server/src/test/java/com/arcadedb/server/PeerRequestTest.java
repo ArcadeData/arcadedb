@@ -350,6 +350,30 @@ class PeerRequestTest {
     assertThat(built.headers().firstValue(PeerRequest.FORWARDED_USER_HEADER)).isEmpty();
   }
 
+  /**
+   * Issue #15630: a database name goes into the path of a peer dial as one segment. Whatever the server accepts as a name comes
+   * back whole from the path as a peer decodes it, the URL is one a request can be built from, and a name that needs no encoding
+   * is written as it always was.
+   */
+  @Test
+  void aDatabaseNameIsOneSegmentOfThePath() {
+    for (final String name : new String[] { "orders", "Orders_2026-v1.2", "a b", "a+b", "a#b", "a;b", "a?b", "x%20y", "100%",
+        "it's \"quoted\"", "a&b=c", "caffè", "数据库" }) {
+      final String segment = PeerRequest.pathSegment(name);
+      assertThat(segment).as(name).doesNotContain("/", " ", "+", "#", ";", "?", "\"");
+
+      final HttpRequest built = PeerRequest.newRequest("http://arcadedb-1:2480/api/v1/command/" + segment, false,
+          PeerRequestTest.class, "testing", "s3cr3t").GET().build();
+      assertThat(built.uri().getPath()).as(name).isEqualTo("/api/v1/command/" + name);
+      assertThat(built.uri().getRawQuery()).as(name).isNull();
+      assertThat(built.uri().getRawFragment()).as(name).isNull();
+    }
+    assertThat(PeerRequest.pathSegment("orders")).isEqualTo("orders");
+    assertThat(PeerRequest.pathSegment("Orders_2026-v1.2")).isEqualTo("Orders_2026-v1.2");
+    assertThat(PeerRequest.pathSegment("a b")).isEqualTo("a%20b");
+    assertThat(PeerRequest.pathSegment("x%20y")).isEqualTo("x%2520y");
+  }
+
   static String printable(final String name) {
     final StringBuilder printable = new StringBuilder();
     for (int i = 0; i < name.length(); i++) {

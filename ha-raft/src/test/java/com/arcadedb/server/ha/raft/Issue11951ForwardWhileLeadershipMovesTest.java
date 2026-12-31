@@ -78,6 +78,8 @@ class Issue11951ForwardWhileLeadershipMovesTest {
     final ArcadeDBServer server = TestServerHelper.unstartedServer((String) null, new ContextConfiguration());
     final LocalDatabase local = mock(LocalDatabase.class);
     when(local.getConfiguration()).thenReturn(server.getConfiguration());
+    // The forward looks up the context of the calling thread by path
+    when(local.getDatabasePath()).thenReturn("target/databases/Issue11951ForwardWhileLeadershipMoves");
     // Open: an in-process caller of a closed database is not forwarded
     when(local.isOpen()).thenReturn(true);
     final RaftReplicatedDatabase db = new RaftReplicatedDatabase(server, local, raft);

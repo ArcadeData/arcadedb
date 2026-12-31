@@ -19,6 +19,7 @@
 package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
@@ -108,7 +109,7 @@ final class EntryApplyRetry {
         ? sm.server.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY)
         : GlobalConfiguration.TX_RETRY_DELAY.getValueAsInteger();
 
-    NeedRetryException lastRetry = null;
+    RuntimeException lastRetry = null;
     boolean interrupted = false;
     for (int attempt = 0; attempt <= maxRetries; attempt++) {
       try {
@@ -130,7 +131,13 @@ final class EntryApplyRetry {
                 + "so it is NOT retried: %s",
             index, e.getMessage());
         handleUnexpectedApplyError(index, databaseName, e);
-      } catch (final NeedRetryException e) {
+        //
+        // A database closed to be reopened (issue #15621) is resolved again by the next attempt, which reopens it, so it is
+        // retried like a conflict. The idle close keeps off the entries of the state machine it runs under
+        // (IdleDatabaseClose), so this is what is left: an in-place Raft restart that replaced that state machine meanwhile.
+      } catch (final NeedRetryException | DatabaseIsReopeningException e) {
+        if (e instanceof DatabaseIsReopeningException && sm.isClosedUnderShutdown(databaseName, e))
+          throw sm.leaveForReplay(index, databaseName, e);
         lastRetry = e;
         LogManager.instance().log(sm, Level.WARNING,
             "Retryable error applying Raft log entry at index %d (attempt %d/%d): %s",

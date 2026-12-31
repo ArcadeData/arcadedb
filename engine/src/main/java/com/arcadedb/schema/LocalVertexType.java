@@ -47,7 +47,7 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
 
   @Override
   public MutableVertex newRecord() {
-    return schema.getDatabase().newVertex(name);
+    return schema.getDatabase().newVertex(getCurrent(null).name);
   }
 
   /**
@@ -222,6 +222,13 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
     if (pool.length > 0)
       // The per-file maps were rebuilt by the type rename, when the pool still answered to the old name only
       schema.saveConfiguration();
+  }
+
+  /** The stripe pool is named after the type as it is, not after its encoded name as the other buckets are (issue #15871). */
+  @Override
+  protected String renamedComponentName(final String componentName, final String oldName, final String newName) {
+    final int slot = StripedEdgeList.stripeSlotOf(oldName, componentName);
+    return slot > -1 ? StripedEdgeList.stripeBucketName(newName, slot) : super.renamedComponentName(componentName, oldName, newName);
   }
 
   private void checkStripePoolRenameTargets(final String oldName, final String newName) {

@@ -25,6 +25,7 @@ import com.arcadedb.function.FunctionLibraryDefinition;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.opencypher.parser.FunctionValidator;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.StatementDeadlineScope;
 import com.arcadedb.schema.Schema;
 
 /**
@@ -56,7 +57,7 @@ public class CustomFunctionAdapter implements StatelessFunction {
     // execution gives (issue #11115), not a server fault
     if (function == null)
       throw FunctionValidator.unknownFunction(fullName);
-    return function.execute(args);
+    return StatementDeadlineScope.call(function, args, context);
   }
 
   /**

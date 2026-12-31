@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
@@ -26,6 +27,9 @@ import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.query.opencypher.InternalVariables;
+import com.arcadedb.query.opencypher.LinkedPatterns;
+import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -60,7 +64,7 @@ public class ExpandAll extends AbstractPhysicalOperator {
   private final String targetVariable;
   private final Direction direction;
   private final String[] edgeTypes;
-  private String targetLabel;
+  private TargetLabels targetLabels;
   // Same-MATCH-clause relationship variable names that were bound before this hop.
   // Cypher relationship uniqueness applies only within a single MATCH clause, so this
   // scoping prevents blocking valid cross-clause edge reuse.
@@ -68,6 +72,8 @@ public class ExpandAll extends AbstractPhysicalOperator {
   // Synthetic row property name under which to stash this hop's edge when edgeVariable
   // is null but the edge is still needed by later same-clause hops for the uniqueness check.
   private String edgeTrackingVar;
+  // See setRelationshipFilter()
+  private RelationshipFilter relationshipFilter;
 
   public ExpandAll(final PhysicalOperator child, final String sourceVariable,
                   final String edgeVariable, final String targetVariable,
@@ -103,12 +109,21 @@ public class ExpandAll extends AbstractPhysicalOperator {
     return sameClausePrecedingRelVars;
   }
 
-  public void setTargetLabel(final String targetLabel) {
-    this.targetLabel = targetLabel;
+  /** Makes the hop keep only the relationships that pass the property map and the {@code WHERE} of their pattern (#15593); null for none. */
+  public void setRelationshipFilter(final RelationshipFilter relationshipFilter) {
+    this.relationshipFilter = relationshipFilter;
   }
 
-  public String getTargetLabel() {
-    return targetLabel;
+  public RelationshipFilter getRelationshipFilter() {
+    return relationshipFilter;
+  }
+
+  public void setTargetLabels(final TargetLabels targetLabels) {
+    this.targetLabels = targetLabels;
+  }
+
+  public TargetLabels getTargetLabels() {
+    return targetLabels;
   }
 
   @Override
@@ -129,6 +144,8 @@ public class ExpandAll extends AbstractPhysicalOperator {
     // stores it (issue #8625)
     final boolean incomingLookup = IncomingEdgeLookup.isNeeded(context, context.getDatabase(), direction.toArcadeDirection(),
         edgeTypes);
+    // The WHERE of the relationship may read the far node, which is then loaded before the test
+    final boolean filterReadsTarget = relationshipFilter != null && relationshipFilter.reads(targetVariable);
 
     return new ResultSet() {
       private Result currentInputResult = null;
@@ -143,7 +160,8 @@ public class ExpandAll extends AbstractPhysicalOperator {
       // Cached set of edge RIDs already bound by same-clause preceding rel vars in
       // the current input row. Computed once per input row, queried per edge.
       private EdgeIdentitySet currentInputUsedEdgeRids = null;
-      private EdgeIdentitySet emittedSelfLoops = null; // lazily created for a source vertex that has self-loops
+      private RelationshipFilter.RowTest relationshipTest = null; // of the current input row, null without a filter
+      private EdgeIdentitySet seenSelfLoops = null; // lazily created for a source vertex that has self-loops
       private final List<Result> buffer = new ArrayList<>();
       private int bufferIndex = 0;
       private boolean finished = false;
@@ -175,9 +193,9 @@ public class ExpandAll extends AbstractPhysicalOperator {
         bufferIndex = 0;
 
         // The edge is only needed when the query reads it or a later hop has to check it for
-        // relationship uniqueness. Otherwise the hop is pure adjacency and the neighbour iterator
+        // relationship uniqueness, or its pattern filters it. Otherwise the hop is pure adjacency and the neighbour iterator
         // answers it without materializing a single edge record.
-        final boolean edgeNeeded = edgeVariable != null || edgeTrackingVar != null
+        final boolean edgeNeeded = edgeVariable != null || edgeTrackingVar != null || relationshipFilter != null
             || (sameClausePrecedingRelVars != null && !sameClausePrecedingRelVars.isEmpty());
 
         if (edgeNeeded)
@@ -217,14 +235,26 @@ public class ExpandAll extends AbstractPhysicalOperator {
                     .getEdgesKnowingEndpoints(internal, arcadeDirection, edgeTypes) :
                 sourceVertex.getEdges(arcadeDirection, edgeTypes).iterator();
             currentInputUsedEdgeRids = collectUsedEdgeRids(currentInputResult);
-            emittedSelfLoops = null;
+            seenSelfLoops = null;
+            relationshipTest = relationshipFilter != null ?
+                relationshipFilter.forRow(currentInputResult, filterReadsTarget ? targetVariable : null, context) : null;
           }
 
           // Expand edges to target vertices
           if (edgeIterator.hasNext()) {
             final Edge edge = edgeIterator.next();
+            // Before the filter, which may answer differently when it is asked again: rand()
+            if (direction == Direction.BOTH && isSeenSelfLoop(edge))
+              continue;
+
+            // Tested before the far node is loaded, but for a relationship the uniqueness check below drops anyway
+            if (relationshipTest != null && !filterReadsTarget && (isAlreadyUsed(edge) || !relationshipTest.test(edge, null)))
+              continue;
+
             final Vertex targetVertex;
             try {
+              if (!LinkedPatterns.canReach(context.getDatabase(), edge, currentSourceVertex, direction.toArcadeDirection(), targetLabels))
+                continue;
               targetVertex = getTargetVertex(edge, currentSourceVertex, reached);
             } catch (final RecordNotFoundException e) {
               // Ghost edge: a dangling segment pointer to a missing edge/target record (e.g. left by an
@@ -233,24 +263,16 @@ public class ExpandAll extends AbstractPhysicalOperator {
               continue;
             }
 
-            if (targetLabel != null && !targetVertex.getType().instanceOf(targetLabel))
+            if (targetLabels != null && !targetLabels.matches(targetVertex))
               continue;
 
-            // An undirected hop yields each relationship once. A self-loop is stored in both the
-            // outgoing and the incoming list of its vertex, so walking both lists reaches it twice;
-            // the second sighting is the same relationship, not another one. The set is allocated
-            // only for a vertex that actually carries a self-loop, so the common case pays nothing.
-            if (direction == Direction.BOTH && edge.getOut().equals(edge.getIn())) {
-              if (emittedSelfLoops == null)
-                emittedSelfLoops = new EdgeIdentitySet();
-              if (!emittedSelfLoops.add(edge.getIdentity()))
-                continue;
-            }
+            if (filterReadsTarget && !relationshipTest.test(edge, targetVertex))
+              continue;
 
             // Cypher path isomorphism: each relationship in a MATCH pattern must be
             // a distinct edge. The set is empty when no same-clause rel var is bound
             // (single-hop or first hop), so the contains() lookup is O(1) and free.
-            if (currentInputUsedEdgeRids != null && currentInputUsedEdgeRids.contains(edge.getIdentity()))
+            if (isAlreadyUsed(edge))
               continue;
 
             // Copy input result and add edge and target vertex
@@ -271,6 +293,28 @@ public class ExpandAll extends AbstractPhysicalOperator {
       }
 
       /**
+       * An undirected hop yields each relationship once. A self-loop is stored in both the outgoing and the incoming list of its
+       * vertex, so walking both lists reaches it twice; the second sighting is the same relationship, not another one. The set is
+       * allocated only for a vertex that actually carries a self-loop, so the common case pays nothing.
+       */
+      private boolean isSeenSelfLoop(final Edge edge) {
+        try {
+          if (!edge.getOut().equals(edge.getIn()))
+            return false;
+        } catch (final RecordNotFoundException e) {
+          // A ghost edge: whoever reads it next reports and skips it
+          return false;
+        }
+        if (seenSelfLoops == null)
+          seenSelfLoops = new EdgeIdentitySet();
+        return !seenSelfLoops.add(edge.getIdentity());
+      }
+
+      private boolean isAlreadyUsed(final Edge edge) {
+        return currentInputUsedEdgeRids != null && currentInputUsedEdgeRids.contains(edge.getIdentity());
+      }
+
+      /**
        * Emits one row from the neighbour iterator, advancing to the next input row when the current
        * source is exhausted. Returns false when there is nothing left to produce.
        */
@@ -286,7 +330,7 @@ public class ExpandAll extends AbstractPhysicalOperator {
               continue;
             }
 
-            if (targetLabel != null && !targetVertex.getType().instanceOf(targetLabel))
+            if (targetLabels != null && !targetLabels.matches(targetVertex))
               continue;
 
             final ResultInternal result = ResultInternal.copyBindings(currentInputResult, 2);
@@ -309,7 +353,9 @@ public class ExpandAll extends AbstractPhysicalOperator {
             continue; // OPTIONAL MATCH leaves the source unbound
           }
 
-          final Iterator<Vertex> neighbors = incomingLookup ?
+          final Iterator<Vertex> neighbors = targetLabels != null && DatabaseLinks.hasLinks(context.getDatabase()) ?
+              LinkedPatterns.neighbours(context, sourceVertex, direction.toArcadeDirection(), edgeTypes, targetLabels.alternatives(), true) :
+              incomingLookup ?
               IncomingEdgeLookup.getVertices(context, sourceVertex, direction.toArcadeDirection(), edgeTypes) :
               sourceVertex.getVertices(direction.toArcadeDirection(), edgeTypes).iterator();
           vertexIterator = direction == Direction.BOTH ?
@@ -346,7 +392,7 @@ public class ExpandAll extends AbstractPhysicalOperator {
     sb.append(indent).append("+ ExpandAll");
     sb.append("(").append(sourceVariable);
     sb.append(")-[");
-    if (edgeVariable != null) {
+    if (edgeVariable != null && !InternalVariables.isInternal(edgeVariable)) {
       sb.append(edgeVariable);
     }
     if (edgeTypes != null && edgeTypes.length > 0) {
@@ -355,9 +401,11 @@ public class ExpandAll extends AbstractPhysicalOperator {
     sb.append("]-");
     sb.append(direction == Direction.OUT ? ">" : direction == Direction.IN ? "<" : "");
     sb.append("(").append(targetVariable);
-    if (targetLabel != null)
-      sb.append(":").append(targetLabel);
+    if (targetLabels != null)
+      sb.append(":").append(targetLabels);
     sb.append(")");
+    if (relationshipFilter != null)
+      sb.append(" [filter: ").append(relationshipFilter.describe()).append("]");
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
     sb.append("]\n");

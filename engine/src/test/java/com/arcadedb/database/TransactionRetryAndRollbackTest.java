@@ -303,7 +303,7 @@ public class TransactionRetryAndRollbackTest {
     }
 
     @Test
-    void deferredUpdateOfConcurrentlyDeletedRecordFailsTheCommit() throws Exception {
+    void deferredUpdateOfConcurrentlyDeletedRecordIsRefused() throws Exception {
       final MutableDocument[] holder = new MutableDocument[1];
       database.transaction(() -> {
         final MutableDocument doc = database.newDocument(TYPE);
@@ -324,12 +324,11 @@ public class TransactionRetryAndRollbackTest {
       concurrentDelete.join();
 
       // Deferred update: the page is loaded AFTER the delete committed, so the MVCC page-version check cannot see
-      // the conflict. Before the fix the commit succeeded and the update was silently dropped.
+      // the conflict. Before the fix the commit succeeded and the update was silently dropped. The save refuses it now, before a record
+      // that this transaction inserts can take the free slot (UpdateOfRecordDeletedMeanwhileTest).
       doc.set("name", "lost");
-      doc.save();
-
-      assertThatThrownBy(() -> database.commit()).isInstanceOf(ConcurrentModificationException.class);
-      assertThat(database.isTransactionActive()).isFalse();
+      assertThatThrownBy(doc::save).isInstanceOf(ConcurrentModificationException.class);
+      database.rollback();
     }
 
     @Test

@@ -21,11 +21,14 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.utility.FileUtils;
+import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -36,8 +39,10 @@ import java.net.URI;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Verifies that `restore database` on a Raft leader propagates restored files to every replica
@@ -59,6 +64,7 @@ class RaftRestoreDatabase3NodesIT extends BaseRaftHATest {
   @AfterEach
   @Override
   public void endTest() {
+    RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = null;
     super.endTest();
     FileUtils.deleteRecursively(new File("./target/config"));
     FileUtils.deleteRecursively(new File("./target/databases"));
@@ -152,6 +158,58 @@ class RaftRestoreDatabase3NodesIT extends BaseRaftHATest {
       final Database db = getServer(i).getDatabaseForOperator(DB_NAME);
       final long count = db.countType("RaftRestoreVertex", true);
       assertThat(count).as("server %d restored vertex count", i).isEqualTo(50);
+    }
+  }
+
+  /**
+   * Issue #15760: the wait for the install entry gives up, and the entry commits all the same. The followers then fetch the
+   * database from the leader, which used to have dropped its copy. The previous database is gone from the whole cluster by
+   * then, so that copy is the only one.
+   */
+  @Test
+  void aRestoreWhoseOutcomeIsUnknownKeepsTheCopyTheFollowersFetch() throws Exception {
+    final int leader = requireLeaderIndex();
+    postServerCommand(leader, "create database " + DB_NAME);
+    commandOnDatabase(leader, DB_NAME, "create vertex type RaftRestoreVertex");
+    for (int i = 0; i < 50; i++)
+      commandOnDatabase(leader, DB_NAME, "create vertex RaftRestoreVertex content {\"idx\":" + i + "}");
+    for (int i = 0; i < getServerCount(); i++)
+      waitForReplicationIsCompleted(i);
+
+    final String backupFileName;
+    try (final ResultSet result = getServer(leader).getDatabaseForOperator(DB_NAME).command("sql", "backup database")) {
+      backupFileName = result.next().getProperty("backupFile");
+    }
+    // Not in the archive: a node that still counts 51 holds the previous database, not the restored one
+    commandOnDatabase(leader, DB_NAME, "create vertex RaftRestoreVertex content {\"idx\":50}");
+
+    final AtomicBoolean fired = new AtomicBoolean();
+    RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = entry -> isForcedInstall(entry) && fired.compareAndSet(false, true);
+
+    assertThatThrownBy(() -> new ServerControlPlane(getServer(leader)).restoreBackup(DB_NAME, backupFileName, DB_NAME, true,
+        ServerControlPlane.ProgressListener.NOOP)).isInstanceOf(TransactionOutcomeUnknownException.class)
+        .hasMessageContaining("is kept");
+    assertThat(fired.get()).as("the dispatched-timeout fault fired").isTrue();
+    assertThat(getServer(leader).existsDatabase(DB_NAME)).as("the leader keeps the restored copy").isTrue();
+
+    for (int i = 0; i < getServerCount(); i++) {
+      final int server = i;
+      Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(500, TimeUnit.MILLISECONDS).ignoreExceptions()
+          .untilAsserted(() -> {
+            assertThat(getServer(server).existsDatabase(DB_NAME)).as("server %d has the database", server).isTrue();
+            assertThat(getServer(server).getDatabaseForOperator(DB_NAME).countType("RaftRestoreVertex", true))
+                .as("server %d restored vertex count", server).isEqualTo(50);
+          });
+    }
+  }
+
+  private static boolean isForcedInstall(final byte[] entry) {
+    try {
+      final RaftLogEntryCodec.DecodedEntry decoded = RaftLogEntryCodec.decode(ByteString.copyFrom(entry));
+      return decoded.type() == RaftLogEntryType.INSTALL_DATABASE_ENTRY && decoded.forceSnapshot()
+          && DB_NAME.equals(decoded.databaseName());
+    } catch (final Exception e) {
+      return false;
     }
   }
 

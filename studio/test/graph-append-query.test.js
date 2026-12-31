@@ -116,6 +116,7 @@ for (const name of [
   "updateGraphAppendButton",
   "createVertex",
   "createEdge",
+  "graphTypeClass",
   "resolveLabel",
   "resolveFullLabel",
 ]) {

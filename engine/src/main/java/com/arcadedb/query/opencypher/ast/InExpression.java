@@ -18,7 +18,6 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
-import com.arcadedb.database.RID;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.function.graph.IdFunction;
@@ -339,9 +338,10 @@ public class InExpression implements BooleanExpression {
 
   /**
    * Whether the right side is a value whose type Neo4j does not know before the run, given the variables bound to one: a read out of
-   * a record, a map or a list, one of those variables, or {@code coalesce}, {@code head}, {@code last}, a CASE or a {@code +} over
-   * such a value (issue #14912). An allow-list: anything else (a literal, a parameter, a variable bound to either, a function whose
-   * result has one type such as {@code toInteger}) keeps the refusal of a value that is no list, as Neo4j refuses it.
+   * a record, a map or a list, one of those variables, or {@code coalesce}, {@code head}, {@code last}, {@code max}, {@code min}, a
+   * CASE or a {@code +} over such a value (issues #14912, #15406). An allow-list: anything else (a literal, a parameter, a variable
+   * bound to either, a function whose result has one type such as {@code toInteger}) keeps the refusal of a value that is no list, as
+   * Neo4j refuses it.
    *
    * @param values the variables in scope bound to a value whose type is only known at run time
    * @param lists  the variables in scope bound to a list of such values (see {@link #holdsTypedAtRunTime})
@@ -353,6 +353,9 @@ public class InExpression implements BooleanExpression {
       case FunctionCallExpression call -> switch (call.getFunctionName()) {
         case "coalesce" -> anyTypedAtRunTime(call.getArguments(), values, lists);
         case "head", "last" -> call.getArguments().size() == 1 && holdsTypedAtRunTime(call.getArguments().getFirst(), values, lists);
+        // the aggregates that answer one of the values they read have the type of that value (issue #15406); count, sum, avg and the
+        // others answer a number whatever they read
+        case "max", "min" -> call.getArguments().size() == 1 && isTypedAtRunTime(call.getArguments().getFirst(), values, lists);
         default -> false;
       };
       // A CASE answers the value of one of its branches, so it is typed at run time as soon as one of them is
@@ -500,9 +503,11 @@ public class InExpression implements BooleanExpression {
     }
 
     // The = operator reads a RID-shaped string against a number as the id it denotes (Neo4j-compatible id()
-    // interop): the same coercion, not a second one.
-    if (value instanceof String string)
-      return RID.is(string) ? range.containsLong(IdFunction.encodeRidAsLong(new RID(string))) : Boolean.FALSE;
+    // interop): the same coercion, not a second one. A text no id encodes equals no number (issue #15795).
+    if (value instanceof String string) {
+      final Long id = IdFunction.encodeRidTextAsLong(string);
+      return id != null ? range.containsLong(id) : Boolean.FALSE;
+    }
 
     // Anything else is of a different type than a Long, and for = that is simply not equal.
     return Boolean.FALSE;
