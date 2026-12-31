@@ -93,7 +93,7 @@ public final class BenchChanges {
    * commits of its recorded baseline and of the run it was reported worse in (the pair its body row shows).
    */
   public static Set<String> pairsNeeded(final Map<LineKey, List<Point>> lines, final List<TrackedIssue> issues) {
-    final Set<String> pairs = pairsNeeded(Judge.judge(lines));
+    final Set<String> pairs = pairsNeeded(Judge.judge(Planner.sinceAccepted(lines, issues)));
     for (final TrackedIssue issue : issues) {
       if (!issue.open())
         continue;

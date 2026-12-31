@@ -69,6 +69,7 @@ public class ConvertToMap extends AbstractConvertFunction {
       return result;
     }
 
-    throw new IllegalArgumentException("convert.toMap() cannot convert " + args[0].getClass().getSimpleName() + " to map");
+    // A value that is neither a map nor a record has no map form: null, as APOC answers it (issue #13988)
+    return null;
   }
 }

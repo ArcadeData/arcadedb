@@ -257,7 +257,9 @@ public class JoinOrderRule implements OptimizationRule {
 
     // One endpoint bound - use ExpandAll
     // Cost depends on average degree
-    final double avgDegree = estimateAverageDegree(rel, sourceIsBound, logicalPlan);
+    // and on the share of the relationships the filter of its pattern lets through (#15593)
+    final double avgDegree = estimateAverageDegree(rel, sourceIsBound, logicalPlan)
+        * (rel.isVariableLength() ? 1 : CostModel.relationshipFilterSelectivity(rel.getPattern()));
 
     if (rel.isVariableLength())
       return CostModel.saturatingMultiply(
@@ -295,24 +297,18 @@ public class JoinOrderRule implements OptimizationRule {
       return 10.0;
     }
 
-    // Get source and target node labels
-    String sourceLabel = null;
-    String targetLabel = null;
-
-    final LogicalNode sourceNode = logicalPlan.getNodes().get(rel.getSourceVariable());
-    if (sourceNode != null) {
-      sourceLabel = sourceNode.getFirstLabel();
-    }
-
-    final LogicalNode targetNode = logicalPlan.getNodes().get(rel.getTargetVariable());
-    if (targetNode != null) {
-      targetLabel = targetNode.getFirstLabel();
-    }
+    final List<String> sourceLabels = labelsOf(logicalPlan, rel.getSourceVariable());
+    final List<String> targetLabels = labelsOf(logicalPlan, rel.getTargetVariable());
 
     // Get actual degree of the bound end from statistics
     return sourceIsBound ?
-        statisticsProvider.getExpansionDegree(relationshipType, sourceLabel, targetLabel, rel.getDirection() == Direction.BOTH) :
-        statisticsProvider.getExpansionDegree(relationshipType, targetLabel, sourceLabel, rel.getDirection() == Direction.BOTH);
+        statisticsProvider.getExpansionDegree(relationshipType, sourceLabels, targetLabels, rel.getDirection() == Direction.BOTH) :
+        statisticsProvider.getExpansionDegree(relationshipType, targetLabels, sourceLabels, rel.getDirection() == Direction.BOTH);
+  }
+
+  private static List<String> labelsOf(final LogicalPlan logicalPlan, final String variable) {
+    final LogicalNode node = logicalPlan.getNodes().get(variable);
+    return node != null ? node.getLabels() : List.of();
   }
 
   /**

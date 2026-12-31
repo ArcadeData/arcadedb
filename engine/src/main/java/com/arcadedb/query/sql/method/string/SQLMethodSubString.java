@@ -22,6 +22,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 /**
  * Extracts a sub string from the original.
@@ -55,9 +56,9 @@ public class SQLMethodSubString extends AbstractSQLMethod {
       if (to <= from)
         return "";
 
-      return CypherFunctionHelper.substringCodePoints(value.toString(), from, (long) to - from);
+      return CypherFunctionHelper.substringCodePoints(SQLMethodAsString.toText(value), from, (long) to - from);
     }
 
-    return CypherFunctionHelper.substringCodePoints(value.toString(), Math.max(0, indexArgument(params[0], "from-index")), Long.MAX_VALUE);
+    return CypherFunctionHelper.substringCodePoints(SQLMethodAsString.toText(value), Math.max(0, indexArgument(params[0], "from-index")), Long.MAX_VALUE);
   }
 }

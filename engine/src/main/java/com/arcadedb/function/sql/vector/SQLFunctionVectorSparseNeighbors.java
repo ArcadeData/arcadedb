@@ -30,14 +30,17 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.sparsevector.LSMSparseVectorIndex;
 import com.arcadedb.index.sparsevector.RidScore;
+import com.arcadedb.index.sparsevector.SparseQueryTerms;
 import com.arcadedb.index.sparsevector.SparseTransactionOverlay;
 import com.arcadedb.index.sparsevector.SparseVectorScoringPool;
 import com.arcadedb.index.vector.GroupAdmissionState;
 import com.arcadedb.index.vector.GroupedTopUpPlanner;
 import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.RidHashSet;
 
@@ -139,12 +142,19 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
       throw new CommandSQLParsingException(
           "Index '" + indexSpec + "' is not a sparse vector index");
 
+    // The read permission of every bucket searched, asked before any of them is
+    SecurityHelper.checkReadOnIndexedBuckets(context.getDatabase(), sparseIndexes);
+
     // Checked after the index is resolved, so a bad index spec stays loud. A filter that matched nothing is not "no filter":
     // no record can satisfy it (issue #8959)
     if (allowedRIDs != null && allowedRIDs.isEmpty())
       return new ArrayList<>(0);
 
-    return executeWithIndexes(sparseIndexes, queryIndices, queryValues, k, allowedRIDs, groupBy, groupSize, minScore, context);
+    // Each dimension once, before anything is done per entry: the searches, and the IDF counts, of every bucket and pass
+    final SparseQueryTerms terms = SparseQueryTerms.of(queryIndices, queryValues);
+    OperationHeapLimit.of(context, "sparse vector query dimensions").check(terms.dims().length);
+
+    return executeWithIndexes(sparseIndexes, terms.dims(), terms.weights(), k, allowedRIDs, groupBy, groupSize, minScore, context);
   }
 
   private TypeIndex resolveTypeIndex(final String indexSpec, final CommandContext context) {
@@ -179,6 +189,9 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
 
   private List<LSMSparseVectorIndex> collectSparseIndexes(final String indexSpec, final TypeIndex typeIndex,
       final CommandContext context) {
+    // no scan answers a vector search (issue #14689)
+    typeIndex.requireVisibleToTransaction();
+
     IntHashSet allowedBucketIds = new IntHashSet();
     String specifiedTypeName = null;
     final int bracketStart = indexSpec.indexOf('[');
@@ -290,6 +303,15 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
     // inside the transaction would go unseen. The engine refuses to split its own traversal for the same reason.
     final boolean serial = SparseVectorScoringPool.callerHoldsUncommittedChanges(databaseRef.getDatabasePath());
 
+    // Taken before any search scores: a record read below under a RID whose postings a commit took out since is not answered with
+    // the score of the postings, which may be another record's (issue #15430)
+    final int[] bucketIds = new int[indexes.size()];
+    final long[] removalMarks = new long[indexes.size()];
+    for (int i = 0; i < indexes.size(); i++) {
+      bucketIds[i] = indexes.get(i).getAssociatedBucketId();
+      removalMarks[i] = indexes.get(i).removalMark();
+    }
+
     // The weights actually scored, resolved ONCE for the pass and shared by every search below, the top-ups included.
     final float[] weights = indexes.isEmpty() ? queryValues : indexes.get(0).effectiveWeights(queryIndices, queryValues, guard);
 
@@ -303,7 +325,7 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
         searches.add(() -> idx.topKGroupedWeighted(queryIndices, weights, groupBudget, fetchGroupSize, allowedRIDs,
             groupKeyResolver, overlay, searchGuard));
     }
-    final List<List<RidScore>> perIndex = SparseVectorScoringPool.runAll(searches, serial, guard);
+    final List<List<RidScore>> perIndex = SparseVectorScoringPool.runAll(context.getDatabase(), searches, serial, guard);
     for (final List<RidScore> partial : perIndex) {
       merged.addAll(partial);
       // Any sub-index at its budget may hold more, so the answer as a whole can grow. Over several sub-indexes this can
@@ -343,7 +365,7 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
           topUpSearches.add(() -> idx.topKForGroupsWeighted(queryIndices, weights, topUp.groupKeys(), fetchGroupSize,
               topUp.floor(), allowedRIDs, groupKeyResolver, overlay, searchGuard));
         }
-        for (final List<RidScore> partial : SparseVectorScoringPool.runAll(topUpSearches, serial, guard))
+        for (final List<RidScore> partial : SparseVectorScoringPool.runAll(context.getDatabase(), topUpSearches, serial, guard))
           merged.addAll(partial);
       }
     }
@@ -392,6 +414,19 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
         continue;
       }
 
+      // A commit since the search scored the RID took its postings out: it deleted the record and gave the RID to the record
+      // read, or gave the record another vector (issue #15430). The score is of postings the record read may not have, so the
+      // row would pair one record with the score of another. It costs a candidate, and a new pass, whose search ranks the
+      // record by the vector it has, whatever the index had left to give
+      if (removedSinceScored(neighbor.rid(), indexes, bucketIds, removalMarks)) {
+        staleSkipped[0]++;
+        if (staleRids != null)
+          staleRids.add(neighbor.rid());
+        if (saturated != null)
+          saturated[0] = true;
+        continue;
+      }
+
       if (groupBy != null) {
         final Object groupKey = readNestedField(record, groupBy);
         // A commit since the search ranked it updated the field, or gave the RID to a record it inserted (issue
@@ -410,6 +445,19 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
     }
 
     return result;
+  }
+
+  /**
+   * Whether the sub-index of {@code rid} took its postings out after the mark the pass took before scoring
+   * ({@link LSMSparseVectorIndex#removedSince}).
+   */
+  private static boolean removedSinceScored(final RID rid, final List<LSMSparseVectorIndex> indexes, final int[] bucketIds,
+      final long[] removalMarks) {
+    final int bucketId = rid.getBucketId();
+    for (int i = 0; i < bucketIds.length; i++)
+      if (bucketIds[i] == bucketId)
+        return indexes.get(i).removedSince(rid, removalMarks[i]);
+    return false;
   }
 
   private static int[] sparseToIntArray(final Object o) {

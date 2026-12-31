@@ -66,11 +66,20 @@ public class FilterPropertiesStep extends AbstractExecutionStep implements Paral
       private final List<Result> buffer = new ArrayList<>();
       private int bufferIndex = 0;
       private boolean finished = false;
+      // The failure of a row met after others passed into the buffer: raised once those are consumed (issue #13683)
+      private RuntimeException pendingFailure;
 
       @Override
       public boolean hasNext() {
         if (bufferIndex < buffer.size()) {
           return true;
+        }
+
+        if (pendingFailure != null) {
+          final RuntimeException failure = pendingFailure;
+          pendingFailure = null;
+          finished = true;
+          throw failure;
         }
 
         if (finished) {
@@ -99,7 +108,24 @@ public class FilterPropertiesStep extends AbstractExecutionStep implements Paral
           prevResults = prev.syncPull(context, nRecords);
         }
 
-        // Fetch and filter up to n results from previous step
+        try {
+          fillBuffer(n);
+        } catch (final RuntimeException e) {
+          // The rows that passed before the failing one are the consumer's first: the failure is raised when it reaches it, as a
+          // streaming executor does (issue #13683). A failure on the first row of the batch has nothing to hold back
+          if (buffer.isEmpty())
+            throw e;
+          pendingFailure = e;
+          return;
+        }
+
+        // A full buffer leaves the input unasked: asking it would read its next batch ahead of any demand (issue #11082)
+        if (buffer.size() < n)
+          finished = true;
+      }
+
+      /** Filters up to {@code n} rows of the previous step into the buffer. */
+      private void fillBuffer(final int n) {
         while (buffer.size() < n && prevResults.hasNext()) {
           final Result result = prevResults.next();
           final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -116,10 +142,6 @@ public class FilterPropertiesStep extends AbstractExecutionStep implements Paral
               cost += System.nanoTime() - begin;
           }
         }
-
-        // A full buffer leaves the input unasked: asking it would read its next batch ahead of any demand (issue #11082)
-        if (buffer.size() < n)
-          finished = true;
       }
 
       @Override

@@ -20,9 +20,11 @@ package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.VariableOverlayResult;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -80,17 +82,32 @@ public class ReduceExpression implements Expression {
       // A byte[] (BINARY) is deliberately excluded: it is one opaque value everywhere in openCypher, the same
       // rule UNWIND already applies, not a sequence to explode one byte at a time (issue #8098).
       iterable = arrayToList(listValue);
+    else if (InExpression.isReadAsOneElementList(listExpression, listValue))
+      // A scalar stored in n.p is a one-element list, as for x IN n.p (issues #13563, #13851)
+      iterable = List.of(listValue);
     else
       throw new IllegalArgumentException("reduce() requires a list, got: " + listValue.getClass().getSimpleName());
 
     // One row per evaluation with the iterator variable and the accumulator rebound per element: the outer columns are read
     // through it, not copied (issue #12723). The accumulator is bound second, so it shadows an iterator of the same name
     final VariableOverlayResult iterResult = new VariableOverlayResult(result, iteratorVariable, accumulatorVariable);
-    for (final Object item : iterable) {
-      iterResult.bind(item, accumulator);
+    // The walk of one list is inside one row, past every check between rows: the statement's deadline and its termination are asked
+    // here too. The check at the first element keeps a list nested in another one answerable as well, whatever its length
+    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+    int walked = 0;
+    final ExpressionHeapLimit limit = ExpressionHeapLimit.of(context, "reduce()");
+    try {
+      limit.hold(accumulator);
+      for (final Object item : iterable) {
+        guard.checkPeriodically(walked++);
+        iterResult.bind(item, accumulator);
 
-      // Evaluate the reduce expression with the current accumulator and item
-      accumulator = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(reduceExpression, iterResult, context);
+        // Evaluate the reduce expression with the current accumulator and item
+        accumulator = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(reduceExpression, iterResult, context);
+        limit.hold(accumulator);
+      }
+    } finally {
+      limit.release();
     }
 
     return accumulator;

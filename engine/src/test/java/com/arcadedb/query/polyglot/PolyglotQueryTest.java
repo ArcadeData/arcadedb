@@ -24,9 +24,14 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.CommandScriptException;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityUser;
 import org.graalvm.polyglot.PolyglotException;
@@ -64,6 +69,41 @@ class PolyglotQueryTest extends TestHelper {
     final Vertex vertex = result.next().getRecord().get().asVertex();
     assertThat(vertex.get("name")).isEqualTo("Amiga 1200");
     assertThat(vertex.get("price")).isEqualTo(900);
+  }
+
+  /** Issue #14073: what the guest itself raised is the caller's script failing, on every protocol. */
+  @Test
+  void aFailureTheScriptRaisedIsTheCallersMistake() {
+    for (final String script : List.of("x = = 1", "nosuchfunction()", "throw new Error('boom')"))
+      assertThatThrownBy(() -> database.command("js", script)).as(script).isInstanceOf(CommandScriptException.class)
+          .hasCauseInstanceOf(PolyglotException.class)
+          .satisfies(e -> assertThat(ErrorCategory.of(e)).as(script).isEqualTo(ErrorCategory.VALIDATION));
+  }
+
+  /**
+   * Issue #14073: a failure of what the script CALLED is not a mistake in the script. GraalVM does not chain the host
+   * exception under the polyglot one, so the engine has to carry it, or no protocol can tell a duplicated key from a typo.
+   */
+  @Test
+  void aFailureOfWhatTheScriptCalledKeepsItsOwnCategory() {
+    database.transaction(() -> {
+      database.getSchema().createDocumentType("ScriptUnique").createProperty("id", Integer.class);
+      database.getSchema().getType("ScriptUnique").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "id");
+      database.newDocument("ScriptUnique").set("id", 1).save();
+    });
+
+    assertThatThrownBy(() -> database.command("js",
+        "database.begin(); database.command('sql', 'INSERT INTO ScriptUnique SET id = 1'); database.commit();"))
+        .isInstanceOf(CommandExecutionException.class).isNotInstanceOf(CommandScriptException.class)
+        .hasRootCauseInstanceOf(DuplicatedKeyException.class)
+        .satisfies(e -> assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.DUPLICATED_KEY))
+        .satisfies(e -> assertThat(e.getSuppressed()).as("the guest stack rides along").hasSize(1)
+            .allSatisfy(s -> assertThat(s).isInstanceOf(PolyglotException.class)));
+
+    assertThatThrownBy(() -> database.command("js", "database.command('sql', 'SELEKT 1')"))
+        .isInstanceOf(CommandExecutionException.class).isNotInstanceOf(CommandScriptException.class)
+        .hasCauseInstanceOf(CommandSQLParsingException.class)
+        .satisfies(e -> assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.PARSING));
   }
 
   @Test

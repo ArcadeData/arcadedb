@@ -42,4 +42,19 @@ public interface RangeIndex extends Index {
    * WARNING: this method does not read pending changes in transaction.
    */
   IndexCursor range(boolean ascending, Object[] beginKeys, boolean beginKeysInclusive, Object[] endKeys, boolean endKeysInclusive);
+
+  /**
+   * Estimates how many entries the index holds between two bounds, for what finding the bounds costs: no entry between them is walked
+   * (issue #16307). For choosing among access paths, never for an answer: deleted entries still stored are counted, the pending
+   * changes of the transaction are not.
+   *
+   * @param lowerKeys the lower bound, or a prefix of it, null for none
+   * @param upperKeys the upper bound, or a prefix of it, null for none
+   *
+   * @return the estimated entries, or -1 when the index cannot tell
+   */
+  default long estimateRange(final Object[] lowerKeys, final boolean lowerInclusive, final Object[] upperKeys,
+      final boolean upperInclusive) {
+    return -1L;
+  }
 }

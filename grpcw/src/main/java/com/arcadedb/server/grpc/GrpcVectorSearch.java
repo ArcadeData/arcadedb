@@ -47,7 +47,7 @@ final class GrpcVectorSearch {
         .put("indexName", request.getIndexName())
         .put("queryVector", floats(request.getQueryVectorList()))
         .put("sparse", request.getSparse());
-    if (request.getK() > 0)
+    if (request.getK() != 0)
       args.put("k", request.getK());
     if (request.hasEfSearch())
       args.put("efSearch", request.getEfSearch());
@@ -75,7 +75,7 @@ final class GrpcVectorSearch {
         .put("vectorIndexName", request.getVectorIndexName())
         .put("queryVector", floats(request.getQueryVectorList()))
         .put("sparse", request.getSparse());
-    if (request.getK() > 0)
+    if (request.getK() != 0)
       args.put("k", request.getK());
     if (request.hasEfSearch())
       args.put("efSearch", request.getEfSearch());
@@ -102,7 +102,8 @@ final class GrpcVectorSearch {
         expandArgs.put("edgeTypes", new JSONArray(expand.getEdgeTypesList()));
       if (!expand.getDirection().isEmpty())
         expandArgs.put("direction", expand.getDirection());
-      if (expand.getMaxDepth() > 0)
+      // 0 is the only "not set" of a proto3 int32: a negative depth is a value the caller sent, and the shared check refuses it
+      if (expand.getMaxDepth() != 0)
         expandArgs.put("maxDepth", expand.getMaxDepth());
       args.put("expand", expandArgs);
     }
@@ -137,7 +138,7 @@ final class GrpcVectorSearch {
       args.put("typeName", request.getTypeName());
     if (request.getPropertiesCount() > 0)
       args.put("properties", new JSONArray(request.getPropertiesList()));
-    if (request.getLimit() > 0)
+    if (request.getLimit() != 0)
       args.put("limit", request.getLimit());
 
     final JSONObject result = FullTextQuery.search(database, args);

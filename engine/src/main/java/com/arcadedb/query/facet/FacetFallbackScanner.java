@@ -21,7 +21,6 @@ package com.arcadedb.query.facet;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentIndexer;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.RecordEventsRegistry;
 import com.arcadedb.index.IndexInternal;
@@ -113,7 +112,7 @@ public final class FacetFallbackScanner {
         || column.kind() == ColumnKind.ORDINAL_LIST))
       return new Source(spec, Read.TERMS, null, null, null);
     if (column != null) {
-      final ColumnarValueExtractor extractor = ((LocalDatabase) db.getEmbedded()).getColumnarIndexManager().extractor(type.getName());
+      final ColumnarValueExtractor extractor = db.getColumnarIndexManager().extractor(type.getName());
       if (extractor != null && extractor.hasColumn(property))
         return new Source(spec, Read.COLUMN, column, extractor, ColumnConversion.of(extractor, column));
     }

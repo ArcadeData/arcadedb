@@ -146,6 +146,15 @@ The following table lists runtime dependencies bundled with ArcadeDB distributio
 
 **License Note:** UPL = Universal Permissive License 1.0
 
+### GraalVM Native Image (Build of the Native Executable Only)
+
+| Group ID | Artifact ID | Version | License | Homepage |
+|----------|-------------|---------|---------|----------|
+| org.graalvm.nativeimage | svm | 25.0.2 | GPL-2.0 WITH Classpath-exception-2.0 | https://www.graalvm.org/ |
+| org.graalvm.compiler | compiler | 25.0.2 | GPL-2.0 WITH Classpath-exception-2.0 | https://www.graalvm.org/ |
+
+The `native` module compiles against these two jars of the image builder (`provided` scope) and does not redistribute them.
+
 ### Compression
 
 | Group ID | Artifact ID | Version | License | Homepage |
@@ -208,7 +217,7 @@ The following table lists runtime dependencies bundled with ArcadeDB distributio
 | Group ID | Artifact ID | Version | License | Homepage |
 |----------|-------------|---------|---------|----------|
 | org.apache.commons | commons-compress | 1.28.0 | Apache 2.0 | https://commons.apache.org/proper/commons-compress/ |
-| org.apache.commons | commons-lang3 | 3.18.0 | Apache 2.0 | https://commons.apache.org/proper/commons-lang/ |
+| org.apache.commons | commons-lang3 | 3.22.0 | Apache 2.0 | https://commons.apache.org/proper/commons-lang/ |
 | commons-codec | commons-codec | 1.23.0 | Apache 2.0 | https://commons.apache.org/proper/commons-codec/ |
 | commons-io | commons-io | 2.20.0 | Apache 2.0 | https://commons.apache.org/proper/commons-io/ |
 
@@ -307,7 +316,7 @@ https://fontawesome.com/license/free. Both are shipped unmodified.
 |----------|-------------|---------|---------|----------|
 | org.neo4j.driver | neo4j-java-driver (Bolt client of the wire-protocol workloads) | `${neo4j-driver.version}` (root `pom.xml`) | Apache 2.0 | https://github.com/neo4j/neo4j-java-driver |
 | org.postgresql | postgresql (PostgreSQL JDBC driver of the wire-protocol workloads) | 42.7.14 | BSD 2-Clause | https://jdbc.postgresql.org/ |
-| org.neo4j.bolt, io.projectreactor, org.reactivestreams, io.netty, org.checkerframework | neo4j-bolt-connection* , reactor-core (Apache 2.0), reactive-streams (MIT-0), netty 4.2 incl. netty-tcnative-classes (Apache 2.0), checker-qual (MIT): transitive jars of neo4j-java-driver, shaded into the bench jar | versions follow neo4j-java-driver | Apache 2.0, MIT-0, MIT | https://github.com/neo4j/neo4j-java-driver |
+| org.neo4j.bolt, io.projectreactor, org.reactivestreams, io.netty, org.checkerframework | neo4j-bolt-connection* , reactor-core (Apache 2.0), reactive-streams (MIT-0), netty 4.2 (Apache 2.0), checker-qual (MIT): transitive jars of neo4j-java-driver, shaded into the bench jar. netty-tcnative-classes is excluded (its advisories have no safe version and the bench does not use OpenSSL) | netty 4.2.21.Final and reactor-core 3.9.0 are pinned in `bench/pom.xml` for CVE-2026-89044, CVE-2026-47857 and CVE-2026-47863; the rest follows neo4j-java-driver | Apache 2.0, MIT-0, MIT | https://github.com/neo4j/neo4j-java-driver |
 
 ### Transitive Dependencies Found by the #5651 License Audit
 
@@ -352,7 +361,7 @@ These dependencies are used only for testing and are not included in production 
 | com.github.docker-java | docker-java-api | 3.7.0 | Apache 2.0 | https://github.com/docker-java/docker-java |
 | net.bytebuddy | byte-buddy | 1.18.3 | Apache 2.0 | https://bytebuddy.net/ |
 | org.ow2.asm | asm (engine, reads the compiled SQL functions in a narrowing-read scan) | 9.7.1 | BSD 3-Clause | https://asm.ow2.io/ |
-| org.ow2.asm | asm, asm-tree, asm-analysis (census, read the compiled classes of every module and the operands of a call) | 9.11.1 | BSD 3-Clause | https://asm.ow2.io/ |
+| org.ow2.asm | asm, asm-commons, asm-tree, asm-analysis (census, read the compiled classes of every module, the types they name and the operands of a call) | 9.11.1 | BSD 3-Clause | https://asm.ow2.io/ |
 | org.openjdk.jmh | jmh-core | 1.37 | GPL-2.0 WITH Classpath-exception-2.0 | https://openjdk.java.net/projects/code-tools/jmh/ |
 | org.openjdk.jmh | jmh-generator-annprocess | 1.37 | GPL-2.0 WITH Classpath-exception-2.0 | https://openjdk.java.net/projects/code-tools/jmh/ |
 | com.fasterxml.jackson.core | jackson-databind (engine, JSON library Cucumber 8 needs for the openCypher TCK reports) | 2.22.x | Apache 2.0 | https://github.com/FasterXML/jackson |

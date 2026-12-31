@@ -19,7 +19,6 @@
 package com.arcadedb.server.monitor;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.block.BlockCache;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.columnar.ColumnarIndexManager;
@@ -91,6 +90,16 @@ public final class ColumnarMetrics implements AutoCloseable {
   private static final String[] PROPERTY_KINDS = { "dictionary.compactions", "dictionary.ordinals.reclaimed", "conversion.failures",
       "conversion.coerced", "dictionary.size", "cardinality.exceeded" };
 
+  private final ArcadeDBServer         server;
+  private final MeterRegistry         registry = Metrics.globalRegistry;
+  private final Map<String, Bound>    bound    = new HashMap<>();
+  private final List<Meter.Id>        shared   = new ArrayList<>();
+  private final ScheduledExecutorService scheduler;
+  private boolean                    closed;
+  // whether the last refresh failed; read and written by the constructor, before the task is scheduled, then by the one
+  // scheduler thread only
+  private boolean                    refreshFailing;
+
   /** The meters of one database and the stats object they read. */
   private static final class Bound {
     final ColumnarStats        stats;
@@ -104,13 +113,6 @@ public final class ColumnarMetrics implements AutoCloseable {
       this.stats = manager.getStats();
     }
   }
-
-  private final ArcadeDBServer         server;
-  private final MeterRegistry         registry = Metrics.globalRegistry;
-  private final Map<String, Bound>    bound    = new HashMap<>();
-  private final List<Meter.Id>        shared   = new ArrayList<>();
-  private final ScheduledExecutorService scheduler;
-  private boolean                    closed;
 
   public ColumnarMetrics(final ArcadeDBServer server) {
     this.server = server;
@@ -155,8 +157,8 @@ public final class ColumnarMetrics implements AutoCloseable {
       return;
     final Set<String> open = new HashSet<>();
     for (final String name : server.getDatabaseNames()) {
-      final LocalDatabase local = localOf(name);
-      final ColumnarIndexManager manager = local != null && local.isOpen() ? local.getColumnarIndexManager() : null;
+      final DatabaseInternal embedded = embeddedOf(name);
+      final ColumnarIndexManager manager = embedded != null && embedded.isOpen() ? embedded.getColumnarIndexManager() : null;
       // final review C-M2: a database that never had a COLUMNAR index gets no series (and no walk of its indexes every refresh)
       if (manager == null || !manager.hasColumnarState())
         continue;
@@ -171,7 +173,7 @@ public final class ColumnarMetrics implements AutoCloseable {
         current = new Bound(manager);
         bound.put(name, current);
       }
-      reconcileSeries(name, current, local);
+      reconcileSeries(name, current, embedded);
     }
     bound.entrySet().removeIf(e -> {
       if (open.contains(e.getKey()))
@@ -182,19 +184,25 @@ public final class ColumnarMetrics implements AutoCloseable {
   }
 
   private void refreshGuarded() {
+    final boolean wasFailing = refreshFailing;
     // a task that throws is cancelled for good by the scheduler and nothing says so: this must never throw
     try {
       refresh();
+      refreshFailing = false;
     } catch (final Throwable t) {
-      LogManager.instance().log(this, Level.FINE, "Failed to refresh the columnar metrics: %s", t.getMessage());
+      // The first failure of a run is said aloud, the ones after it are not: a refresh that fails on every pass keeps the
+      // meters of a closed database registered, and at FINE nothing told why (issue #16322)
+      refreshFailing = true;
+      LogManager.instance().log(this, wasFailing ? Level.FINE : Level.WARNING,
+          "Failed to refresh the columnar metrics, the meters keep the series of the last refresh that worked until one works again",
+          t);
     }
   }
 
-  private LocalDatabase localOf(final String name) {
+  private DatabaseInternal embeddedOf(final String name) {
     try {
       // never opens: a database that is closed but still registered (shutdown, a close command, a snapshot swap) stays closed
-      final DatabaseInternal embedded = server.getDatabase(name, false, false).getEmbedded();
-      return embedded instanceof LocalDatabase local ? local : null;
+      return server.getDatabase(name, false, false).getEmbedded();
     } catch (final Exception e) {
       return null;
     }
@@ -212,8 +220,8 @@ public final class ColumnarMetrics implements AutoCloseable {
    * or by a stats cell of a type (and property) that a COLUMNAR index still covers, on the type itself or on a supertype. The stats
    * keep the cells of a dropped index, so a cell alone justifies nothing: it would keep a dropped index's series forever.
    */
-  private void reconcileSeries(final String database, final Bound b, final LocalDatabase local) {
-    final Schema schema = local.getSchema();
+  private void reconcileSeries(final String database, final Bound b, final DatabaseInternal embedded) {
+    final Schema schema = embedded.getSchema();
     // covered type -> its covered properties, the subtypes of an indexed type included (their buckets are projected too)
     final Map<String, Set<String>> covered = new HashMap<>();
     final Set<String> justified = new HashSet<>();

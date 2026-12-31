@@ -91,7 +91,10 @@ public class AlgoRichClub extends AbstractAlgoProcedure {
     final int n = graph.nodeCount;
     if (n == 0)
       return Stream.empty();
+    // Degrees and edges of the simple undirected graph: a reciprocal or a parallel relationship is one edge and a self-loop is
+    // none, so the coefficient cannot exceed 1 (issue #14777)
     final int[][] adj = graph.adjacency(Vertex.DIRECTION.BOTH, relTypes);
+    toSimpleNeighbourSets(adj, guard);
 
     // Compute degrees
     final int[] degree = new int[n];
@@ -105,8 +108,7 @@ public class AlgoRichClub extends AbstractAlgoProcedure {
     if (maxDegree < minDegree)
       return Stream.empty();
 
-    // Build OUT adjacency for edge counting (directed, use BOTH to avoid double-counting)
-    // We'll use the undirected adjacency and count edges only for u < v
+    // Each undirected edge is in both of its endpoints' rows: count it from the lower one only
     final List<Result> results = new ArrayList<>(maxDegree - minDegree + 1);
 
     for (int k = minDegree; k <= maxDegree; k++) {

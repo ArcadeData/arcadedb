@@ -252,6 +252,8 @@ final class RatisInPlaceRestart {
         // bootstrapping member; otherwise recover the existing log in place (CLOSED/EXCEPTION path).
         final RaftStorage.StartupOption startupOption;
         if (formatStorage) {
+          // The log the leader sends next may not be the one the positions on record are of (issue #16213)
+          ha.stateMachine.appliedIndexes.raftStorageFormatted();
           if (storageDir.exists()) {
             RaftStorageFiles.deleteRecursive(storageDir);
             // deleteRecursive swallows per-file failures (e.g. a locked file or a permission issue on
@@ -280,6 +282,8 @@ final class RatisInPlaceRestart {
             .setOption(startupOption)
             .build();
         ha.raftServer.start();
+        // Issue #15490: let the replay evict the closed segments the reopened log holds
+        RaftLogReplayCacheRelease.releaseClosedSegmentsLoadedOnOpen(ha.raftServer);
         if (ha.shutdownRequested) {
           // stop() may have read the old server before this one was published: close the new one here, a second close
           // from stop() is a no-op.

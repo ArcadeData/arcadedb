@@ -71,6 +71,30 @@ class SecurityAdminApiSpecTest {
     assertThat(tokens.getDelete().getOperationId()).isEqualTo("deleteApiToken");
   }
 
+  /** Issue #15716: what a client has to know before it calls either route. */
+  @Test
+  void theSecurityExportAndImportAreDescribed() {
+    final Operation export = openAPI.getPaths().get("/api/v1/server/security/export").getGet();
+    final Operation imported = openAPI.getPaths().get("/api/v1/server/security/import").getPost();
+
+    assertThat(export.getOperationId()).isEqualTo("exportSecurity");
+    assertThat(imported.getOperationId()).isEqualTo("importSecurity");
+    assertThat(responseRef(export, "200")).endsWith("/SecurityDocument");
+    assertThat(bodyRef(imported)).as("what one route returns is what the other takes").endsWith("/SecurityDocument");
+    assertThat(responseRef(imported, "200")).endsWith("/SecurityImportResponse");
+    assertThat(responseRef(imported, "503")).endsWith("/SecurityImportIncomplete");
+
+    assertThat(export.getResponses()).containsKeys("403", "412", "504");
+    assertThat(imported.getResponses()).containsKeys("400", "403", "409", "412", "504");
+    assertThat(imported.getResponses().get("409").getDescription()).as("ClusterCapabilityNotReadyException")
+        .contains("nothing was changed", "exceptionArgs");
+
+    assertThat(imported.getParameters()).extracting(Parameter::getName).containsExactly("mode", "includeRoot");
+    assertThat(imported.getParameters().getFirst().getRequired()).isTrue();
+    assertThat(imported.getParameters().getFirst().getSchema().getEnum()).hasToString("[merge, replace]");
+    assertThat(imported.getParameters().getLast().getRequired()).isFalse();
+  }
+
   @Test
   void createUserAnswers201() {
     assertThat(openAPI.getPaths().get("/api/v1/server/users").getPost().getResponses())
@@ -96,7 +120,7 @@ class SecurityAdminApiSpecTest {
   @Test
   void everyOperationIsTaggedSecurity() {
     for (final String path : List.of("/api/v1/server/users", "/api/v1/server/groups",
-        "/api/v1/server/api-tokens")) {
+        "/api/v1/server/api-tokens", "/api/v1/server/security/export", "/api/v1/server/security/import")) {
       final PathItem item = openAPI.getPaths().get(path);
       assertThat(item.readOperations()).allSatisfy(op ->
           assertThat(op.getTags()).as("%s", path).containsExactly("Security"));

@@ -224,4 +224,50 @@ class DateUtilsCompareNumberAndTemporalTest {
     assertThat(DateUtils.subMillisecondNanos("2000")).isZero();
     assertThat(DateUtils.subMillisecondNanos(null)).isZero();
   }
+
+  /**
+   * {@link DateUtils#epochMillisOf}, the number an index lookup reads a datetime as against a numeric key (issue #14658), is the
+   * number the comparison finds equal to the datetime, for every class it reads, fraction of a millisecond included.
+   */
+  @Test
+  void theEpochMillisecondsOfADatetimeAreTheNumberTheComparisonFindsEqual() {
+    for (final Object datetime : datetimesAtTwoThousand()) {
+      final Number millis = DateUtils.epochMillisOf(datetime);
+      assertThat(millis).as(datetime.getClass().getSimpleName()).isEqualTo(2000L);
+      assertThat(DateUtils.compareNumberAndTemporal(millis, datetime)).as(datetime.getClass().getSimpleName()).isZero();
+    }
+    for (final Object datetime : datetimesAtTwoThousandAndAHalf()) {
+      final Number millis = DateUtils.epochMillisOf(datetime);
+      assertThat(millis).as(datetime.getClass().getSimpleName()).isEqualTo(new BigDecimal("2000.500000"));
+      assertThat(DateUtils.compareNumberAndTemporal(millis, datetime)).as(datetime.getClass().getSimpleName()).isZero();
+    }
+    // before the epoch the fraction still counts forward from the millisecond below: -0.9995 ms is -1 + 0.0005
+    final Instant beforeTheEpoch = Instant.ofEpochSecond(-1, 999_000_500);
+    assertThat(DateUtils.epochMillisOf(beforeTheEpoch)).isEqualTo(new BigDecimal("-0.999500"));
+    assertThat(DateUtils.compareNumberAndTemporal(DateUtils.epochMillisOf(beforeTheEpoch), beforeTheEpoch)).isZero();
+
+    // a double or a float reads as its shortest decimal, as against any other decimal: 100.0005 is the datetime at 100.0005 ms,
+    // although its binary expansion is a little above it (issue #14658)
+    final LocalDateTime atAFraction = LocalDateTime.of(1970, 1, 1, 0, 0, 0, 100_000_500);
+    assertThat(new BigDecimal(100.0005d)).isGreaterThan(new BigDecimal("100.0005"));
+    assertThat(DateUtils.compareNumberAndTemporal(100.0005d, atAFraction)).isZero();
+    assertThat(DateUtils.compareNumberAndTemporal(100.0005f, atAFraction)).isZero();
+    assertThat(DateUtils.compareNumberAndTemporal(100.000501d, atAFraction)).isEqualTo(1);
+    assertThat(DateUtils.compareNumberAndTemporal(100.000499d, atAFraction)).isEqualTo(-1);
+    assertThat(DateUtils.compareNumberAndTemporal(atAFraction, 100.0005d)).isZero();
+
+    // the first millisecond a long counts lies in a second whose start it cannot: no overflow on the way to it
+    final Instant firstMillisecond = Instant.ofEpochMilli(Long.MIN_VALUE);
+    assertThat(DateUtils.epochMillisOf(firstMillisecond)).isEqualTo(Long.MIN_VALUE);
+    assertThat(DateUtils.compareNumberAndTemporal(Long.MIN_VALUE, firstMillisecond)).isZero();
+    assertThat(DateUtils.compareNumberAndTemporal(Long.MIN_VALUE + 1, firstMillisecond)).isEqualTo(1);
+
+    // what the comparison leaves to the caller is no datetime here either
+    assertThat(DateUtils.epochMillisOf(LocalDate.of(2020, 1, 1))).isNull();
+    assertThat(DateUtils.epochMillisOf("2000")).isNull();
+    assertThat(DateUtils.epochMillisOf(2000L)).isNull();
+    assertThat(DateUtils.epochMillisOf(null)).isNull();
+    // a year no long of milliseconds reaches
+    assertThat(DateUtils.epochMillisOf(Instant.MAX)).isNull();
+  }
 }

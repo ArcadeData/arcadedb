@@ -59,6 +59,7 @@ import com.arcadedb.query.opencypher.ast.SetClause;
 import com.arcadedb.query.opencypher.ast.ShortestPathExpression;
 import com.arcadedb.query.opencypher.ast.StringMatchExpression;
 import com.arcadedb.query.opencypher.ast.TernaryLogicalExpression;
+import com.arcadedb.query.opencypher.ast.SubqueryClause;
 import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
@@ -83,33 +84,6 @@ final class GraphReadAnalysis {
   private GraphReadAnalysis() {
   }
 
-  /**
-   * Attempts to optimize a linear chain MATCH with {@code RETURN count(*)} into a
-   * CSR count-push-down step that avoids materializing intermediate rows.
-   * <p>
-   * Detects pattern:
-   * <pre>
-   *   MATCH (a:A)-[:T1]->(b:B)-[:T2]->(c:C) ... RETURN count(*) AS alias
-   * </pre>
-   * <p>
-   * Requirements:
-   * <ul>
-   *   <li>Exactly one non-optional MATCH clause with exactly one path pattern</li>
-   *   <li>No WHERE clause (neither MATCH-level nor statement-level)</li>
-   *   <li>RETURN has exactly one item: count(*)</li>
-   *   <li>At least one relationship in the path (otherwise use TypeCountStep)</li>
-   *   <li>All relationships are fixed-length and anonymous (no edge variables)</li>
-   *   <li>No path variable</li>
-   *   <li>No other clauses (WITH, CREATE, etc.)</li>
-   * </ul>
-   *
-   * @return optimized CountChainPathsStep if pattern matches, null otherwise
-   */
-  /**
-   * Checks if the clause at the given index in the clause list is followed by a RETURN clause
-   * that contains only count(*) aggregations (no property access needed from procedure results).
-   * Used to enable the count-only fast path in CallStep.
-   */
   /**
    * Tells whether any clause after {@code clauseIndex} reads the graph, which makes the updating
    * clause at {@code clauseIndex} eager with respect to that read (issue #6922).
@@ -147,6 +121,37 @@ final class GraphReadAnalysis {
     if (clauseIndex < 0)
       return false;
     return clausesReadGraph(clausesInOrder, clauseIndex + 1);
+  }
+
+  /**
+   * {@link #graphReadFollows} for a write that hands its rows out in their order (issue #13120): a later {@code CALL { }} counts only
+   * when its body reads the graph, and not for being a {@code CALL}. What such a body reads of the rows it is handed is weighed
+   * by {@code CypherEagernessAnalyzer.writeIsReadLater}, as for any other clause (issue #16131). {@code IN TRANSACTIONS} commits
+   * while the statement runs and always counts.
+   */
+  static boolean graphReadFollowsRowWrite(final List<ClauseEntry> clausesInOrder, final int clauseIndex) {
+    for (int i = clauseIndex + 1; i < clausesInOrder.size(); i++) {
+      final ClauseEntry laterClause = clausesInOrder.get(i);
+      if (laterClause.getType() == ClauseEntry.ClauseType.SUBQUERY) {
+        final SubqueryClause subqueryClause = laterClause.getTypedClause();
+        if (subqueryClause.isInTransactions() || bodySortsPagesOrFilters(subqueryClause.getInnerStatement())
+            || subqueryBodyReadsGraph(subqueryClause.getInnerStatement()))
+          return true;
+      } else if (clausesReadGraph(clausesInOrder.subList(i, i + 1), 0))
+        return true;
+    }
+    return false;
+  }
+
+  /** Whether a body carries expressions that belong to the statement and not to one of its clauses, which nothing here inspects. */
+  private static boolean bodySortsPagesOrFilters(final CypherStatement body) {
+    if (body instanceof UnionStatement union) {
+      for (final CypherStatement branch : union.getQueries())
+        if (bodySortsPagesOrFilters(branch))
+          return true;
+      return false;
+    }
+    return body.getOrderByClause() != null || body.getSkip() != null || body.getLimit() != null || body.getWhereClause() != null;
   }
 
   /**
@@ -377,7 +382,7 @@ final class GraphReadAnalysis {
       }
       // The general expression parser builds this for a top-level AND/OR/XOR/NOT, so it is far too
       // common to leave to the conservative visitUnknown default: doing so would arm the eager mode
-      // behind every `RETURN a AND b` following a FOREACH, whether or not anything there reads.
+      // behind every `RETURN a AND b` following an updating clause, whether or not anything there reads.
       if (expression instanceof TernaryLogicalExpression ternary) {
         rewrite(ternary.getLeft());
         if (!found)
@@ -392,7 +397,7 @@ final class GraphReadAnalysis {
      * dispatch does not know is treated as a possible read rather than waved through.
      * <p>
      * For the rewriters the base class was written for, an unreached subtree costs an optimization.
-     * Here it costs correctness - a missed read leaves the FOREACH streaming and the query answers
+     * Here it costs correctness - a missed read leaves the updating clause streaming and the query answers
      * from a batch-boundary snapshot - so the two defaults have to differ. This also covers
      * {@code ChainedPropertyAccessExpression} (which the base dispatch has no arm for) and any
      * {@code Expression} subtype added later, which would otherwise each need their own fix to this class.

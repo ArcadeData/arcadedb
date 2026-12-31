@@ -835,21 +835,45 @@ class ColumnarIndexManagerLifecycleTest extends TestHelper {
   }
 
   @Test
-  void filesThatThrowWhileLoadingOpenCorruptAtOnce() {
+  void filesThatThrowWhileLoadingOpenCorruptAtOnce() throws InterruptedException {
     createAsset(1);
     final AtomicInteger reached = new AtomicInteger();
+    final CountDownLatch scanned = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
     ColumnarTestHooks.killPoint = name -> {
       if (name.equals(ColumnarProjection.LOAD_FILES) && reached.getAndIncrement() == 0)
         throw new BufferUnderflowException();
+      // the open schedules a rebuild that repairs the projection: held before its publish until the test looked at the corrupt state
+      if (name.equals(ColumnarRebuilder.SCANNED) && reached.get() > 0) {
+        scanned.countDown();
+        try {
+          release.await(60, TimeUnit.SECONDS);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
     };
 
-    reopenDatabase();
+    try {
+      reopenDatabase();
 
-    // not an environment failure: no retry loop, the projection is open and waits for its rebuild
-    final ColumnarProjection projection = manager().projection(bucketIds("Asset")[0]);
-    assertThat(projection).isNotNull();
-    assertThat(projection.isUsable()).isFalse();
-    assertThat(projection.unusableReason()).isEqualTo(ColumnarProjection.CORRUPT);
+      // not an environment failure: no retry loop, the projection is open and waits for its rebuild
+      final ColumnarProjection projection = manager().projection(bucketIds("Asset")[0]);
+      assertThat(projection).isNotNull();
+      assertThat(scanned.await(30, TimeUnit.SECONDS)).as("the open scheduled the rebuild").isTrue();
+      assertThat(projection.isUsable()).isFalse();
+      assertThat(projection.unusableReason()).isEqualTo(ColumnarProjection.CORRUPT);
+    } finally {
+      // also after a failed assertion: the close of the database waits for the held rebuild
+      release.countDown();
+    }
+
+    // once published, the rebuild makes the projection usable again
+    assertThat(manager().awaitCaughtUp(60_000)).isTrue();
+    final ColumnarProjection rebuilt = manager().projection(bucketIds("Asset")[0]);
+    assertThat(rebuilt.isUsable()).isTrue();
+    assertThat(rebuilt.unusableReason()).isNull();
+    assertThat(manager().getStats().rebuilds("Asset", ColumnarProjection.CORRUPT)).isEqualTo(1);
   }
 
   @Test

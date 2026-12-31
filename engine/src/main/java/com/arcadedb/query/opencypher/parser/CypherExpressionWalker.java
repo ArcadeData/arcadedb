@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.parser;
 
+import com.arcadedb.query.opencypher.DeferredPatternChecks.InlinePropertyCheck;
 import com.arcadedb.query.opencypher.ast.AllReduceExpression;
 import com.arcadedb.query.opencypher.ast.ArithmeticExpression;
 import com.arcadedb.query.opencypher.ast.BooleanCoercionExpression;
@@ -166,6 +167,17 @@ public final class CypherExpressionWalker {
     }
 
     /**
+     * Called before the walk enters the body of a {@code CALL { ... }} clause, ahead of {@link #forNestedStatement} for the body (and
+     * for each branch of a {@code UNION} body). The three subquery expressions see the whole outer row, a {@code CALL} body sees only
+     * the names it imports - the list of its scope clause, or the importing {@code WITH} that opens it - so a check that reads
+     * variable kinds tells the two apart here (issue #14194). Returning {@code this} keeps the same check running inside the body;
+     * returning a different visitor re-binds it; returning {@code null} skips the body.
+     */
+    default Visitor forCallSubquery(final SubqueryClause clause) {
+      return this;
+    }
+
+    /**
      * Called once per clause of the ordered clause list, immediately before that clause's own expressions are
      * visited, with the chance to advance to a scope that includes what THIS clause itself declares - a
      * {@code MATCH}'s pattern variables, a {@code WITH}'s post-projection bindings, an {@code UNWIND}'s loop
@@ -199,6 +211,24 @@ public final class CypherExpressionWalker {
      * is right for a check that carries no positional state.
      */
     default Visitor forLocalBindings(final String... variables) {
+      return this;
+    }
+
+    /**
+     * Called before the walk descends into a pattern comprehension: the names its pattern binds are bound in it only. Returning
+     * {@code this} is right for a check that keeps no names from one pattern to the next.
+     */
+    default Visitor forPatternComprehension() {
+      return this;
+    }
+
+    /**
+     * Called before the walk descends into the inner clauses of a {@code FOREACH}, on the visitor {@link #forClauseEntry} returned for
+     * it. The loop variable is the element inside the body only: after the clause the name is again whatever the outer scope bound
+     * it to, so a check that tells the two apart re-binds itself here and keeps the outer meaning in what it returned for the clause
+     * (issue #15406). Returning {@code this} keeps one scope for the body and for what follows the clause.
+     */
+    default Visitor forForeachBody(final ForeachClause clause) {
       return this;
     }
 
@@ -238,7 +268,7 @@ public final class CypherExpressionWalker {
     // The ordered clause list is the whole clause tree, WITH included: StatementBuilder.addWith is the one place a
     // WITH is registered and it puts the same object on both getWithClauses() and this list, so walking the second
     // collection as well would walk every WITH twice rather than reach one this misses. That invariant is what makes
-    // once-only structural here instead of guarded, and CypherSubqueryParseTimeValidationIssue5626Test pins it -
+    // once-only structural here instead of guarded, and CypherParseTimeValidationTest.SubqueryParseTimeValidation pins it -
     // a builder path that ever registers a WITH on the statement alone has to add it here too, or the walk, and every
     // check running through it, will not see it.
     //
@@ -345,8 +375,8 @@ public final class CypherExpressionWalker {
       // inner SET reading what it created - so this advances a visitor local to the body exactly the way the
       // outer clause loop does, rather than checking every inner clause against the one scope FOREACH itself
       // declared (issue #5671 review).
-      Visitor innerVisitor = after;
-      if (foreachClause.getInnerClauses() != null) {
+      Visitor innerVisitor = after.forForeachBody(foreachClause);
+      if (innerVisitor != null && foreachClause.getInnerClauses() != null) {
         for (final ClauseEntry inner : foreachClause.getInnerClauses()) {
           final Visitor advancedInner = innerVisitor.forClauseEntry(inner);
           if (advancedInner == null)
@@ -363,6 +393,8 @@ public final class CypherExpressionWalker {
       if (callClause.getArguments() != null)
         for (final Expression argument : callClause.getArguments())
           walk(argument, before);
+      if (callClause.getFilter() != null)
+        walk(callClause.getFilter(), after);
       if (callClause.getYieldWhere() != null)
         walk(callClause.getYieldWhere().getConditionExpression(), after);
     }
@@ -373,7 +405,9 @@ public final class CypherExpressionWalker {
       // case in applyClauseToVarTypes). Seeding the body's own walk from "after" would seed it with itself.
       final SubqueryClause subqueryClause = entry.getTypedClause();
       walk(subqueryClause.getBatchSize(), before);
-      walkNested(subqueryClause.getInnerStatement(), before);
+      final Visitor body = before.forCallSubquery(subqueryClause);
+      if (body != null)
+        walkNested(subqueryClause.getInnerStatement(), body);
     }
     case LOAD_CSV -> walk(((LoadCSVClause) entry.getTypedClause()).getUrlExpression(), after);
     default -> {
@@ -521,9 +555,10 @@ public final class CypherExpressionWalker {
     case BooleanWrapperExpression wrapper -> walk(wrapper.getBooleanExpression(), visitor);
     case ComparisonExpressionWrapper wrapper -> walk(wrapper.getComparison(), visitor);
     case PatternComprehensionExpression comprehension -> {
-      walk(comprehension.getPathPattern(), visitor);
-      walk(comprehension.getWhereExpression(), visitor);
-      walk(comprehension.getMapExpression(), visitor);
+      final Visitor local = visitor.forPatternComprehension();
+      walk(comprehension.getPathPattern(), local);
+      walk(comprehension.getWhereExpression(), local);
+      walk(comprehension.getMapExpression(), local);
     }
     case ShortestPathExpression shortestPath -> walk(shortestPath.getPathPattern(), visitor);
     case ExistsExpression exists -> walkNested(exists.getParsedSubquery(), visitor);
@@ -571,6 +606,7 @@ public final class CypherExpressionWalker {
       walkAll(labelCheck.getDynamicLabels(), visitor);
     }
     case IsTypedExpression typed -> walk(typed.getValueExpression(), visitor);
+    case InlinePropertyCheck check -> walk(check.expected(), visitor);
     case IsNormalizedExpression normalized -> walk(normalized.getValueExpression(), visitor);
     case BooleanCoercionExpression coercion -> walk(coercion.getExpression(), visitor);
     case PatternPredicateExpression pattern -> walk(pattern.getPathPattern(), visitor);

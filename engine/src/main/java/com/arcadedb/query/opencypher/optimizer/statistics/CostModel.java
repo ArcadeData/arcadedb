@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.opencypher.optimizer.statistics;
 
+import com.arcadedb.query.opencypher.ast.RelationshipPattern;
+
 /**
  * Cost model for query optimization.
  * Provides cost estimation and selectivity estimation based on heuristics.
@@ -53,6 +55,21 @@ public class CostModel {
 
   public CostModel(final StatisticsProvider statistics) {
     this.statistics = statistics;
+  }
+
+  /**
+   * The share of the relationships of a fixed-length hop that the property map and the {@code WHERE} of their pattern let through
+   * (#15593): 1 for a pattern with neither.
+   */
+  public static double relationshipFilterSelectivity(final RelationshipPattern pattern) {
+    double selectivity = 1.0;
+    if (pattern != null) {
+      if (pattern.hasProperties())
+        selectivity *= Math.pow(SELECTIVITY_EQUALITY, pattern.getProperties().size());
+      if (pattern.hasWhereExpression())
+        selectivity *= SELECTIVITY_DEFAULT;
+    }
+    return selectivity;
   }
 
   /**
@@ -120,6 +137,23 @@ public class CostModel {
     // Range scan has same fixed cost as seek, but typically returns more rows
     // Cost formula: INDEX_SEEK_COST + (estimatedRows * INDEX_LOOKUP_COST_PER_ROW)
     return INDEX_SEEK_COST + (estimatedRows * INDEX_LOOKUP_COST_PER_ROW);
+  }
+
+  /**
+   * The cost of a search of a Cypher TEXT index (issue #13472): one lookup per distinct trigram of the pattern, each reading the
+   * postings of its trigram, which a short and common trigram makes a large share of the type, then the candidates holding them
+   * all. It is above an equality seek (one lookup, one key's entries) and above the range of a prefix (one walk, in key order),
+   * so a key index on the property or on another predicated one is preferred. A pattern of many trigrams on a small type can cost
+   * more than the scan of the label, which the planner then keeps.
+   *
+   * @param trigramLookups the distinct trigrams of the pattern, or an assumed count for a pattern known at execution only
+   */
+  public double estimateTextIndexSearchCost(final String typeName, final int trigramLookups, final double selectivity) {
+    final long typeCardinality = statistics.getCardinality(typeName);
+    final long postingsPerLookup = (long) (typeCardinality * SELECTIVITY_RANGE);
+    final long candidates = (long) (typeCardinality * selectivity);
+    return Math.max(1, trigramLookups) * (INDEX_SEEK_COST + postingsPerLookup * INDEX_LOOKUP_COST_PER_ROW)
+        + candidates * INDEX_LOOKUP_COST_PER_ROW;
   }
 
   /**

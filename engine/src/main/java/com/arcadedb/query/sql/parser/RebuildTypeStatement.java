@@ -81,6 +81,22 @@ public class RebuildTypeStatement extends DDLStatement {
   public RebuildTypeStatement() {
   }
 
+  /**
+   * With a {@code repartition} setting the rebuild clears {@code needsRepartition} only when it owns its transaction (#14703), so
+   * the auto-commit wrapper of {@code POST /api/v1/command} must not be opened around it: inside the wrapper the flag would stay
+   * set, and no plain command could clear it. It then commits every {@code batchSize} records itself, as the embedded API runs it.
+   * <p>
+   * Decided on the PRESENCE of the key, as {@link AlterTypeStatement#isBulkSchemaScopeSafe} does: the value is an expression that
+   * needs a context to evaluate. A rebuild without the setting touches no flag and keeps the wrapper it always ran in.
+   */
+  @Override
+  public boolean managesItsOwnTransactions() {
+    for (final Expression key : settings.keySet())
+      if ("repartition".equalsIgnoreCase(key.toString()))
+        return true;
+    return false;
+  }
+
   @Override
   public ResultSet executeDDL(final CommandContext context) {
     int batchSize = DEFAULT_BATCH_SIZE;
@@ -143,13 +159,16 @@ public class RebuildTypeStatement extends DDLStatement {
    * <p>
    * <b>Transaction scope.</b> When invoked standalone the caller is outside a transaction and
    * the {@code implicitTx == true} branch commits every {@code finalBatchSize} records, capping
-   * memory + WAL pressure. When chained from {@link AlterTypeStatement#executeDDL} the DDL has
-   * already opened a transaction, so {@code implicitTx == false} and no intermediate commits
-   * fire (committing inside a caller-supplied transaction would leak the user's writes
-   * prematurely). For multi-million-record types the chained path can therefore exceed the
-   * single-transaction memory + WAL budget; operators should split the workflow into a
-   * standalone {@code REBUILD TYPE ... WITH repartition = true} followed by the bare
-   * {@code ALTER TYPE ...} (without {@code WITH repartition = true}) when the type is large.
+   * memory + WAL pressure. So does the rebuild chained from {@link AlterTypeStatement#executeDDL}
+   * when the ALTER itself runs outside a transaction. Inside a transaction of the caller (an
+   * explicit {@code begin()}, an HTTP session, a wire protocol that opens one around the
+   * statement) {@code implicitTx == false} and no intermediate commits fire: committing inside a
+   * caller-supplied transaction would leak the user's writes prematurely. For multi-million-record
+   * types that path can exceed the single-transaction memory + WAL budget; run the rebuild
+   * outside a transaction when the type is large.
+   * <p>
+   * In a caller-supplied transaction the {@code needsRepartition} flag is left set (#14703): the flag is schema and a rollback
+   * would not take its clearing back. Re-running the rebuild outside a transaction after the commit clears it.
    */
   ResultSet executeRebuild(final CommandContext context, final int finalBatchSize, final boolean finalRepartition) {
     // Rebuilding a type rewrites its records and, on success, the schema's needsRepartition flag: schema maintenance,
@@ -191,8 +210,6 @@ public class RebuildTypeStatement extends DDLStatement {
     // non-relocate path). After each scan-batch commit, this becomes the new {@code committedBefore}.
     final long[] scanCommittedSaves = { 0L };
     final boolean implicitTx = !db.isTransactionActive();
-    if (implicitTx)
-      db.begin();
 
     // Buffered relocations: when {@code finalRepartition} is true we cannot delete+insert during
     // the type scan because the new record would land in a later bucket and be visited again,
@@ -216,7 +233,16 @@ public class RebuildTypeStatement extends DDLStatement {
     final List<RID> pendingMoveRids = finalRepartition ? new ArrayList<>() : null;
 
     final long startNanos = System.nanoTime();
+    boolean flagKept = false;
+    boolean partitioningChanged = false;
+    // Issue #16118: a transaction still open can hold records placed before the change that asks for this repartition, which the scan
+    // cannot see. From here to the end none of them commits one, so lowering the flag leaves no record where the lookups miss it
+    final LocalDocumentType repartitioned = implicitTx && finalRepartition && type instanceof LocalDocumentType local ? local : null;
+    final long partitioning = repartitioned != null ? repartitioned.beginRepartition() : 0L;
     try {
+      if (implicitTx)
+        db.begin();
+
       db.scanType(typeName.getStringValue(), polymorphic, rec -> {
         if (finalRepartition) {
           final MutableDocument m = (MutableDocument) rec.modify();
@@ -335,8 +361,20 @@ public class RebuildTypeStatement extends DDLStatement {
         db.commit();
       // Clear the needsRepartition flag only after the whole scan succeeded. Mid-rebuild crash
       // leaves the flag set so a re-run is correct.
-      if (finalRepartition && type instanceof LocalDocumentType ldt)
-        ldt.setNeedsRepartition(false);
+      // And only when this statement owns the transaction (#14703). In a caller's transaction the moves are still pending, and a
+      // rollback puts the records back in their old buckets, while the flag is schema, saved at once, which no rollback takes
+      // back: pruned lookups would then miss the records. An after-commit callback cannot clear it either, it runs under the
+      // database read lock and a schema save needs the write lock. The flag stays set, queries keep reading every bucket, and a
+      // re-run outside the transaction (nothing left to move once it committed) clears it.
+      if (finalRepartition && type instanceof LocalDocumentType ldt) {
+        if (repartitioned != null) {
+          repartitioned.completeRepartition(partitioning);
+          partitioningChanged = repartitioned.isNeedsRepartition();
+        } else
+          // Reported only when there is a flag to keep: on a type that needed no repartition the warning would claim that
+          // pruning stays off while it is on
+          flagKept = ldt.isNeedsRepartition();
+      }
       final long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
       LogManager.instance().log(this, Level.INFO,
           "REBUILD TYPE '%s' completed: %,d records re-serialised (repartition moves=%,d, skipped as deleted=%,d) in %,d ms",
@@ -357,6 +395,9 @@ public class RebuildTypeStatement extends DDLStatement {
               + " If the failed batch left external-bucket blobs that no primary record references (typical when the"
               + " rebuild crashes between writing the external value and re-serializing the primary record), run"
               + " CHECK DATABASE FIX to delete the orphaned external records.", e);
+    } finally {
+      if (repartitioned != null)
+        repartitioned.endRepartition();
     }
 
     // If the rebuild was triggered to revert a property from EXTERNAL to inline (i.e. the type no longer has
@@ -394,6 +435,23 @@ public class RebuildTypeStatement extends DDLStatement {
           + "queued record updates haven't been flushed yet. Re-run REBUILD TYPE outside a transaction (or "
           + "commit and re-run) to drop the now-empty paired buckets.";
       result.setProperty("warning", warning);
+      LogManager.instance().log(this, Level.WARNING, warning);
+    }
+    if (flagKept) {
+      final String warning = "REBUILD TYPE " + typeName.getStringValue()
+          + " WITH repartition = true ran inside a caller-supplied transaction; the type keeps needsRepartition = true "
+          + "(partition pruning stays off) because a rollback would undo the moves. Commit and re-run REBUILD TYPE "
+          + typeName.getStringValue() + " WITH repartition = true outside a transaction to clear it.";
+      final String previous = result.getProperty("warning");
+      result.setProperty("warning", previous != null ? previous + " " + warning : warning);
+      LogManager.instance().log(this, Level.WARNING, warning);
+    }
+    if (partitioningChanged) {
+      final String warning = "REBUILD TYPE " + typeName.getStringValue()
+          + " WITH repartition = true ran while the partitioning of the type was changed again; the type keeps needsRepartition = true "
+          + "(partition pruning stays off). Run it again to move the records to their buckets.";
+      final String previous = result.getProperty("warning");
+      result.setProperty("warning", previous != null ? previous + " " + warning : warning);
       LogManager.instance().log(this, Level.WARNING, warning);
     }
     final InternalResultSet rs = new InternalResultSet();

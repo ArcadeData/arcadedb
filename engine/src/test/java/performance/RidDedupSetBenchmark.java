@@ -33,7 +33,7 @@ import java.util.function.ToLongFunction;
  * Decides when to use the bitmap-based {@link RidSet} vs the primitive-packed {@link RidHashSet} for RID deduplication. The two structures have opposite
  * memory-scaling characteristics:
  * <ul>
- *   <li>{@link RidSet} stores 1 bit per <i>possible</i> offset position, so cost tracks the MAX offset per bucket, not the count. Wins when RIDs are
+ *   <li>{@link RidSet} stores 1 bit per offset position, in pages allocated where a RID falls, so cost tracks the pages touched. Wins when RIDs are
  *   densely packed (e.g. a type-scan producing sequential offsets in a handful of buckets).</li>
  *   <li>{@link RidHashSet} stores 12 bytes per <i>present</i> entry (open-addressing, int[]+long[]). Cost tracks the element count. Wins when RIDs are
  *   sparse (few entries over a wide offset range).</li>

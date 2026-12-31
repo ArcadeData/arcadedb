@@ -243,7 +243,8 @@ class WalCommitOrderingTest {
       db = (DatabaseInternal) factory.open();
       final DatabaseInternal reopened = db;
       reopened.transaction(() -> reopened.newDocument("Doc").set("v", 2).save());
-      assertThat(reopened.countType("Doc", false)).isEqualTo(2);
+      assertThat(countByScan(reopened)).as("the published record of a txWAL=false commit must reach its file").isEqualTo(2);
+      assertThat(reopened.countType("Doc", false)).as("the cached count must agree with the scan").isEqualTo(2);
     } finally {
       db.close();
       factory.close();
@@ -316,6 +317,55 @@ class WalCommitOrderingTest {
       db = (DatabaseInternal) factory.open();
       assertThat(countByScan(db)).as("a committed txWAL=false transaction must survive the close of a fenced database")
           .isEqualTo(10);
+    } finally {
+      db.close();
+      factory.close();
+    }
+  }
+
+  /**
+   * Issue #16328: the fence lands while the flush is between its look at the state of the database and the write of the page. The
+   * flush asked for the file manager through an accessor that refuses a fenced database, took the refusal for a failed write and
+   * left the page to the recovery, which has no WAL record to replay it from.
+   */
+  @Test
+  void committedPagesWithWalDisabledSurviveAFenceThatLandsDuringTheirFlush() throws Exception {
+    final DatabaseFactory factory = new DatabaseFactory(DB_PATH);
+    if (factory.exists())
+      factory.open().drop();
+
+    DatabaseInternal db = (DatabaseInternal) factory.create();
+    try {
+      db.getSchema().createDocumentType("Doc");
+
+      final DatabaseInternal database = db;
+      final int docFileId = db.getSchema().getType("Doc").getBuckets(false).getFirst().getFileId();
+      final AtomicBoolean fencedDuringAFlush = new AtomicBoolean();
+      try {
+        runWithPageFlushSuspended(db, () -> {
+          database.begin();
+          database.getTransaction().setUseWAL(false);
+          database.newDocument("Doc").set("v", 1).save();
+          database.commit();
+          PageManager.flushStateCheckedHookForTesting = pageId -> {
+            // the page of the record, not the first one to come: the dictionary page has a WAL record to be replayed from
+            if (pageId.getFileId() == docFileId && database.getName().equals(pageId.getDatabase().getName())
+                && fencedDuringAFlush.compareAndSet(false, true))
+              ((LocalDatabase) database).fenceForRecovery("test: fenced while the page of a txWAL=false commit is being flushed");
+          };
+        });
+        // the page is written by the resume, or after it by the flush thread when that had not polled it yet
+        assertThat(PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(db)).isTrue();
+        assertThat(PageManager.INSTANCE.hasFailedFlushOf(db)).as("the fence must not fail the write of the page").isFalse();
+      } finally {
+        PageManager.flushStateCheckedHookForTesting = null;
+      }
+      assertThat(fencedDuringAFlush.get()).as("the fence must have landed during the flush of the page").isTrue();
+
+      db.close();
+      db = (DatabaseInternal) factory.open();
+      assertThat(countByScan(db)).as("a committed txWAL=false transaction must survive a fence that lands during its flush")
+          .isEqualTo(1);
     } finally {
       db.close();
       factory.close();

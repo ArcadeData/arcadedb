@@ -76,6 +76,13 @@ public class CachedPage {
     this.size = size;
   }
 
+  /** A page read into {@code buffer}, which the read overwrites whole: the array a scan reuses (issue #16310). */
+  CachedPage(final PageId pageId, final byte[] buffer) {
+    this.pageId = pageId;
+    this.content = new Binary(buffer);
+    this.size = buffer.length;
+  }
+
   public void loadMetadata() {
     assert sharedView == null : "metadata of " + pageId + " reloaded after its shared view captured it (#10654)";
     version = content.getInt(BasePage.PAGE_VERSION_OFFSET);

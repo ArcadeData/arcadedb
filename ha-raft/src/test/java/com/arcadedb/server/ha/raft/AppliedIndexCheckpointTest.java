@@ -28,6 +28,7 @@ import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.FakeArcadeDBServer;
 import com.arcadedb.server.FakeServerSecurity;
+import com.arcadedb.server.backup.BackupCoordinator;
 import com.arcadedb.server.ha.raft.RaftLogEntryCodec.TsSealedChunk;
 import com.arcadedb.server.security.ReplicatedSecurityConfigPersistenceException;
 import com.arcadedb.server.security.ReplicatedUsersPersistenceException;
@@ -900,13 +901,23 @@ class AppliedIndexCheckpointTest {
         // The filesystem is fixed
         readOnly.set(false);
         Files.setPosixFilePermissions(undeletable, original);
+
+        // A restore of the name is running: what is under it may be the restored copy, moved there and not registered yet (#15760)
+        final BackupCoordinator coordinator = server.getBackupCoordinator();
+        assertThat(coordinator.begin(DB_NAME, BackupCoordinator.Operation.RESTORE)).isNull();
         clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(SecurityDurabilityFloor.RETRY_INTERVAL_MS) + 1);
         assertThat(sm.applyTransaction(rawEntry(RaftLogEntryCodec.encodeDatabaseConfigurationEntry("healthy", CONFIGURATION),
             LATER_INDEX + 2)).isCompletedExceptionally()).isFalse();
+        assertThat(Files.isDirectory(undeletable)).as("the retry leaves the directory to the restore").isTrue();
+        coordinator.end(DB_NAME, BackupCoordinator.Operation.RESTORE);
+
+        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(SecurityDurabilityFloor.RETRY_INTERVAL_MS) + 1);
+        assertThat(sm.applyTransaction(rawEntry(RaftLogEntryCodec.encodeDatabaseConfigurationEntry("healthy", CONFIGURATION),
+            LATER_INDEX + 3)).isCompletedExceptionally()).isFalse();
 
         assertThat(Files.exists(undeletable)).as("the retry removed the dropped database's directory").isFalse();
         assertThat(server.isDatabaseHeld(DB_NAME)).as("the close mark goes with the database").isFalse();
-        assertThat(sm.takeSnapshot()).as("the drop completed: nothing left to replay").isEqualTo(LATER_INDEX + 2);
+        assertThat(sm.takeSnapshot()).as("the drop completed: nothing left to replay").isEqualTo(LATER_INDEX + 3);
       } finally {
         if (Files.exists(undeletable))
           Files.setPosixFilePermissions(undeletable, original);

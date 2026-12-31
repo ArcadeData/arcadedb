@@ -29,11 +29,13 @@ import com.arcadedb.server.ha.raft.PostSecuritySeedHandler.DeclaredPeerHttpAddre
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.ServerControlPlane;
+import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.ServerException;
 import com.arcadedb.server.monitor.HAReplicationStatsProvider;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.PluginRoutes;
 import com.arcadedb.server.http.handler.LeaderDial;
+import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.utility.CodeUtils;
 import com.arcadedb.utility.DedicatedThreadPool.PoolStats;
 
@@ -59,6 +61,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 
@@ -79,6 +82,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
   // the node in between must get the retryable "not the leader" answer, not 401 "Invalid cluster token". The token
   // never changes for the life of the process, so the kept value cannot go stale.
   private volatile String               stoppedClusterToken;
+  // Whether that token was in force when the Raft server stopped
+  private volatile boolean              stoppedClusterTokenInForce = true;
 
   // The threads inside awaitLeaderCommitApplied right now (issue #11739): what a test reads to know a forwarded command is
   // waiting for this node to apply it, instead of looking for the method on the stacks of every thread of the JVM
@@ -215,6 +220,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
         // A database the leader opens after its leadership hook ran owes its per-record materialized views the recovery the hook
         // made for the open ones (issue #11555)
         raft.recoverMaterializedViewsOfOpenedDatabase(db.getName(), db);
+        // ...and the indexes a truncate dropped and did not create again (issue #14339)
+        raft.recoverPendingIndexRebuildsOfOpenedDatabase(db.getName(), db);
         return wrapped;
       });
 
@@ -237,6 +244,18 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
     }
   }
 
+  /**
+   * Hands this node's leadership to a follower before the server stops any plugin (issue #15238), see
+   * {@link RaftHAServer#prepareForShutdown()}. {@link #stopService()} would do it too, but only after every plugin
+   * registered later than this one has been stopped, and one of them can wait 30 s for a running backup.
+   */
+  @Override
+  public void prepareForShutdown() {
+    final RaftHAServer raft = raftHAServer;
+    if (raft != null)
+      raft.prepareForShutdown();
+  }
+
   @Override
   public void stopService() {
     if (raftHAServer != null) {
@@ -249,6 +268,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
       // spurious WARNING on every pod shutdown (issue #4837). Membership changes are explicit-only:
       // POST /api/v1/cluster/leave or DELETE /api/v1/cluster/peer/<id>.
       raftHAServer.stop();
+      // Read once the server has stopped: it can still change while it does
+      stoppedClusterTokenInForce = raftHAServer.isClusterTokenInForce();
       raftHAServer = null;
     }
     // Clear the wrapper so databases loaded during restart don't capture a stale/null raftHAServer.
@@ -359,6 +380,9 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
 
     SecurityEntryCapabilityGate.requireEveryPeerCanDecode(server, raftHAServer, RaftLogEntryType.SECURITY_GROUPS_ENTRY,
         "group document");
+    // No fingerprint is the seed of a joining peer: it submits the document in force, so it is compared with nothing
+    SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(server, raftHAServer,
+        expectedFingerprint != null ? securityDocumentInForce(true) : null, groupsJson, "group document");
 
     final boolean applied;
     try {
@@ -370,6 +394,21 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
       throw new TransactionException("Error sending security-groups entry via Raft", e);
     }
     return reportSecurityOutcome("groups", applied);
+  }
+
+  /**
+   * The group or the API-token document in force on this node, for {@link SecurityEntryCapabilityGate} to tell the grants a
+   * change adds from the ones it carries along (issue #15977); {@code null} when this node has no security to read.
+   * <p>
+   * Read here and not handed down by the caller, which derived its payload from an earlier read under the
+   * {@code ServerSecurity} monitor a replicated apply does not take. An apply in between is harmless either way: a grant it
+   * installed is one the cluster has committed, and a grant it removed reads as added and is refused.
+   */
+  private String securityDocumentInForce(final boolean groups) {
+    final ServerSecurity security = server != null ? server.getSecurity() : null;
+    if (security == null)
+      return null;
+    return groups ? security.getGroupsJsonPayload() : security.getApiTokensJsonPayload();
   }
 
   /**
@@ -393,6 +432,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
 
     SecurityEntryCapabilityGate.requireEveryPeerCanDecode(server, raftHAServer,
         RaftLogEntryType.SECURITY_API_TOKENS_ENTRY, "API-token document");
+    SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(server, raftHAServer,
+        expectedFingerprint != null ? securityDocumentInForce(false) : null, apiTokensJson, "API-token document");
 
     final boolean applied;
     try {
@@ -564,6 +605,17 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
     final RaftHAServer raft = raftHAServer;
     if (raft != null)
       raft.waitForLocalApply();
+  }
+
+  @Override
+  public void requireCurrentSecurityDocuments() {
+    final RaftHAServer raft = raftHAServer;
+    final ArcadeStateMachine stateMachine = raft != null ? raft.getStateMachine() : null;
+    if (stateMachine == null)
+      throw new NeedRetryException("Raft HA server not started");
+    final String refusal = stateMachine.awaitSecuritySeedAllowed();
+    if (refusal != null)
+      throw new NeedRetryException(refusal);
   }
 
   /**
@@ -747,6 +799,20 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
     return raftHAServer != null && raftHAServer.isLeader();
   }
 
+  /** See {@link IdleDatabaseClose#close}. */
+  @Override
+  public boolean closeIdleDatabase(final String databaseName, final ServerDatabase database, final BooleanSupplier close) {
+    final RaftHAServer s = raftHAServer;
+    final ArcadeStateMachine sm = s != null ? s.getStateMachine() : null;
+    return sm != null && sm.idleClose.close(databaseName, database, close);
+  }
+
+  @Override
+  public String getForwardRefusal() {
+    final RaftHAServer raft = raftHAServer;
+    return raft != null ? raft.getForwardRefusal() : null;
+  }
+
   /** Asks every peer about its copy first (issue #8605); see {@link UnverifiedClosedCopyCheck}. */
   @Override
   public String refuseToReopenUnverifiedClosedCopy(final String databaseName) {
@@ -763,6 +829,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
     final ArcadeStateMachine sm = s != null ? s.getStateMachine() : null;
     if (sm == null)
       throw new ServerControlPlane.OperationNotAvailableException("The HA layer of this server has not started yet");
+    // The name comes from a request (HTTP path, gRPC field): the server's own rule, with the check of the resolved path
+    server.checkDatabaseNameIsValid(databaseName);
     // A sole voter has no peer to resync from (issue #9449); nor has a node whose every peer holds the same database
     // quarantined (issue #9553): there, accepting one copy is the way out the all-voters-quarantined alert names.
     boolean noResyncSource = s.isSoleVoter();
@@ -797,7 +865,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
    */
   static JSONObject acceptDivergedDatabase(final ArcadeStateMachine sm, final boolean noResyncSource, final String localServer,
       final String databaseName, final String acceptedBy) throws IOException {
-    if (databaseName == null || !PostVerifyDatabaseHandler.VALID_DATABASE_NAME.matcher(databaseName).matches())
+    // The server's own rule (issue #15643): a database it serves can be quarantined, so its quarantine can be lifted
+    if (!ArcadeDBServer.isDatabaseNameWellFormed(databaseName))
       throw new IllegalArgumentException("Invalid database name '" + databaseName + "'");
 
     if (sm.quarantineCause(databaseName) == null && sm.getDatabaseAppliedFloor(databaseName) < 0)
@@ -913,6 +982,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
    * {@code tasks.rejected};</li>
    * <li>{@code sm_lifecycle} (state machine): unbounded queue, never refuses running work - queue depth is the
    * signal;</li>
+   * <li>{@code pending_index_rebuild} (state machine, issue #14339): unbounded queue, an open whose run is already queued queues
+   * nothing - queue depth and {@code tasks.coalesced};</li>
    * <li>{@code database_deleter} (state machine): the submitter, the Raft apply thread, deletes the directory itself
    * when the queue is full - {@code tasks.caller_run_fallbacks};</li>
    * <li>{@code channel_recovery} (RaftHAServer): abort, each submitter logs what its drop means -
@@ -960,6 +1031,14 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
           final ArcadeStateMachine sm = liveStateMachine();
           return sm != null ? sm.getLifecyclePoolStats() : IDLE_POOL_STATS;
         }, null, null));
+    haPoolMetrics.add(server.registerExecutorPoolMetrics("pending_index_rebuild",
+        "PendingIndexRebuildRecovery leader-side creation of the indexes a truncate dropped", () -> {
+          final ArcadeStateMachine sm = liveStateMachine();
+          return sm != null ? sm.getPendingIndexRebuildPoolStats() : IDLE_POOL_STATS;
+        }, () -> {
+          final ArcadeStateMachine sm = liveStateMachine();
+          return sm != null ? sm.getPendingIndexRebuildCoalescedRequests() : 0L;
+        }, null));
     haPoolMetrics.add(server.registerExecutorPoolMetrics("database_deleter",
         "DeferredDatabaseDeleter dropped-database directory deletion worker", () -> {
           final ArcadeStateMachine sm = liveStateMachine();
@@ -1164,6 +1243,12 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
   }
 
   @Override
+  public boolean isClusterTokenInForce() {
+    final RaftHAServer s = raftHAServer;
+    return s != null ? s.isClusterTokenInForce() : stoppedClusterTokenInForce;
+  }
+
+  @Override
   public void onClusterTokenRefused(final String caller) {
     final RaftHAServer s = raftHAServer;
     if (s != null)
@@ -1189,11 +1274,19 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
   }
 
   @Override
-  public void revokeAuthSession(final String token) {
+  public boolean revokeAuthSession(final String token) {
     final RaftHAServer raft = raftHAServer;
     if (raft == null)
-      return;
-    PeerAuthSessionQuery.revokeEverywhere(raft, token, authSessionRpcTimeoutMs());
+      // Nobody was asked
+      return false;
+    return PeerAuthSessionQuery.revokeEverywhere(raft, token, authSessionRpcTimeoutMs());
+  }
+
+  @Override
+  public String authSessionIssuerKey(final String issuerServerName) {
+    final RaftHAServer raft = raftHAServer;
+    final RaftPeerId issuer = raft != null ? raft.resolvePeerIdByServerName(issuerServerName) : null;
+    return issuer != null ? issuer.toString() : issuerServerName;
   }
 
   /**

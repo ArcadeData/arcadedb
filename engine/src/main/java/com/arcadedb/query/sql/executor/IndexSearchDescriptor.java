@@ -25,6 +25,7 @@ import com.arcadedb.query.sql.parser.BetweenCondition;
 import com.arcadedb.query.sql.parser.BinaryCompareOperator;
 import com.arcadedb.query.sql.parser.BinaryCondition;
 import com.arcadedb.query.sql.parser.BooleanExpression;
+import com.arcadedb.query.sql.parser.IsNotNullCondition;
 
 import java.util.Collections;
 import java.util.List;
@@ -37,6 +38,8 @@ public class IndexSearchDescriptor {
   protected BooleanExpression keyCondition;
   protected BinaryCondition   additionalRangeCondition;
   protected BooleanExpression remainingCondition;
+  /** The ranges this one was chosen among, null when there was no such choice (issue #16336). */
+  RangeChoice                 rangeChoice;
 
   public IndexSearchDescriptor(final RangeIndex index, final AndBlock keyCondition, final BinaryCondition additional,
       final BooleanExpression remainingCondition) {
@@ -53,8 +56,22 @@ public class IndexSearchDescriptor {
     return requiresMultipleIndexLookups() || duplicateResultsForRecord();
   }
 
+  /**
+   * Whether one record can answer more than one index entry: a composite index, or an index on the items, keys or values of a
+   * collection ({@code BY ITEM}, {@code BY KEY}, {@code BY VALUE}), which holds one entry per item, so a range over it met the
+   * same record once per matching item (issue #14520).
+   */
   public boolean duplicateResultsForRecord() {
-    return getIndex().getPropertyNames().size() > 1;
+    final List<String> properties = getIndex().getPropertyNames();
+    return properties.size() > 1 || hasExpandedProperty(properties);
+  }
+
+  /** Whether an index property is a BY ITEM, BY KEY or BY VALUE expansion of a collection, which holds one entry per element. */
+  static boolean hasExpandedProperty(final List<String> indexProperties) {
+    for (final String property : indexProperties)
+      if (!Index.basePropertyName(property).equals(property))
+        return true;
+    return false;
   }
 
   protected Index getIndex() {
@@ -67,7 +84,9 @@ public class IndexSearchDescriptor {
    */
   public boolean requiresMultipleIndexLookups() {
     for (BooleanExpression oBooleanExpression : getSubBlocks()) {
-      if (!(oBooleanExpression instanceof BinaryCondition) && !(oBooleanExpression instanceof BetweenCondition))
+      // IS NOT NULL is one iteration of the whole index, which holds one entry per record (issue #12285)
+      if (!(oBooleanExpression instanceof BinaryCondition) && !(oBooleanExpression instanceof BetweenCondition)
+          && !(oBooleanExpression instanceof IsNotNullCondition))
         return true;
     }
     return false;

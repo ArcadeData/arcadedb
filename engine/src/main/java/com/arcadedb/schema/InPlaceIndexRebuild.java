@@ -90,6 +90,9 @@ public final class InPlaceIndexRebuild {
       final InPlaceRebuildStrategy strategy = InPlaceRebuildStrategy.of(onBuckets[0]);
       if (strategy == null)
         return "the " + onBuckets[0].getType() + " index kind is not rebuilt in place";
+      if (!strategy.repairsMissingBucketIndexes() && !typeIndex.isComplete())
+        return "the index has no bucket index for the buckets " + typeIndex.getBucketsWithoutIndex() + " and a " + strategy.kindName()
+            + " index cannot be given one in place";
       for (final IndexInternal onBucket : onBuckets) {
         if (InPlaceRebuildStrategy.of(onBucket) != strategy)
           return "the bucket indexes are not all of the same kind";
@@ -213,6 +216,9 @@ public final class InPlaceIndexRebuild {
       LogManager.instance().log(InPlaceIndexRebuild.class, Level.INFO, "Rebuilt index '%s': %d of %d bucket indexes (%,d entries so far)",
           typeIndex.getName(), i + 1, toRebuild, indexed.get());
     }
+    if (filledMissing)
+      // the files these bucket indexes replace, when it is a lost first page that left them out (issue #16253)
+      database.getSchema().getEmbedded().unavailableIndexReplaced(typeIndex);
     if (toRebuild > 0)
       strategy.afterTypeIndexRebuilt(database, typeIndex, filledMissing);
     if (typeIndex.isUnique() && onBuckets.length > 1 && toRebuild > 0)
@@ -291,6 +297,12 @@ public final class InPlaceIndexRebuild {
     // other bucket indexes, without the database write lock. Until then each one is AWAITING FILL, flagged in memory and in the
     // schema entry written by this very schema change: the type index does not count it (it stays reported as not valid, so no
     // planner uses it), and a stop before the fill reopens without it, in the incomplete state the rebuild started from
+    // Under construction for the whole frame: createBucketIndex attaches the empty bucket index before it is flagged awaiting fill,
+    // and when it is the last bucket missing, the type index reads as complete in between and a query would read it, the empty
+    // bucket index included, and answer short with no error (issue #14062)
+    final List<String> propertyNames = typeIndex.getPropertyNames();
+    final Schema.INDEX_TYPE family = typeIndex.getType();
+    type.beginIndexConstruction(propertyNames, family);
     try (final AsyncQuiesce asyncPaused = database.quiesceAsync()) {
       schema.recordFileChanges(() -> {
         for (final Bucket bucket : missing) {
@@ -315,7 +327,9 @@ public final class InPlaceIndexRebuild {
           }, false, maxAttempts, null, null);
         }
         return null;
-      });
+      }, () -> SchemaDocumentSize.ofIndex(typeIndex.getMetadata(), missing.size()));
+    } finally {
+      type.endIndexConstruction(propertyNames, family);
     }
   }
 

@@ -22,7 +22,6 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.AlreadyExistsException;
@@ -37,6 +36,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.FileUtils;
 
 import java.util.ArrayList;
@@ -135,6 +135,8 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
    */
   @Override
   public ResultSet executeDDL(final CommandContext context) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String typeName;
     if (name.getStringValue().startsWith("$")) {
       final Object resolved = context.getVariable(name.getStringValue());
@@ -230,8 +232,12 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
         type.addSuperType(c);
 
       // Inside the same take-back: setting a value is a schema change of its own, and one that is refused leaves the type behind too
-      for (final Map.Entry<String, Object> entry : custom.entrySet())
-        type.setCustomValue(entry.getKey(), entry.getValue());
+      // All of them in one copy of the type's map: set one by one, each copies the values before it, under the write lock (#14831)
+      if (type instanceof LocalDocumentType local)
+        local.setCustomValues(custom);
+      else
+        for (final Map.Entry<String, Object> entry : custom.entrySet())
+          type.setCustomValue(entry.getKey(), entry.getValue());
     } catch (final RuntimeException e) {
       try {
         for (final Bucket bucket : new ArrayList<>(type.getBuckets(false)))
@@ -253,7 +259,7 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
       return Map.of();
     final Map<String, Object> evaluated = new LinkedHashMap<>();
     for (final Map.Entry<Identifier, Expression> entry : customProperties.entrySet())
-      evaluated.put(entry.getKey().getStringValue(), entry.getValue().execute((Identifiable) null, context));
+      evaluated.put(entry.getKey().getStringValue(), PropertyAttributeValues.evaluateConstant(entry.getValue(), context));
     return evaluated;
   }
 

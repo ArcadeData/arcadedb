@@ -25,6 +25,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * Database-scoped cache for {@link StatisticsProvider}'s edge-multiplicity statistics
  * ({@code getMeanEdgesPerConnectedPair}, {@code getAverageDegree}), shared across queries.
  * <p>
+ * The rows a key of an index holds are cached here too, and are kept while the record count stays within a tenth of the one they
+ * were sampled at, as they are a ratio rather than a count.
+ * <p>
  * {@link StatisticsProvider} is instantiated fresh per {@code CypherOptimizer}, so its own caches only
  * survive one query's planning - a hot query pattern re-samples the same edge type on every plan. This
  * cache lives one level up, on the database, so repeated planning of the same edge type reuses the
@@ -50,6 +53,10 @@ public class GraphStatisticsCache {
   private record DegreeStat(double value, long edgeCount, long sourceVertexCount, long targetVertexCount) {
   }
 
+  private record KeyStat(long rowsPerKey, long recordCount) {
+  }
+
+  private final Map<String, KeyStat> rowsPerKeyCache = new ConcurrentHashMap<>();
   private final Map<String, MultiplicityStat> meanEdgesPerConnectedPairCache = new ConcurrentHashMap<>();
   private final Map<String, DegreeStat> averageDegreeCache = new ConcurrentHashMap<>();
 
@@ -90,14 +97,29 @@ public class GraphStatisticsCache {
   }
 
   /**
+   * @param cacheKey    index name and number of bound key columns, matching {@link StatisticsProvider}'s key
+   * @param recordCount the current record count of the type of the index
+   * @return the cached rows per key, or -1 if absent or sampled at a record count more than a tenth away
+   */
+  public long getRowsPerKey(final String cacheKey, final long recordCount) {
+    final KeyStat entry = rowsPerKeyCache.get(cacheKey);
+    return entry != null && Math.abs(recordCount - entry.recordCount()) <= entry.recordCount() / 10 ? entry.rowsPerKey() : -1L;
+  }
+
+  public void putRowsPerKey(final String cacheKey, final long rowsPerKey, final long recordCount) {
+    rowsPerKeyCache.put(cacheKey, new KeyStat(rowsPerKey, recordCount));
+  }
+
+  /**
    * Clears all cached statistics. Useful for testing.
    */
   public void clear() {
     meanEdgesPerConnectedPairCache.clear();
     averageDegreeCache.clear();
+    rowsPerKeyCache.clear();
   }
 
   public int size() {
-    return meanEdgesPerConnectedPairCache.size() + averageDegreeCache.size();
+    return meanEdgesPerConnectedPairCache.size() + averageDegreeCache.size() + rowsPerKeyCache.size();
   }
 }

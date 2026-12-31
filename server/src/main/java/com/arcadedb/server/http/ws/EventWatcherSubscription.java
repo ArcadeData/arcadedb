@@ -38,6 +38,8 @@ public class EventWatcherSubscription {
    * heap rather than to its own.
    */
   private final AtomicLong                         pendingBytes      = new AtomicLong();
+  // Whether the client declared that it reads the RIDs of linked databases (issue #15819)
+  private volatile boolean                         readsLinkedRIDs   = false;
 
   private final static Set<ChangeEvent.TYPE> allTypes = Arrays.stream(ChangeEvent.TYPE.values()).collect(Collectors.toSet());
 
@@ -62,6 +64,15 @@ public class EventWatcherSubscription {
     // The set values are read by the watcher thread (isMatch) while Undertow IO threads mutate them here, so they must
     // be thread-safe: a plain HashSet resize during addAll could make a concurrent contains() misread or throw.
     typeSubscriptions.computeIfAbsent(key, k -> ConcurrentHashMap.newKeySet()).addAll(changeTypes == null ? allTypes : changeTypes);
+  }
+
+  /** Declared for the connection: a later subscribe that does not repeat it does not take it back. */
+  void declareLinkedRIDs() {
+    readsLinkedRIDs = true;
+  }
+
+  boolean readsLinkedRIDs() {
+    return readsLinkedRIDs;
   }
 
   public WebSocketChannel getChannel() {
