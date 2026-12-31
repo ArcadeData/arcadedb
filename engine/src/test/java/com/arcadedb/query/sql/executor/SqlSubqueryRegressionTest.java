@@ -27,6 +27,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.query.sql.SQLQueryEngine;
+import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.parser.BaseExpression;
 import com.arcadedb.query.sql.parser.DeleteStatement;
 import com.arcadedb.query.sql.parser.Expression;
@@ -40,6 +41,8 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -51,7 +54,8 @@ import java.util.function.IntPredicate;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Regression tests for SQL subqueries: a non-correlated subquery compared against is run once, IN/NOT IN over a subquery
+ * Regression tests for SQL subqueries: a non-correlated subquery compared against is run once, a one-row one-column subquery
+ * compared against is read as its value, IN/NOT IN over a subquery
  * compares like the scan, $parent.$current is resolved per outer row, and the subquery source of UPDATE/DELETE is
  * evaluated again only when that is safe.
  *
@@ -132,11 +136,11 @@ class SqlSubqueryRegressionTest {
       assertThat(calls.get()).as("the subquery ran once, not once per row").isEqualTo(1);
     }
 
-    // Regression: #13179
+    // Regression: #13179, #14903
     @Test
-    void equalsAgainstTheWholeListRunsOnceAndStillMatchesNothing() {
-      // The value is the list of result rows, lifted or not: an integer never equals it
-      assertThat(years("SELECT FROM P WHERE year = (SELECT issue13179Counted(year) AS year FROM L)")).isEmpty();
+    void equalsAgainstTheWholeSubqueryRunsOnce() {
+      // One row of one column compares as its value, as arithmetic reads it (issue #14903)
+      assertThat(years("SELECT FROM P WHERE year = (SELECT issue13179Counted(year) AS year FROM L)")).containsExactly(5);
       assertThat(calls.get()).as("the subquery ran once, not once per row").isEqualTo(1);
     }
 
@@ -234,6 +238,183 @@ class SqlSubqueryRegressionTest {
       assertThat(years("SELECT FROM " + rid + " WHERE year IN (SELECT year FROM $parent.$current)")).containsExactly(5);
       try (final ResultSet rs = database.query("sql", "SELECT (SELECT year FROM $parent.$current).year[0] AS y FROM " + rid)) {
         assertThat(rs.next().<Integer>getProperty("y")).isEqualTo(5);
+      }
+    }
+  }
+
+  /**
+   * Issue #14903: a sub-query operand of a comparison that answers one row of one column compares as that value, as arithmetic
+   * already read it, and one that answers one record compares as that record. {@code n = (SELECT max(n) FROM D)} matched nothing
+   * while {@code n = (SELECT max(n) FROM D) + 0} and {@code (SELECT max(n) FROM D) = n} matched the row. A sub-query of no row, of
+   * several rows or of several columns is still the list it is.
+   */
+  @Nested
+  class ScalarSubqueryComparison extends TestHelper {
+
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        database.command("sql", "CREATE DOCUMENT TYPE D");
+        database.command("sql", "CREATE DOCUMENT TYPE I");
+        database.command("sql", "CREATE PROPERTY I.n INTEGER");
+        database.command("sql", "CREATE INDEX ON I (n) NOTUNIQUE");
+        database.command("sql", "CREATE VERTEX TYPE V");
+        database.command("sql", "CREATE EDGE TYPE E");
+        for (int i = 0; i < 4; i++) {
+          database.command("sql", "INSERT INTO D SET n = ?", i);
+          database.command("sql", "INSERT INTO I SET n = ?", i);
+          // two properties: a record row is compared as the record, not as one of its properties
+          database.command("sql", "CREATE VERTEX V SET n = ?, name = ?", i, "v" + i);
+        }
+        database.command("sql", "INSERT INTO D SET n = null");
+        database.command("sql", "CREATE EDGE E FROM (SELECT FROM V WHERE n = 0) TO (SELECT FROM V WHERE n = 1)");
+        database.command("sql", "CREATE EDGE E FROM (SELECT FROM V WHERE n = 1) TO (SELECT FROM V WHERE n = 2)");
+      });
+    }
+
+    // Regression: #14903
+    @Test
+    void everyComparisonOperatorReadsTheValue() {
+      assertThat(ns("SELECT n FROM D WHERE n = (SELECT max(n) FROM D)")).containsExactly(3);
+      assertThat(ns("SELECT n FROM D WHERE n = (SELECT max(n) FROM D) + 0")).containsExactly(3);
+      assertThat(ns("SELECT n FROM D WHERE n >= (SELECT max(n) FROM D)")).containsExactly(3);
+      assertThat(ns("SELECT n FROM D WHERE n > (SELECT min(n) FROM D)")).containsExactly(1, 2, 3);
+      assertThat(ns("SELECT n FROM D WHERE n < (SELECT max(n) FROM D)")).containsExactly(0, 1, 2);
+      assertThat(ns("SELECT n FROM D WHERE n <= (SELECT min(n) FROM D)")).containsExactly(0);
+      assertThat(ns("SELECT n FROM D WHERE n <> (SELECT max(n) FROM D)")).containsExactly(0, 1, 2);
+      assertThat(ns("SELECT n FROM D WHERE n != (SELECT max(n) FROM D)")).containsExactly(0, 1, 2);
+      assertThat(ns("SELECT n FROM D WHERE n BETWEEN (SELECT min(n) + 1 FROM D) AND (SELECT max(n) - 1 FROM D)")).containsExactly(1, 2);
+    }
+
+    // Regression: #14903
+    @Test
+    void theSideTheSubqueryIsWrittenOnDoesNotMatter() {
+      assertThat(ns("SELECT n FROM D WHERE (SELECT max(n) FROM D) = n")).containsExactly(3);
+      assertThat(ns("SELECT n FROM D WHERE (SELECT max(n) FROM D) > n")).containsExactly(0, 1, 2);
+      assertThat(ns("SELECT n FROM D WHERE n = ((SELECT max(n) FROM D))")).containsExactly(3);
+    }
+
+    // Regression: #14903
+    @Test
+    void aRecordRowComparesAsTheRecord() {
+      assertThat(ns("SELECT n FROM D WHERE @rid = (SELECT @rid FROM D WHERE n = 2)")).containsExactly(2);
+      assertThat(ns("SELECT n FROM V WHERE @rid = (SELECT FROM V WHERE n = 1)")).containsExactly(1);
+      assertThat(ns("SELECT n FROM V WHERE @rid <> (SELECT FROM V WHERE n = 1)")).containsExactly(0, 2, 3);
+    }
+
+    // Regression: #14903
+    @Test
+    void updateAndDeleteSeeTheValue() {
+      database.transaction(() -> {
+        assertThat(count("UPDATE D SET hit = true WHERE n = (SELECT max(n) FROM D)")).isEqualTo(1L);
+        assertThat(count("DELETE FROM E WHERE @out = (SELECT FROM V WHERE n = 0)")).isEqualTo(1L);
+      });
+      assertThat(ns("SELECT n FROM D WHERE hit = true")).containsExactly(3);
+      assertThat(ns("SELECT out.n AS n FROM E")).containsExactly(1);
+    }
+
+    // Regression: #14903
+    /**
+     * The answers on an indexed property are the scan's. A bare sub-query is not an index key: {@code n >= (SELECT ...)} was never
+     * served from the index, and neither is a {@code BETWEEN} with a bare sub-query bound now, which is that comparison twice. The
+     * index step evaluates a bound as it is, the list of rows, so the index answered no row where the scan answers two.
+     */
+    @Test
+    void anIndexedPropertyAnswersAsTheScan() {
+      final String between = "SELECT n FROM I WHERE n BETWEEN (SELECT min(n) + 1 FROM I) AND (SELECT max(n) - 1 FROM I)";
+      assertThat(ns("SELECT n FROM I WHERE n = (SELECT max(n) FROM I)")).containsExactly(3);
+      assertThat(ns("SELECT n FROM I WHERE n >= (SELECT max(n) - 1 FROM I)")).containsExactly(2, 3);
+      assertThat(ns(between)).containsExactly(1, 2);
+
+      for (final String sql : List.of(between, "SELECT n FROM I WHERE n = (SELECT max(n) FROM I)",
+          "SELECT n FROM I WHERE n >= (SELECT max(n) - 1 FROM I)"))
+        try (final ResultSet rs = database.query("sql", "EXPLAIN " + sql)) {
+          assertThat(rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).as(sql).doesNotContain("FETCH FROM INDEX");
+        }
+    }
+
+    // Regression: #14903
+    @Test
+    void aNullValueIsUnknown() {
+      assertThat(ns("SELECT n FROM D WHERE n = (SELECT n FROM D WHERE n IS NULL)")).isEmpty();
+      assertThat(ns("SELECT n FROM D WHERE NOT (n = (SELECT n FROM D WHERE n IS NULL))")).isEmpty();
+    }
+
+    // Regression: #14903
+    /** No row, several rows or several columns: the operand is still the list of rows, which no integer equals. */
+    @ParameterizedTest
+    @ValueSource(strings = { "SELECT n FROM D WHERE n > 9", "SELECT n FROM D WHERE n > 1", "SELECT n, 1 AS x FROM D WHERE n = 2" })
+    void anyOtherAnswerIsStillTheListOfRows(final String subquery) {
+      assertThat(ns("SELECT n FROM D WHERE n = (" + subquery + ")")).isEmpty();
+    }
+
+    // Regression: #14903
+    @Test
+    void theModifierFormsAreUnchanged() {
+      assertThat(ns("SELECT n FROM D WHERE n = (SELECT max(n) AS m FROM D).m[0]")).containsExactly(3);
+      assertThat(ns("SELECT n FROM D WHERE n = (SELECT max(n) AS m FROM D)[0].m")).containsExactly(3);
+      assertThat(ns("SELECT n FROM D WHERE n IN (SELECT n FROM D WHERE n > 1)")).containsExactly(2, 3);
+    }
+
+    // Regression: #14903
+    /** A LET variable is the value it holds, the list of rows: only a sub-query written as the operand is read as its one row. */
+    @Test
+    void aLetVariableHoldingTheRowsIsStillTheList() {
+      assertThat(ns("SELECT n FROM D LET $m = (SELECT max(n) AS m FROM D) WHERE n = $m")).isEmpty();
+      assertThat(ns("SELECT n FROM D LET $m = (SELECT max(n) AS m FROM D) WHERE n = $m[0].m")).containsExactly(3);
+    }
+
+    // Regression: #14903
+    @Test
+    void likeAndIlikeReadTheValue() {
+      assertThat(ns("SELECT n FROM V WHERE name LIKE (SELECT name FROM V WHERE n = 2)")).containsExactly(2);
+      assertThat(ns("SELECT n FROM V WHERE name ILIKE (SELECT name.toUpperCase() AS p FROM V WHERE n = 2)")).containsExactly(2);
+      // several rows: the list of rows, which no name is like
+      assertThat(ns("SELECT n FROM V WHERE name LIKE (SELECT name FROM V WHERE n > 1)")).isEmpty();
+      assertThat(ns("SELECT n FROM V WHERE name ILIKE (SELECT name FROM V WHERE n > 1)")).isEmpty();
+    }
+
+    // Regression: #14903
+    /** The filter of a MATCH node evaluates the same comparison, so it reads the one row as the value too. */
+    @Test
+    void aMatchFilterReadsTheValue() {
+      assertThat(ns("MATCH {type: V, as: v, where: (n = (SELECT max(n) FROM V))} RETURN v.n AS n")).containsExactly(3);
+      assertThat(ns("MATCH {type: V, as: v, where: ((SELECT min(n) FROM V) < n)} RETURN v.n AS n")).containsExactly(1, 2, 3);
+    }
+
+    // Regression: #14903
+    /**
+     * A condition evaluated against a record rather than a row (the {@code Identifiable} overload of the comparison), with the
+     * sub-query run where it is read, not lifted by a planner: it reads the one row as the value too.
+     */
+    @Test
+    void aConditionEvaluatedOnARecordReadsTheValue() {
+      final SQLAntlrParser parser = new SQLAntlrParser(database);
+      final BasicCommandContext context = new BasicCommandContext();
+      context.setDatabase(database);
+      database.transaction(() -> {
+        final MutableDocument top = database.newDocument("D").set("n", 3);
+        final MutableDocument other = database.newDocument("D").set("n", 1);
+        assertThat(parser.parseCondition("n = (SELECT max(n) FROM D)").matchesFilters(top, context)).isTrue();
+        assertThat(parser.parseCondition("(SELECT max(n) FROM D) = n").matchesFilters(top, context)).isTrue();
+        assertThat(parser.parseCondition("n = (SELECT max(n) FROM D)").matchesFilters(other, context)).isFalse();
+        assertThat(parser.parseCondition("n BETWEEN (SELECT min(n) FROM D) AND (SELECT min(n) + 1 FROM D)").matchesFilters(other, context))
+            .isTrue();
+      });
+    }
+
+    private List<Integer> ns(final String sql) {
+      final List<Integer> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", sql)) {
+        rs.forEachRemaining(r -> values.add(r.<Integer>getProperty("n")));
+      }
+      values.sort(null);
+      return values;
+    }
+
+    private long count(final String sql) {
+      try (final ResultSet rs = database.command("sql", sql)) {
+        return rs.next().<Number>getProperty("count").longValue();
       }
     }
   }

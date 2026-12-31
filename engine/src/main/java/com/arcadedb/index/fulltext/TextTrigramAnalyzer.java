@@ -57,13 +57,16 @@ public final class TextTrigramAnalyzer extends Analyzer {
   /**
    * The distinct trigrams of {@code text}, in the order they first appear: the keys a TEXT index holds for a value containing it.
    * Empty for a text shorter than {@link #GRAM_SIZE} characters, which a trigram lookup cannot narrow.
+   * <p>
+   * At most {@link LSMTreeFullTextIndex#MAX_QUERY_TOKENS} are answered, the first ones: a search on a subset of them narrows less
+   * and is exact all the same, as the predicate is evaluated on every candidate.
    */
   public static Set<String> distinctTrigrams(final String text) {
     final Set<String> trigrams = new LinkedHashSet<>();
     try (final TokenStream stream = SHARED.tokenStream("", text)) {
       final CharTermAttribute term = stream.addAttribute(CharTermAttribute.class);
       stream.reset();
-      while (stream.incrementToken())
+      while (trigrams.size() < LSMTreeFullTextIndex.MAX_QUERY_TOKENS && stream.incrementToken())
         trigrams.add(term.toString());
       stream.end();
     } catch (final IOException e) {

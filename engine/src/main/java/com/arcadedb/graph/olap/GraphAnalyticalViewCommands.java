@@ -21,10 +21,11 @@ package com.arcadedb.graph.olap;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.AlreadyExistsException;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.query.sql.executor.DDLExecutionPlan;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -57,12 +58,28 @@ public final class GraphAnalyticalViewCommands {
 
   /**
    * Creates the view and starts its build in the background: it is BUILDING when this returns.
+   * <p>
+   * The definition is saved in the schema, which no rollback takes back, so the change is reported to the transactions of this
+   * thread: a retry loop must not replay the block that ran it, or the second run fails on "already exists" and hides the failure
+   * of the first (issue #15388). Reported here rather than by each caller, so the SQL statement and the Cypher procedure cannot
+   * drift apart; a create that finds the view there ({@code ifNotExists}) saves nothing and reports nothing.
    *
    * @return the view, or null when one with the name exists already and {@code ifNotExists} is set
    *
    * @throws AlreadyExistsException when one with the name exists already and {@code ifNotExists} is not set
    */
   public static GraphAnalyticalView create(final DatabaseInternal database, final Definition definition, final boolean ifNotExists) {
+    final long schemaChanges = DDLExecutionPlan.schemaChangesOf(database);
+    try {
+      return createView(database, definition, ifNotExists);
+    } finally {
+      // Also when the create failed half way: what it saved before failing stays
+      DDLExecutionPlan.reportSchemaChangeSince(database, schemaChanges);
+    }
+  }
+
+  private static GraphAnalyticalView createView(final DatabaseInternal database, final Definition definition,
+      final boolean ifNotExists) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String viewName = definition.name();
 
@@ -114,13 +131,23 @@ public final class GraphAnalyticalViewCommands {
   }
 
   /**
-   * Drops the view and its definition.
+   * Drops the view and its definition. The removal of the definition is a schema change, reported as the one of
+   * {@link #create(DatabaseInternal, Definition, boolean)} is (issue #15388).
    *
    * @return false when no view has the name and {@code ifExists} is set
    *
    * @throws SchemaException when no view has the name and {@code ifExists} is not set
    */
   public static boolean drop(final DatabaseInternal database, final String viewName, final boolean ifExists) {
+    final long schemaChanges = DDLExecutionPlan.schemaChangesOf(database);
+    try {
+      return dropView(database, viewName, ifExists);
+    } finally {
+      DDLExecutionPlan.reportSchemaChangeSince(database, schemaChanges);
+    }
+  }
+
+  private static boolean dropView(final DatabaseInternal database, final String viewName, final boolean ifExists) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
     if (!exists(database, viewName)) {
@@ -174,13 +201,13 @@ public final class GraphAnalyticalViewCommands {
   /**
    * Parses an update mode name, ignoring its case.
    *
-   * @throws CommandExecutionException naming the value and the valid ones
+   * @throws InvalidArgumentException naming the value and the valid ones
    */
   public static GraphAnalyticalView.UpdateMode parseUpdateMode(final String updateMode) {
     try {
       return GraphAnalyticalView.UpdateMode.valueOf(updateMode.toUpperCase(Locale.ROOT));
     } catch (final IllegalArgumentException e) {
-      throw new CommandExecutionException("Unknown update mode: '" + updateMode + "'. Valid values: OFF, SYNCHRONOUS, ASYNCHRONOUS");
+      throw new InvalidArgumentException("Unknown update mode: '" + updateMode + "'. Valid values: OFF, SYNCHRONOUS, ASYNCHRONOUS");
     }
   }
 

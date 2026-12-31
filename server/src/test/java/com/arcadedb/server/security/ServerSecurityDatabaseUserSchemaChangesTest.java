@@ -80,6 +80,25 @@ class ServerSecurityDatabaseUserSchemaChangesTest extends TestHelper {
     assertThat(user.requestAccessOnFile(firstBucketId("Other"), ACCESS.READ_RECORD)).isFalse();
   }
 
+  /** What a caller remembers an answer by: the same instance until an answer can change, and none for a denied principal. */
+  @Test
+  void theAccessStateChangesWithTheGrantsAndTheTypes() {
+    final DatabaseInternal databaseInternal = (DatabaseInternal) database;
+    final ServerSecurityDatabaseUser user = newUser();
+    user.updateFileAccess(databaseInternal, grantedOnly());
+    final Object granted = user.getAccessState();
+    assertThat(granted).isNotNull().isSameAs(user.getAccessState());
+
+    database.getSchema().createDocumentType("Other");
+    final Object afterType = user.getAccessState();
+    assertThat(afterType).isNotSameAs(granted).isSameAs(user.getAccessState());
+
+    user.updateFileAccess(databaseInternal, grantedOnly());
+    assertThat(user.getAccessState()).isNotSameAs(afterType);
+
+    assertThat(new ServerSecurityDatabaseUser(database.getName(), "denied", new String[] { GROUP }, true).getAccessState()).isNull();
+  }
+
   @Test
   void groupDefinitionsRefreshedAfterTheMapsWereBuiltAreTheOnesRebuiltFrom() {
     final DatabaseInternal databaseInternal = (DatabaseInternal) database;

@@ -127,6 +127,63 @@ test.describe('ArcadeDB Studio Graph Export Tests', () => {
     }
   });
 
+  // Export > Settings built its dialog and then called $("#popup").modal() with no argument, which Bootstrap 5 does not show,
+  // so the menu entry did nothing. The assertions on the dialog's text passed anyway because the text is filled in before
+  // that call: the dialog has to be visible, which is the one thing a user sees.
+  test('should show the settings of the graph in a dialog when Export > Settings is clicked', async ({ exportGraphReady }) => {
+    const page = exportGraphReady.helper.page;
+
+    await page.locator('#tab-graph a.dropdown-toggle:has-text("Export")').click();
+    await page.locator('#tab-graph [data-on-click="exportSettings"]').click();
+
+    await expect(page.locator('#popup')).toBeVisible();
+    await expect(page.locator('#popupLabel')).toHaveText('Export Settings');
+    await expect(page.locator('#exportContent')).toBeVisible();
+
+    const settings = JSON.parse(await page.locator('#exportContent').inputValue());
+    expect(settings.types).toBeDefined();
+    expect(settings.types.Beer).toBeDefined();
+  });
+
+  // Import > Settings replaced the settings and rendered, and the render reloads the styles saved in the browser over them,
+  // attribute by attribute: a type the user had customised came back half from the file, half from the old style.
+  test('should apply the settings of an imported file over the styles saved before', async ({ exportGraphReady }) => {
+    const page = exportGraphReady.helper.page;
+
+    await page.evaluate(() => localStorage.setItem('graphTypeStyles', JSON.stringify({ Beer: { element: 'v', shapeColor: 'orange', labelText: 'name' } })));
+
+    const imported = {
+      graphSpacing: 50,
+      physics: true,
+      cumulativeSelection: false,
+      nodeSize: 25,
+      defaultLabel: '',
+      maxLabelLength: 45,
+      types: { Beer: { element: 'v', shapeColor: '#d1c9c0', borderColor: '#ff663e', borderSize: 4 } }
+    };
+
+    await page.locator('#tab-graph a.dropdown-toggle:has-text("Import")').click();
+    await page.locator('#tab-graph [data-on-click="importSettings"]').click();
+    await expect(page.locator('#popup')).toBeVisible();
+    // The shown handler focuses the text area; Bootstrap ignores a hide() issued while the dialog is still fading in
+    await expect(page.locator('#popup #importContent')).toBeFocused();
+    await page.locator('#popup #importContent').fill(JSON.stringify(imported));
+    await page.locator('#popup #importSettings').click();
+    await expect(page.locator('#popup')).toBeHidden();
+
+    const beer = await page.evaluate(() => ({
+      shown: globalGraphSettings.types.Beer,
+      saved: JSON.parse(localStorage.getItem('graphTypeStyles')!).Beer
+    }));
+
+    for (const style of [beer.shown, beer.saved]) {
+      expect(style.shapeColor).toBe('#d1c9c0');
+      expect(style.borderSize).toBe(4);
+      // The file replaces the saved style, it is not merged into it
+      expect(style.labelText).toBeUndefined();
+    }
+  });
+
   test('should handle large graph export performance', async ({ largeGraphReady }) => {
     const { helper, canvas, nodeCount } = largeGraphReady;
     const page = helper.page;

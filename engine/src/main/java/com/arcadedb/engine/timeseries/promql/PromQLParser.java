@@ -227,6 +227,12 @@ public class PromQLParser {
 
     final String lower = ident.toLowerCase(Locale.ROOT);
 
+    // Numbers in any case, as in Prometheus, never a metric or function name (issue #16263)
+    if ("inf".equals(lower))
+      return new NumberLiteral(Double.POSITIVE_INFINITY);
+    if ("nan".equals(lower))
+      return new NumberLiteral(Double.NaN);
+
     // Aggregation operator
     if (AGG_OPS.contains(lower))
       return parseAggregation(lower);
@@ -521,20 +527,6 @@ public class PromQLParser {
     double readNumber() {
       skipWhitespace();
       final int start = pos;
-      // Handle NaN and Inf
-      if (input.startsWith("NaN", pos)) {
-        pos += 3;
-        return Double.NaN;
-      }
-      if (input.startsWith("Inf", pos) || input.startsWith("+Inf", pos)) {
-        pos += input.charAt(pos) == '+' ? 4 : 3;
-        return Double.POSITIVE_INFINITY;
-      }
-      if (input.startsWith("-Inf", pos)) {
-        pos += 4;
-        return Double.NEGATIVE_INFINITY;
-      }
-
       while (pos < input.length() && (Character.isDigit(input.charAt(pos)) || input.charAt(pos) == '.'
           || input.charAt(pos) == 'e' || input.charAt(pos) == 'E'
           || ((input.charAt(pos) == '+' || input.charAt(pos) == '-') && pos > start

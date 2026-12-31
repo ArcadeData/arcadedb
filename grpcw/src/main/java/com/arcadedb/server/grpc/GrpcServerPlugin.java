@@ -78,13 +78,24 @@ import java.util.logging.Level;
  * - grpc.tls.clientAuth: Client certificate (mutual TLS): NONE, OPTIONAL or REQUIRE (default: NONE)
  * - grpc.tls.trustCertificate: Path to the PEM CA bundle client certificates must chain to
  * - grpc.maxMessageSize: Max message size in MB (default: 100)
+ * - grpc.maxConcurrentCallsPerConnection: Max calls open at the same time on one connection, 0 for no limit (default: 1000)
  * - grpc.reflection.enabled: Enable gRPC reflection (default: true)
  * - grpc.health.enabled: Enable health checking (default: true)
  * - grpc.compression.enabled: Understand compressed requests and offer compression (default: true); off, nothing is compressed
  * - grpc.compression.force: Compress every response to a client that accepts the codec (default: false), only with compression enabled
  */
 public class GrpcServerPlugin implements ServerPlugin {
+  /**
+   * How long a connection may stay open with no call on it. A gRPC client connects again by itself at its next call, and nothing
+   * on the server belongs to a connection: a transaction left open is looked after by its reaper. The age of a connection has no
+   * limit: that would either cut a long stream, or wait for the calls of the connection to end and so change nothing for them.
+   */
+  private static final long MAX_CONNECTION_IDLE_MINUTES = 10;
 
+  // One for the standard and the xDS server: what it limits is the memory of the process
+  private final    GrpcUnauthenticatedCallLimit unauthenticatedCallLimit;
+  // Also one for both servers, created with the first of them
+  private volatile GrpcUnauthenticatedConnectionLimit unauthenticatedConnectionLimit;
   private          ArcadeDBServer      arcadeServer;
   private volatile Server              grpcServer;
   private volatile Server              xdsServer;
@@ -96,6 +107,14 @@ public class GrpcServerPlugin implements ServerPlugin {
   // plugin is intentionally single-use: stop is terminal and is never reset, matching the create-once/destroy-once
   // ServerPlugin lifecycle. Restart-in-place is not supported (it would require nulling grpcService/healthManager too).
   private final AtomicBoolean stopped = new AtomicBoolean(false);
+
+  public GrpcServerPlugin() {
+    this(GrpcUnauthenticatedCallLimit.Limits.DEFAULT);
+  }
+
+  GrpcServerPlugin(final GrpcUnauthenticatedCallLimit.Limits unauthenticatedCallLimits) {
+    this.unauthenticatedCallLimit = new GrpcUnauthenticatedCallLimit(unauthenticatedCallLimits);
+  }
 
   @Override
   public void configure(ArcadeDBServer server, ContextConfiguration configuration) {
@@ -183,6 +202,7 @@ public class GrpcServerPlugin implements ServerPlugin {
 
     // Configure the server
     configureServer(serverBuilder, config);
+    limitConnections(serverBuilder, config);
 
     // Inbound message size is set from grpc.maxMessageSize inside configureServer(); do not override it here so the
     // configured limit wins. The metadata cap is lowered from the former 32MB to a sane, configurable value.
@@ -226,6 +246,8 @@ public class GrpcServerPlugin implements ServerPlugin {
 
     // Configure the XDS server as a ServerBuilder
     configureServer(xdsBuilder, config);
+    // The builder of the listener underneath: the public access XdsServerBuilder gives to what is specific to the transport
+    limitConnections((NettyServerBuilder) xdsBuilder.transportBuilder(), config);
 
     final String host = getConfigString(config, GlobalConfiguration.GRPC_HOST);
     if (host != null && !host.isEmpty() && !"0.0.0.0".equals(host) && !"::".equals(host))
@@ -238,6 +260,21 @@ public class GrpcServerPlugin implements ServerPlugin {
 
     LogManager.instance().log(this, Level.INFO, "gRPC XDS server started on all interfaces, port %s (xDS management enabled; %s does not apply)",
         port, GlobalConfiguration.GRPC_HOST.getKey());
+  }
+
+  /** The limits of one connection, whoever opened it, and of the connections whose user is not known yet. */
+  synchronized void limitConnections(final NettyServerBuilder builder, final ContextConfiguration config) {
+    builder.maxConnectionIdle(MAX_CONNECTION_IDLE_MINUTES, TimeUnit.MINUTES);
+    final int maxConcurrentCalls = getConfigInt(config, GlobalConfiguration.GRPC_MAX_CONCURRENT_CALLS_PER_CONNECTION);
+    if (maxConcurrentCalls > 0)
+      builder.maxConcurrentCallsPerConnection(maxConcurrentCalls);
+
+    // Without users no call is ever authenticated
+    if (GrpcAuthInterceptor.isSecurityEnabled(arcadeServer.getSecurity())) {
+      if (unauthenticatedConnectionLimit == null)
+        unauthenticatedConnectionLimit = new GrpcUnauthenticatedConnectionLimit(config);
+      unauthenticatedConnectionLimit.install(builder);
+    }
   }
 
   // synchronized so the check-then-act initialization of the shared grpcService/healthManager fields stays thread-safe
@@ -342,6 +379,7 @@ public class GrpcServerPlugin implements ServerPlugin {
     // double_array_value, and a call's consent decides whether its float[] / double[] results are sent packed or as list_value,
     // which every client decodes. On this shared path, so the standard and the xDS builder answer alike.
     serverBuilder.intercept(new GrpcPackedArraysInterceptor());
+    serverBuilder.intercept(new GrpcLinkedRIDsInterceptor());
     // The query admission gate (issue #9518). Added after the interceptors above so it runs outside them and inside the
     // authentication one added below: an unauthenticated call is refused before it can take a slot or wait for one.
     serverBuilder.intercept(new GrpcAdmissionInterceptor(arcadeServer));
@@ -378,6 +416,11 @@ public class GrpcServerPlugin implements ServerPlugin {
     // interceptor, so that it runs before it
     serverBuilder.intercept(GrpcRequestSizeLimit.interceptor());
 
+    // Limits what the calls of those same services hold open until the caller is known. Added after the two above, so it runs
+    // outside them: once a request comes back from them, it was judged
+    serverBuilder.addStreamTracerFactory(unauthenticatedCallLimit.tracerFactory());
+    serverBuilder.intercept(unauthenticatedCallLimit);
+
     // Bounds the description of every status to what a client's metadata limit lets through (issue #13440). LAST, so it runs
     // outside every interceptor above and sees the status whichever of them, or the handler, closed the call with
     serverBuilder.intercept(new GrpcDescriptionBoundInterceptor());
@@ -406,7 +449,9 @@ public class GrpcServerPlugin implements ServerPlugin {
       // Configure Netty with TLS using SslContext
       final SslContextBuilder sslContext = GrpcSslContexts.forServer(certKey[0], certKey[1]);
       if (trustCertificate != null)
-        sslContext.trustManager(trustCertificate).clientAuth(ClientAuth.valueOf(clientAuth.name()));
+        // Not trustManager(File): the provider's own trust manager refuses a certificate with the alert internal_error (#15221)
+        sslContext.trustManager(GrpcClientCertificateTrustManager.forBundle(trustCertificate))
+            .clientAuth(ClientAuth.valueOf(clientAuth.name()));
       return newListeningBuilder(host, port).sslContext(sslContext.build());
     } catch (final Exception e) {
       // Fail closed: TLS was explicitly requested, so refuse to start rather than downgrade to cleartext.
@@ -447,7 +492,8 @@ public class GrpcServerPlugin implements ServerPlugin {
     try {
       final TlsServerCredentials.Builder credentials = TlsServerCredentials.newBuilder().keyManager(certKey[0], certKey[1]);
       if (trustCertificate != null)
-        credentials.trustManager(trustCertificate).clientAuth(clientAuth);
+        // The same trust manager as the standard listener, for the same reason (#15221)
+        credentials.trustManager(GrpcClientCertificateTrustManager.forBundle(trustCertificate)).clientAuth(clientAuth);
       return credentials.build();
     } catch (final Exception e) {
       // Fail closed: TLS was explicitly requested, so refuse to start rather than downgrade to cleartext.
@@ -504,7 +550,7 @@ public class GrpcServerPlugin implements ServerPlugin {
           + GlobalConfiguration.GRPC_TLS_TRUST_CERTIFICATE.getKey() + "='" + path
           + "'). Refusing to start without client certificate verification.");
 
-    // Parsed here, on every path: the xDS credentials only read the bytes, so a bundle that holds no certificate would otherwise
+    // Parsed here, on every path: a key store takes a bundle that holds no certificate without complaint, so it would otherwise
     // start a listener whose every handshake fails, rather than refuse to start
     final int certificates;
     try (final InputStream in = new FileInputStream(trustFile)) {
@@ -623,6 +669,15 @@ public class GrpcServerPlugin implements ServerPlugin {
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       LogManager.instance().log(this, Level.SEVERE, "Interrupted while shutting down gRPC server", e);
+      // No time left for what is still open, and no other call of this method will end it
+      if (grpcServer != null)
+        grpcServer.shutdownNow();
+      if (xdsServer != null)
+        xdsServer.shutdownNow();
+    } finally {
+      unauthenticatedCallLimit.close();
+      if (unauthenticatedConnectionLimit != null)
+        unauthenticatedConnectionLimit.close();
     }
   }
 
@@ -631,6 +686,14 @@ public class GrpcServerPlugin implements ServerPlugin {
    */
   public ArcadeDbGrpcService getService() {
     return grpcService;
+  }
+
+  GrpcUnauthenticatedCallLimit getUnauthenticatedCallLimit() {
+    return unauthenticatedCallLimit;
+  }
+
+  GrpcUnauthenticatedConnectionLimit getUnauthenticatedConnectionLimit() {
+    return unauthenticatedConnectionLimit;
   }
 
   /**

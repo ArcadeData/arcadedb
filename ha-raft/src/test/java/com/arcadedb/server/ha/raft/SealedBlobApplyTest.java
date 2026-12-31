@@ -687,6 +687,18 @@ class SealedBlobApplyTest {
       assertThat(carriesAContinuousAggregateRecordNotHeldHere(follower, schemaOf(leader))).isTrue();
     }
 
+    // A value of a user nested further than the default JSON reader accepts is part of a schema the follower has to read
+    @Test
+    void aSchemaHoldingAValueNestedPastTheDefaultReaderIsStillJudged() {
+      aggregateOf(leader).invalidate(100L, 200L);
+      final int depth = 400;
+      final String nested = "{\"a\":".repeat(depth) + "1" + "}".repeat(depth);
+      final String schema = schemaOf(leader).replace("\"custom\":{}", "\"custom\":{\"k\":" + nested + "}");
+      assertThat(schema).contains(nested);
+
+      assertThat(carriesAContinuousAggregateRecordNotHeldHere(follower, schema)).isTrue();
+    }
+
     private static DatabaseInternal create(final String name) {
       final String path = ROOT + name;
       FileUtils.deleteRecursively(new File(path));

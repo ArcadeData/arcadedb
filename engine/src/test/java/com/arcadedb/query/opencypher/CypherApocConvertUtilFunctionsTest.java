@@ -22,9 +22,11 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -210,6 +212,95 @@ class CypherApocConvertUtilFunctionsTest {
 
     private static String hex(final Object bytes) {
       return HexFormat.of().formatHex((byte[]) bytes);
+    }
+  }
+
+  /**
+   * {@code apoc.convert.fromJsonMap} and {@code fromJsonList} answer null for an empty text and for the JSON literal null (whitespace around it
+   * allowed), as APOC 5.26 does; a blank text, {@code NULL} and a value of the wrong kind stay errors.
+   */
+  // Regression: #13985
+  @Nested
+  class FromJsonText extends TestHelper {
+    @Test
+    void anEmptyTextAndTheNullLiteralAreNoValue() {
+      for (final String function : new String[] { "apoc.convert.fromJsonMap", "apoc.convert.fromJsonList", "convert.fromJsonMap", "convert.fromJsonList" })
+        for (final String text : new String[] { "''", "'null'", "'  null '", "'\\tnull\\n'" })
+          assertThat(value("RETURN " + function + "(" + text + ") AS v")).as(function + "(" + text + ")").isNull();
+    }
+
+    @Test
+    void aBlankTextAndOtherLiteralsAreStillErrors() {
+      for (final String call : new String[] { "apoc.convert.fromJsonMap(' ')", "apoc.convert.fromJsonMap('NULL')", "apoc.convert.fromJsonMap('[]')", "apoc.convert.fromJsonMap('1')",
+          "apoc.convert.fromJsonList(' ')", "apoc.convert.fromJsonList('{}')", "apoc.convert.fromJsonList('\"x\"')" })
+        assertThatThrownBy(() -> value("RETURN " + call + " AS v")).as(call).isInstanceOf(RuntimeException.class);
+    }
+
+    @Test
+    void documentsStillParse() {
+      assertThat(value("RETURN apoc.convert.fromJsonMap('{}') AS v")).isEqualTo(Map.of());
+      assertThat(value("RETURN apoc.convert.fromJsonMap('{\"a\": {\"b\": [1, null]}}') AS v")).isEqualTo(Map.of("a", Map.of("b", Arrays.asList(1, null))));
+      assertThat(value("RETURN apoc.convert.fromJsonList('[]') AS v")).isEqualTo(List.of());
+      assertThat(value("RETURN apoc.convert.fromJsonList('[1, null, {\"a\": [2]}]') AS v")).isEqualTo(Arrays.asList(1, null, Map.of("a", List.of(2))));
+      assertThat(value("RETURN apoc.convert.fromJsonMap(null) AS v")).isNull();
+    }
+
+    private Object value(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        return rs.next().getProperty("v");
+      }
+    }
+  }
+
+  /**
+   * {@code apoc.convert.toSet()} and {@code apoc.convert.toMap()} of a value of the wrong kind answer what Neo4j + APOC answer (the one-element list,
+   * or {@code null}) instead of refusing it with a type or argument error. The values come through {@code WITH} so they are read at run time.
+   */
+  // Regression: #13988
+  @Nested
+  class ConvertOfAWrongKind extends TestHelper {
+    @BeforeEach
+    void createData() {
+      database.command("sql", "CREATE VERTEX TYPE T13988 IF NOT EXISTS");
+      database.transaction(() -> database.command("opencypher", "CREATE (:T13988 {name: 'a'})"));
+    }
+
+    private Object value(final String query) {
+      try (final ResultSet result = database.query("opencypher", query)) {
+        final Result row = result.next();
+        return row.getProperty("v");
+      }
+    }
+
+    @Test
+    void toSetWrapsASingleValueInAList() {
+      assertThat(value("WITH 5 AS x RETURN apoc.convert.toSet(x) AS v")).isEqualTo(List.of(5L));
+      assertThat(value("WITH 'abc' AS x RETURN apoc.convert.toSet(x) AS v")).isEqualTo(List.of("abc"));
+      assertThat(value("WITH {a: 1} AS x RETURN apoc.convert.toSet(x) AS v")).isEqualTo(List.of(Map.of("a", 1L)));
+      assertThat(value("WITH true AS x RETURN apoc.convert.toSet(x) AS v")).isEqualTo(List.of(true));
+      assertThat((List<?>) value("MATCH (n:T13988) RETURN apoc.convert.toSet(n) AS v")).hasSize(1);
+    }
+
+    @Test
+    void toSetOfAListStillRemovesDuplicates() {
+      assertThat(value("WITH [1, 2, 1, 1.0, 'a', 'a'] AS x RETURN apoc.convert.toSet(x) AS v")).isEqualTo(List.of(1L, 2L, "a"));
+      assertThat(value("WITH null AS x RETURN apoc.convert.toSet(x) AS v")).isNull();
+    }
+
+    @Test
+    void toMapOfAValueThatIsNoMapIsNull() {
+      assertThat(value("WITH 'abc' AS x RETURN apoc.convert.toMap(x) AS v")).isNull();
+      assertThat(value("WITH 5 AS x RETURN apoc.convert.toMap(x) AS v")).isNull();
+      assertThat(value("WITH 1.5 AS x RETURN apoc.convert.toMap(x) AS v")).isNull();
+      assertThat(value("WITH [1, 2] AS x RETURN apoc.convert.toMap(x) AS v")).isNull();
+      assertThat(value("WITH true AS x RETURN apoc.convert.toMap(x) AS v")).isNull();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void toMapOfAMapOrANodeStillConverts() {
+      assertThat(value("WITH {a: 1} AS x RETURN apoc.convert.toMap(x) AS v")).isEqualTo(Map.of("a", 1L));
+      assertThat((Map<String, Object>) value("MATCH (n:T13988) RETURN apoc.convert.toMap(n) AS v")).containsEntry("name", "a");
     }
   }
 }

@@ -18,11 +18,14 @@
  */
 package com.arcadedb.function.temporal;
 
+import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
+
+import java.time.DateTimeException;
 
 /**
  * duration.between() function - computes the duration between two temporal values.
@@ -48,6 +51,11 @@ public class DurationBetweenFunction implements StatelessFunction {
     checkArity(args);
     if (args[0] == null || args[1] == null)
       return null;
-    return TemporalUtil.durationBetween(CypherFunctionHelper.wrapTemporal(args[0]), CypherFunctionHelper.wrapTemporal(args[1]));
+    try {
+      return TemporalUtil.durationBetween(CypherFunctionHelper.wrapTemporal(args[0]), CypherFunctionHelper.wrapTemporal(args[1]));
+    } catch (final DateTimeException | ArithmeticException e) {
+      // Two values whose distance leaves the java.time range overflow, as the temporal arithmetic does (issue #14322)
+      throw new ArithmeticErrorException("Temporal overflow: " + e.getMessage(), e);
+    }
   }
 }

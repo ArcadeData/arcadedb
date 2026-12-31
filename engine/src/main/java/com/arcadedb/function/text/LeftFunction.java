@@ -55,6 +55,10 @@ public class LeftFunction implements StatelessFunction {
     // cast's ClassCastException, which used to escape as HTTP 500. Same treatment as the numeric family (#5484).
     // Issue #10850: a whole number or a type error - intValue() read 2.9 as 2 and 3000000000 as a negative length
     final long length = CypherFunctionHelper.requireWholeNumberArgument(args[1], getName(), "length");
+    // Issue #14089: every slice of the empty text is the empty text, so a negative length is refused only on a text with content,
+    // as Neo4j does (right() refuses it on any text, as Neo4j does too)
+    if (str.isEmpty())
+      return str;
     if (length < 0)
       // Invalid user-supplied argument value: surface as a client error (HTTP 400), matching Neo4j/Memgraph.
       // CommandSemanticException extends CommandParsingException, which the HTTP handler maps to 400. See issue #5296.

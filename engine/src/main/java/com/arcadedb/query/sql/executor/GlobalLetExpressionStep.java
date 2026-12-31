@@ -32,6 +32,8 @@ public class GlobalLetExpressionStep extends AbstractExecutionStep {
   private final Expression expression;
 
   boolean executed = false;
+  // The value of the variable is held until the plan is closed
+  private ExpressionHeapLimit held;
 
   public GlobalLetExpressionStep(final Identifier varName, final Expression expression, final CommandContext context) {
     super(context);
@@ -54,12 +56,21 @@ public class GlobalLetExpressionStep extends AbstractExecutionStep {
     final long begin = context.isProfiling() ? System.nanoTime() : 0;
     try {
       final Object value = expression.execute((Result) null, context);
+      held = ExpressionHeapLimit.of(context, "LET");
+      held.add(1, value);
       context.setVariable(varname.getStringValue(), value);
       executed = true;
     } finally {
       if (context.isProfiling())
         cost += System.nanoTime() - begin;
     }
+  }
+
+  @Override
+  public void close() {
+    if (held != null)
+      held.release();
+    super.close();
   }
 
   @Override

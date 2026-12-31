@@ -17,8 +17,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-(function() {
-  var p = localStorage.getItem('studio-theme') || 'light';
-  var t = p === 'system' ? (matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light') : p;
-  document.documentElement.setAttribute('data-theme', t);
-})();
+function studioThemePreference() {
+  return localStorage.getItem('studio-theme') || 'system';
+}
+
+function renderStudioTheme(pref) {
+  var resolved = pref;
+  if (pref === 'system')
+    resolved = window.matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', resolved);
+}
+
+// Apply the preference before the first paint, without saving a default.
+renderStudioTheme(studioThemePreference());

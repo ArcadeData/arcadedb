@@ -35,6 +35,7 @@ import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.integration.importer.CanonicalNumber;
 import com.arcadedb.integration.importer.ImporterTransactions;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
@@ -355,7 +356,7 @@ public class GraphImporter implements AutoCloseable {
       LogManager.instance()
           .log(GraphImporter.class, Level.INFO, "Executing post-import command [%s]: %s", cmd.language(), cmd.command());
       try {
-        database.command(cmd.language(), cmd.command()).close();
+        StatementLengthLimit.allowing(cmd.command(), () -> database.command(cmd.language(), cmd.command())).close();
       } catch (final Exception e) {
         LogManager.instance().log(GraphImporter.class, Level.WARNING, "Post-import command failed: %s", e, cmd.command());
       }
@@ -1524,7 +1525,7 @@ public class GraphImporter implements AutoCloseable {
         }
 
         count[0]++;
-        if (count[0] % COMMIT_EVERY_ROWS == 0) {
+        if (count[0] % COMMIT_EVERY_ROWS == 0 || ImporterTransactions.isBatchLarge(ownTx[0])) {
           // The flag is cleared before the call and restored when the commit fails without resolving the
           // transaction, which a refusal raised before the commit starts does (issue #11046)
           ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);

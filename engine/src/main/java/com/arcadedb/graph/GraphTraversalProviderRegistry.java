@@ -21,6 +21,7 @@ package com.arcadedb.graph;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.log.LogManager;
@@ -135,7 +136,8 @@ public class GraphTraversalProviderRegistry {
   }
 
   /**
-   * Registers a traversal provider for a database.
+   * Registers a traversal provider for a database, and drops the openCypher plans made without it: a cached plan never picks a
+   * provider up by itself.
    */
   public static void register(final Database database, final GraphTraversalProvider provider) {
     final Database key = unwrap(database);
@@ -143,6 +145,9 @@ public class GraphTraversalProviderRegistry {
       REGISTRY.computeIfAbsent(key, k -> new CopyOnWriteArrayList<>()).add(provider);
       hasAnyProviders = true;
     }
+    // After the provider can be found: a plan still being made without it is refused by the cache, as its epoch has moved
+    if (key instanceof DatabaseInternal internal)
+      internal.getCypherPlanCache().invalidate();
   }
 
   /**
@@ -278,9 +283,10 @@ public class GraphTraversalProviderRegistry {
     if (!hasAnyProviders)
       return null;
 
-    // Nothing is recorded as passed over here: a plan built in this state is never cached (see isWithheld()), so no cached plan
-    // depends on it. A caller that starts caching such plans must record the covering providers too (issue #9587)
-    if (hasUncommittedChanges(database))
+    // Nothing is recorded as passed over here: a plan built in this state is cached only for executions in the same state (see
+    // isAnyProviderWithheld()), which get no provider either. A caller that shares such plans with clean executions must record the
+    // covering providers too (issue #9587)
+    if (isUnseenByViews(database))
       return null;
 
     final CopyOnWriteArrayList<GraphTraversalProvider> list;
@@ -392,7 +398,7 @@ public class GraphTraversalProviderRegistry {
    */
   public static boolean awaitRestoring(final Database database, final String[] edgeTypes, final long timeoutMs,
       final Runnable abortCheck) {
-    if (timeoutMs <= 0 || !hasAnyProviders || hasUncommittedChanges(database))
+    if (timeoutMs <= 0 || !hasAnyProviders || isUnseenByViews(database))
       return false;
 
     List<GraphTraversalProvider> restoring = null;
@@ -496,13 +502,21 @@ public class GraphTraversalProviderRegistry {
   }
 
   /**
-   * True while {@link #findProvider} withholds every provider from the calling thread: some provider is registered and
-   * the thread's transaction on {@code database} holds uncommitted changes. A caller that caches a plan built around a
-   * provider must neither reuse nor cache one in that state: a cached plan would keep reading the view past the
-   * transaction's writes, and a plan built now, without a view, would keep the acceleration from clean executions.
+   * True while {@link #findProvider} withholds every provider from the calling thread: some provider is registered, for this or
+   * any other database of the JVM, and the thread's transaction on {@code database} holds uncommitted changes. Takes no lock, for
+   * the callers that ask per vertex; {@link #isAnyProviderWithheld} tells whether this database has a provider to withhold.
    */
   public static boolean isWithheld(final Database database) {
-    return hasAnyProviders && hasUncommittedChanges(database);
+    return hasAnyProviders && isUnseenByViews(database);
+  }
+
+  /**
+   * {@link #isWithheld}, and {@code database} itself has a provider registered (issue #15852). A caller that caches plans built
+   * around providers must keep the plans of this state apart: a plan cached by a clean execution would read the view past the
+   * transaction's writes, and a plan built now, without a view, would keep the acceleration from clean executions.
+   */
+  public static boolean isAnyProviderWithheld(final Database database) {
+    return isWithheld(database) && !getProviders(database).isEmpty();
   }
 
   /**
@@ -533,7 +547,10 @@ public class GraphTraversalProviderRegistry {
     return false;
   }
 
-  private static boolean hasUncommittedChanges(final Database database) {
+  private static boolean isUnseenByViews(final Database database) {
+    if (DatabaseLinks.hasLinks(database))
+      // A VIEW HOLDS THE VERTICES OF ITS OWN DATABASE, SO IT DROPS THE EDGES INTO A LINKED ONE (ISSUE #15819)
+      return true;
     if (!(database instanceof DatabaseInternal internal))
       return false;
     final TransactionContext transaction = internal.getTransactionIfExists();

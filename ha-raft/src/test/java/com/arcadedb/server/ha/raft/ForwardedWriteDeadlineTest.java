@@ -426,7 +426,7 @@ class ForwardedWriteDeadlineTest {
     try (final StallingBodyPeer leader = new StallingBodyPeer()) {
       final StallAwareStopwatch watch = StallAwareStopwatch.start();
       assertThatThrownBy(() -> leader.callWithin(
-          () -> LeaderDatabaseQuery.fetch(null, leader.address(), null, "test-token", 1_000L, null)))
+          () -> LeaderDatabaseQuery.fetchDatabaseNames(null, leader.address(), null, "test-token", 1_000L, null)))
           .isInstanceOf(HttpTimeoutException.class);
       watch.assertGaveUpWithin(GAVE_UP_BOUND_MS8325, "a 1s deadline from the unbounded ofString() body read");
 

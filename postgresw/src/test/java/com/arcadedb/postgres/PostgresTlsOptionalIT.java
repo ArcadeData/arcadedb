@@ -20,6 +20,7 @@ package com.arcadedb.postgres;
 
 import com.arcadedb.GlobalConfiguration;
 import org.junit.jupiter.api.Test;
+import org.postgresql.PGConnection;
 
 import javax.net.ssl.SSLSocket;
 import java.io.DataInputStream;
@@ -27,8 +28,12 @@ import java.io.DataOutputStream;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Issue #8840: with {@code arcadedb.postgres.ssl=OPTIONAL} the client chooses, and a client that negotiates TLS
@@ -143,6 +148,39 @@ class PostgresTlsOptionalIT extends PostgresTlsTestBase {
       assertThat(readOrClosed(socket.getInputStream())).isEqualTo(-1);
     }
     assertServerStillServes();
+  }
+
+  @Test
+  void aBackendInTheMiddleOfAWriteIsTerminatedOverTls() throws Exception {
+    final Connection client = connect(true);
+    try (final Connection other = connect(true); final Statement st = other.createStatement()) {
+      // A termination that waits for the write it has to end fails the test, instead of hanging it
+      other.setNetworkTimeout(Runnable::run, 60_000);
+      final PGConnection copying = client.unwrap(PGConnection.class);
+      final int pid = copying.getBackendPID();
+      // Started and never read: far more rows than the connection buffers
+      copying.getCopyAPI().copyOut("{cypher}COPY (UNWIND range(1, 15000) AS id RETURN id, '" + "x".repeat(1_000) + "' AS text) TO STDOUT");
+      final PostgresNetworkExecutor backend = PostgresNetworkExecutor.getBackend(pid);
+      // Longer than a write that is only passing by
+      await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(60)).until(() -> isWriting(backend));
+
+      try (final ResultSet rs = st.executeQuery("SELECT pg_terminate_backend(" + pid + ") AS terminated")) {
+        assertThat(rs.next()).isTrue();
+        assertThat(rs.getBoolean("terminated")).isTrue();
+      }
+      await().atMost(Duration.ofSeconds(60)).until(() -> PostgresNetworkExecutor.getBackend(pid) == null);
+    } finally {
+      // Not close(), which reads the rest of the copy
+      client.abort(Runnable::run);
+    }
+    assertServerStillServes();
+  }
+
+  private static boolean isWriting(final Thread backend) {
+    for (final StackTraceElement frame : backend.getStackTrace())
+      if (frame.getClassName().startsWith("sun.nio.ch.") && frame.getMethodName().contains("rite"))
+        return true;
+    return false;
   }
 
   private void assertServerStillServes() throws Exception {

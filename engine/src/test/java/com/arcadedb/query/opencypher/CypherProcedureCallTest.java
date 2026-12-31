@@ -1064,6 +1064,13 @@ class CypherProcedureCallTest {
           .isInstanceOf(CommandParsingException.class).hasMessageContaining("Unknown function 'nosuch.fn'");
       assertThatThrownBy(() -> checkCalledNamesResolve("CALL nosuch.proc() YIELD x RETURN x"))
           .isInstanceOf(UnknownProcedureException.class).hasMessageContaining("Unknown procedure/function: nosuch.proc");
+      // a refusal of the compilation of the text the caller gave (issue #15765)
+      assertThatThrownBy(() -> checkCalledNamesResolve("RETURN nosuch.fn(1) AS x"))
+          .isInstanceOfSatisfying(CommandParsingException.class,
+              e -> assertThat(e.isCompiledFrom("RETURN nosuch.fn(1) AS x")).isTrue());
+      assertThatThrownBy(() -> checkCalledNamesResolve("CALL nosuch.proc() YIELD x RETURN x"))
+          .isInstanceOfSatisfying(UnknownProcedureException.class,
+              e -> assertThat(e.isCompiledFrom("CALL nosuch.proc() YIELD x RETURN x")).isTrue());
 
       checkCalledNamesResolve("RETURN issue13564.write() AS x");
       checkCalledNamesResolve("CALL issue13564.write()");
@@ -1073,7 +1080,7 @@ class CypherProcedureCallTest {
 
     private void checkCalledNamesResolve(final String query) {
       OpenCypherQueryEngine.checkCalledNamesResolve(((DatabaseInternal) database).getCypherStatementCache().getParameterized(query).statement(),
-          database);
+          database, query);
     }
 
     private void assertNotIdempotent(final String query) {
@@ -1330,6 +1337,97 @@ class CypherProcedureCallTest {
       explainViaQuery("MATCH (n) RETURN n");
       explainViaCommand("CREATE (:Issue13721Plain) RETURN 1 AS x");
       assertThat(database.getSchema().existsType("Issue13721Plain")).isFalse();
+    }
+  }
+
+  /**
+   * A {@code CALL} of a name no registry answers is refused when the statement is planned, as Neo4j does, whether or not a row reaches it; it was refused
+   * only when the first row arrived, so after a {@code MATCH} that found nothing a misspelt procedure read as "no data".
+   */
+  // Regression: #13919
+  @Nested
+  class UnknownProcedureAtPlanTime extends TestHelper {
+    @Test
+    void anUnknownProcedureIsRefusedWhenNoRowReachesIt() {
+      for (final String query : new String[] {
+          "MATCH (n:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN n",
+          "MATCH (n:NoSuchLabelAtAll) CALL my.procedure(n) YIELD x WITH n RETURN n",
+          "UNWIND [] AS i CALL no.such.proc(i) YIELD y RETURN y",
+          "MATCH (n:NoSuchLabelAtAll) CALL { CALL my.procedure() YIELD x RETURN x } RETURN n",
+          "MATCH (n:NoSuchLabelAtAll) OPTIONAL CALL my.procedure() YIELD x RETURN n" })
+        assertThatThrownBy(() -> database.query("opencypher", query).close()).as(query).isInstanceOf(UnknownProcedureException.class);
+    }
+
+    @Test
+    void anUnknownProcedureIsRefusedInAnyBranchOrNestedStatement() {
+      for (final String query : new String[] {
+          "MATCH (n:NoSuchLabelAtAll) RETURN n.name AS x UNION MATCH (m:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN x",
+          "MATCH (n:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN x UNION ALL RETURN 1 AS x",
+          "MATCH (n:NoSuchLabelAtAll) WHERE EXISTS { MATCH (m:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN x } RETURN n",
+          "MATCH (n:NoSuchLabelAtAll) CALL { WITH n MATCH (m:NoSuchLabelAtAll) CALL { CALL my.procedure() YIELD x RETURN x } RETURN m } RETURN n" })
+        assertThatThrownBy(() -> database.query("opencypher", query).close()).as(query).isInstanceOf(UnknownProcedureException.class);
+    }
+
+    @Test
+    void anExplainOfAnUnknownProcedureIsRefused() {
+      // the case the EXPLAIN-only guard covered before (issue #13721)
+      assertThatThrownBy(() -> database.query("opencypher", "EXPLAIN MATCH (n:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN n").close())
+          .isInstanceOf(UnknownProcedureException.class);
+    }
+
+    @Test
+    void aWriteFollowedByAnUnknownProcedureIsRefusedForTheNameNotForTheWrite() {
+      // query(): the unknown name is reported, not that the statement writes
+      assertThatThrownBy(() -> database.query("opencypher",
+          "MATCH (n:NoSuchLabelAtAll) CREATE (:Issue13919Written) WITH n CALL my.procedure() YIELD x RETURN n").close())
+          .isInstanceOf(UnknownProcedureException.class);
+
+      // command(): refused before anything runs, so the CREATE writes nothing although no row ever reaches the CALL
+      assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher",
+          "CREATE (w:Issue13919Written) WITH w MATCH (n:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN n").close()))
+          .isInstanceOf(UnknownProcedureException.class);
+      assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher",
+          "MERGE (w:Issue13919Written {id: 1}) WITH w MATCH (n:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN n").close()))
+          .isInstanceOf(UnknownProcedureException.class);
+      assertThat(database.getSchema().existsType("Issue13919Written")
+          && database.countType("Issue13919Written", true) > 0).isFalse();
+    }
+
+    @Test
+    void theNamesAreResolvedOnEveryExecutionNotOnlyAtTheParse() {
+      // the parse of the statement is cached with its CALL names; a function defined after it is answered, one dropped is refused.
+      // A command, because a user-defined function called as a procedure may write
+      final String query = "MATCH (n:NoSuchLabelAtAll) CALL planlib13919.later(1) YIELD value RETURN n";
+      assertThatThrownBy(() -> database.command("opencypher", query).close()).isInstanceOf(UnknownProcedureException.class);
+
+      database.command("sql", "DEFINE FUNCTION planlib13919.later \"SELECT :x * 2\" PARAMETERS [x] LANGUAGE sql");
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        assertThat(rs.hasNext()).isFalse();
+      }
+
+      database.command("sql", "DELETE FUNCTION planlib13919.later");
+      assertThatThrownBy(() -> database.command("opencypher", query).close()).isInstanceOf(UnknownProcedureException.class);
+    }
+
+    @Test
+    void anUnknownProcedureIsRefusedInACommandToo() {
+      assertThatThrownBy(() -> database.command("opencypher", "MATCH (n:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN n").close())
+          .isInstanceOf(UnknownProcedureException.class);
+    }
+
+    @Test
+    void aKnownProcedureStillRunsWhenNoRowReachesIt() {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:NoSuchLabelAtAll) CALL db.labels() YIELD label RETURN n")) {
+        assertThat(rs.hasNext()).isFalse();
+      }
+    }
+
+    @Test
+    void aUserDefinedFunctionCalledAsAProcedureStillResolves() {
+      database.command("sql", "DEFINE FUNCTION planlib.twice \"SELECT :x * 2\" PARAMETERS [x] LANGUAGE sql");
+      try (final ResultSet rs = database.command("opencypher", "MATCH (n:NoSuchLabelAtAll) CALL planlib.twice(1) YIELD value RETURN n")) {
+        assertThat(rs.hasNext()).isFalse();
+      }
     }
   }
 }

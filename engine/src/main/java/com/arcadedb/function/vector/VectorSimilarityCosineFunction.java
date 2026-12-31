@@ -25,6 +25,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 
 /**
  * vector.similarity.cosine(a, b) - computes cosine similarity between two vectors.
+ * Returns (1 + cosine) / 2, in [0, 1], per Neo4j semantics and as the score of a COSINE vector index (issue #14116).
  * Delegates to {@link VectorUtils#cosineSimilarity(float[], float[])} for SIMD-optimized computation.
  */
 public class VectorSimilarityCosineFunction implements StatelessFunction {
@@ -53,6 +54,6 @@ public class VectorSimilarityCosineFunction implements StatelessFunction {
     final VectorUtils.PreparedVector v1 = VectorArgumentCache.prepareCoordinates(args[0], context);
     final VectorUtils.PreparedVector v2 = VectorArgumentCache.prepareCoordinates(args[1], context);
     VectorUtils.validateSameDimension(v1.values(), v2.values());
-    return (double) VectorUtils.cosineSimilarity(v1, v2);
+    return (1.0 + VectorUtils.cosineSimilarity(v1, v2)) / 2.0;
   }
 }

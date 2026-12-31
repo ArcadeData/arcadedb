@@ -29,6 +29,7 @@ import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.opencypher.rewriter.ExpressionRewriter;
 import com.arcadedb.query.opencypher.rewriter.ProjectedExpressionSubstituter;
 import com.arcadedb.query.sql.executor.Result;
@@ -273,14 +274,18 @@ class CypherLabelMatchingRegressionTest {
     }
 
     // Regression: #13156
-    @Test
-    void aWriteAfterTheMatchDoesNotReachARecordOfAnotherType() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+    void aWriteAfterTheMatchDoesNotReachARecordOfAnotherType(final String clauseBefore) {
+      // the clause in front keeps the statements on the steps; without it the optimizer plans the MATCH
       final Map<String, Object> params = Map.of("rids", List.of(entityRid));
       database.transaction(() -> {
-        database.command("opencypher", "UNWIND $rids AS rid MATCH (n:Chunk) WHERE elementId(n) = rid SET n.touched = true", params);
+        database.command("opencypher",
+            clauseBefore + "UNWIND $rids AS rid MATCH (n:Chunk) WHERE elementId(n) = rid SET n.touched = true", params);
         assertThat(seqs("MATCH (e:Entity) WHERE e.touched IS NOT NULL RETURN e.seq AS seq", Map.of())).isEmpty();
 
-        database.command("opencypher", "UNWIND $rids AS rid MATCH (n:Chunk) WHERE elementId(n) = rid DETACH DELETE n", params);
+        database.command("opencypher",
+            clauseBefore + "UNWIND $rids AS rid MATCH (n:Chunk) WHERE elementId(n) = rid DETACH DELETE n", params);
         assertThat(seqs("MATCH (e:Entity) RETURN e.seq AS seq ORDER BY seq", Map.of())).containsExactly(5, 9);
       });
     }
@@ -609,15 +614,15 @@ class CypherLabelMatchingRegressionTest {
      * The merged-label gate declines a plan in which a pattern node no relationship reaches has no label, and so does the planner
      * gate one step earlier. An unlabelled node a relationship reaches is admitted by both (issue #11904), and the optimizer
      * plans it when a labelled node offers the pattern an index to start from, reaching the unlabelled one by an expansion that
-     * accepts any vertex. Started from a scan of a whole label, a pattern with no labelled node, or one with a lone unlabelled
-     * node, it keeps the ordinary pipeline.
+     * accepts any vertex. A pattern with no labelled node starts from a scan of every vertex (issue #15730), any other from
+     * the index or the scan of a labelled one.
      */
     @Test
-    void anUnlabelledNodeIsPlannedByTheOptimizerOnlyFromAnIndex() {
-      assertThat(explainOf("MATCH (a:Person)-[:KNOWS]->(b) RETURN b.k")).contains("Traditional Execution");
-      assertThat(explainOf("MATCH (a:Person)-[:KNOWS]->() RETURN a.k")).contains("Traditional Execution");
-      assertThat(explainOf("MATCH (a)-[:KNOWS]->(b:Person) RETURN b.k")).contains("Traditional Execution");
-      assertThat(explainOf("MATCH (a)-[:KNOWS]->(b) RETURN b.k")).contains("Traditional Execution");
+    void anUnlabelledNodeIsPlannedByTheOptimizer() {
+      assertThat(explainOf("MATCH (a:Person)-[:KNOWS]->(b) RETURN b.k")).contains("NodeByLabelScan(a:Person)");
+      assertThat(explainOf("MATCH (a:Person)-[:KNOWS]->() RETURN a.k")).contains("NodeByLabelScan(a:Person)");
+      assertThat(explainOf("MATCH (a)-[:KNOWS]->(b:Person) RETURN b.k")).contains("NodeByLabelScan(b:Person)");
+      assertThat(explainOf("MATCH (a)-[:KNOWS]->(b) RETURN b.k")).contains("Cost-Based Query Optimizer").contains("AllNodesScan(a)");
       assertThat(explainOf("MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b.k")).contains("Cost-Based Query Optimizer");
 
       database.command("sql", "CREATE PROPERTY Person.k STRING");
@@ -626,7 +631,8 @@ class CypherLabelMatchingRegressionTest {
       assertThat(explainOf("MATCH (a)-[:KNOWS]->(b:Person) WHERE b.k < 'p3' RETURN a.k")).contains("Cost-Based Query Optimizer")
           .contains("NodeIndexRangeScan(b:Person)");
       assertThat(rowCountOf("MATCH (a)-[:KNOWS]->(b:Person) WHERE b.k < 'p3' RETURN a.k")).isEqualTo(2);
-      assertThat(explainOf("MATCH (a:Person {k: 'p1'})-[:KNOWS]->(b), (c) RETURN b.k")).contains("Traditional Execution");
+      assertThat(explainOf("MATCH (a:Person {k: 'p1'})-[:KNOWS]->(b), (c) RETURN b.k")).contains("Cost-Based Query Optimizer")
+          .contains("NodeIndexSeek(a:Person)").contains("AllNodesScan(c)");
     }
 
     // Regression: #6322
@@ -647,27 +653,34 @@ class CypherLabelMatchingRegressionTest {
     /**
      * Two different labels on one variable merge into a conjunction, which the composite type name a scan would
      * use does not stand for - a vertex labelled {@code Person:Bot:Admin} carries type {@code Admin~Bot~Person},
-     * which does not extend {@code Bot~Person}. The optimizer declines and the ordinary pipeline, which tests each
-     * label in turn, answers: no vertex here is both, so no row.
+     * which does not extend {@code Bot~Person}. The optimizer finds the node by one label and tests the other
+     * (#15593): no vertex here is both, so no row.
      */
     @Test
-    void aConjunctionArrivedAtByMergingDeclinesTheOptimizer() {
+    void aConjunctionArrivedAtByMergingAsksForBothLabels() {
       final String pattern = "MATCH (p1:Person)-[:KNOWS]->(p2:Person), (p1:Bot)<-[:AUTHORED]-(c:Comment)-[:MENTIONS]->(p2)";
-      assertThat(explainOf(pattern + " RETURN c")).contains("Traditional Execution");
+      assertThat(explainOf(pattern + " RETURN c")).contains("Cost-Based Query Optimizer");
       assertThat(rowCountOf(pattern + " RETURN c")).isEqualTo(0);
     }
 
     // Regression: #6322
     /**
-     * A disjunction crossed with a further label is not a shape one {@code LogicalNode} can hold at all - it
-     * carries one flag for the whole list - so it declines as well rather than being flattened into something
-     * that means neither.
+     * A disjunction crossed with a further label is not a shape one {@code LogicalNode} can hold - it carries one
+     * flag for the whole list - and is not flattened into something that means neither: here the further label is
+     * one of the alternatives, and implies them.
      */
     @Test
-    void aDisjunctionCrossedWithAFurtherLabelDeclinesTheOptimizer() {
+    void aDisjunctionCrossedWithAFurtherLabelAsksForBoth() {
       final String pattern = "MATCH (p1:Person|Bot)-[:KNOWS]->(p2:Person), (p1:Person)<-[:AUTHORED]-(c:Comment)-[:MENTIONS]->(p2)";
-      assertThat(explainOf(pattern + " RETURN c")).contains("Traditional Execution");
+      assertThat(explainOf(pattern + " RETURN c")).contains("Cost-Based Query Optimizer");
       assertThat(rowCountOf(pattern + " RETURN c")).isEqualTo(1);
+
+      // A label that is none of the alternatives: a node needs one of them and the label
+      database.transaction(() -> database.command("opencypher", "CREATE (:Bot:Tester {name: 'both'}), (:Tester {name: 'neither'})"));
+      for (final String both : new String[] { "MATCH (n:Person|Bot), (n:Tester)", "MATCH (n:Tester) MATCH (n:Person|Bot)" }) {
+        assertThat(explainOf(both + " RETURN n")).contains("Cost-Based Query Optimizer");
+        assertThat(rowCountOf(both + " RETURN n")).as(both).isEqualTo(1);
+      }
     }
 
     // Regression: #6322
@@ -692,10 +705,10 @@ class CypherLabelMatchingRegressionTest {
       assertThat(rowCountOf(pattern + " RETURN c")).isEqualTo(2);
 
       // Widening one of the two IS a new constraint - (A|B) AND (A|B|C) is (A|B), not the union - so that one
-      // still declines rather than being flattened into a disjunction over all three.
+      // is not flattened into a disjunction over all three.
       final String widened =
           "MATCH (p1:Person|Bot)-[:KNOWS]->(p2:Person), (p1:Person|Bot|Comment)<-[:AUTHORED]-(c:Comment)-[:MENTIONS]->(p2)";
-      assertThat(explainOf(widened + " RETURN c")).contains("Traditional Execution");
+      assertThat(explainOf(widened + " RETURN c")).contains("Cost-Based Query Optimizer");
       assertThat(rowCountOf(widened + " RETURN c")).isEqualTo(2);
     }
 

@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -31,7 +32,6 @@ import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
-import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
@@ -117,7 +117,6 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
       private void fetchMore(final int n) {
         buffer.clear();
         bufferIndex = 0;
-        final Schema schema = context.getDatabase().getSchema();
         while (buffer.size() < n && ridIndex < rids.size()) {
           guard.check();
           final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -128,7 +127,7 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
             final RID rid = rids.get(ridIndex++);
             // The type is read from the bucket of the id: a record that is no relationship of the pattern's types is never loaded, as
             // the walk of the edge lists never meets it
-            final DocumentType type = schema.getTypeByBucketId(rid.getBucketId());
+            final DocumentType type = DatabaseLinks.typeOf(context.getDatabase(), rid, edgeTypes);
             if (!(type instanceof EdgeType) || !isOfPatternType(type))
               continue;
             final Record record;
@@ -141,10 +140,9 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
             if (!(record instanceof Edge edge))
               continue;
 
-            final ResultInternal result = MatchEdgeByIndexStep.bindEdge(edge, direction, sourceVariable, relationshipVariable,
-                targetVariable, selfLoopOnly, relationshipProperties, sourceFilter, targetFilter, context);
-            if (result != null)
-              buffer.add(result);
+            // One row for a directed hop; one per order of the endpoints for an undirected one, a self-loop once (issue #15225)
+            MatchEdgeByIndexStep.bindEdgeRows(edge, direction, sourceVariable, relationshipVariable, targetVariable, selfLoopOnly,
+                relationshipProperties, sourceFilter, targetFilter, context, buffer);
           } finally {
             if (context.isProfiling())
               cost += System.nanoTime() - begin;
@@ -200,6 +198,8 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
     final String types = edgeTypes.isEmpty() ? "" : ":" + String.join("|", edgeTypes);
     if (direction == Direction.IN)
       builder.append("<-[").append(arrowRel).append(types).append("]-");
+    else if (direction == Direction.BOTH)
+      builder.append("-[").append(arrowRel).append(types).append("]-");
     else
       builder.append("-[").append(arrowRel).append(types).append("]->");
     builder.append("(").append(targetVariable).append(MatchEdgeByIndexStep.labelsOf(targetFilter)).append(")");

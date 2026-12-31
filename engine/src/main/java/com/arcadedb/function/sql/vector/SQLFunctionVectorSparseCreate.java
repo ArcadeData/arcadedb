@@ -29,7 +29,8 @@ import com.arcadedb.query.sql.executor.CommandContext;
  * - sparseVectorCreate(indices_array, values_array) - infers dimensions
  * - sparseVectorCreate(indices_array, values_array, dimensions) - explicit dimensions
  *
- * Example: sparseVectorCreate([0, 2, 5], [0.5, 0.3, 0.8]) → SparseVector
+ * Example: sparseVectorCreate([0, 2, 5], [0.5, 0.3, 0.8]) → {indices: [0, 2, 5], values: [0.5, 0.3, 0.8], dimensions: 6}
+ * (see SparseVector.toMap())
  *
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
@@ -77,8 +78,12 @@ public class SQLFunctionVectorSparseCreate extends SQLFunctionVectorAbstract {
         throw new CommandSQLParsingException(NAME + " index must be non-negative, found: " + index);
 
     if (params.length == 2) {
-      // Infer dimensions from max index
-      return new SparseVector(indices, values);
+      // Infer dimensions from max index. A map, not the SparseVector: the object has no representation outside the engine
+      try {
+        return new SparseVector(indices, values).toMap();
+      } catch (final IllegalArgumentException e) {
+        throw new CommandSQLParsingException(NAME + ": " + e.getMessage(), e);
+      }
     } else {
       // Explicit dimensions. intValue() READ 2.9 AS 2 - A VECTOR OF A DIMENSION THE CALLER DID NOT ASK FOR, AND EVERY
       // LATER sparseDot/sparseNeighbors COMPUTED ON IT - AND 3000000000 AS A NEGATIVE INT (issue #10699)
@@ -95,7 +100,7 @@ public class SQLFunctionVectorSparseCreate extends SQLFunctionVectorAbstract {
           throw new CommandSQLParsingException(
               NAME + " index " + index + " is out of bounds for dimensions " + dimensions + ": dimensions must be greater than the largest index");
 
-      return new SparseVector(indices, values, dimensions);
+      return new SparseVector(indices, values, dimensions).toMap();
     }
   }
 

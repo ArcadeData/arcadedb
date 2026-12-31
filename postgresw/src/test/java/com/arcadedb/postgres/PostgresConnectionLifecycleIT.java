@@ -26,6 +26,7 @@ import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
@@ -336,9 +337,13 @@ class PostgresConnectionLifecycleIT extends PostgresWireProtocolTestBase {
       // declared length does not cover. They used to be read and accumulated into the pre-auth connection
       // properties, because the loop ran until the client sent a terminator rather than until the message
       // ended; now they are left in the socket buffer and the handshake carries on to the password request.
-      sendStartupMessage(out, "root", getDatabaseName());
+      // Sent with one write: the server reads them as the start of a password message, finds its length is not
+      // one, and closes the connection, which a client still writing would see as a reset
+      final ByteArrayOutputStream startup = new ByteArrayOutputStream();
+      sendStartupMessage(new DataOutputStream(startup), "root", getDatabaseName());
       for (int i = 0; i < 1_000; i++)
-        out.write(new byte[] { 'k', 0, 'v', 0 });
+        startup.write(new byte[] { 'k', 0, 'v', 0 });
+      out.write(startup.toByteArray());
       out.flush();
 
       final DataInputStream in = new DataInputStream(socket.getInputStream());

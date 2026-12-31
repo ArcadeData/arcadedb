@@ -19,6 +19,10 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.engine.MemoryPressure;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.utility.FileUtils;
+import com.arcadedb.utility.WaitBound;
 
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
@@ -30,7 +34,8 @@ import java.util.concurrent.atomic.LongAdder;
  * {@link GlobalConfiguration#QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP} caps what one operation of one query holds, which
  * protects against a single runaway query but not against many large ones at once: the incident behind #8583 had 55
  * concurrent requests, each well under that cap, holding 64 GB together. Here every query reserves the estimated size
- * of its buffers, through its {@link QueryHeapTracker}, and a reservation past the budget fails the query that asked.
+ * of its buffers, through its {@link QueryHeapTracker}, and a reservation past the budget fails the query that asked, unless
+ * closing results no client is reading makes room for it ({@link SuspendedCursor}).
  * <p>
  * The trackers reserve in chunks, so this counter is touched a few dozen times by a query that buffers gigabytes and
  * never by one that buffers less than {@link QueryHeapTracker#UNRESERVED_BYTES}. The limit is read from the setting on
@@ -39,6 +44,9 @@ import java.util.concurrent.atomic.LongAdder;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class QueryHeapBudget {
+  /** How long a scan waits for the memory pressure to ease before it is refused. */
+  private static final long       MEMORY_PRESSURE_MAX_WAIT_MS = 1_000;
+
   private static final AtomicLong RESERVED = new AtomicLong();
   private static final AtomicLong PEAK     = new AtomicLong();
   private static final LongAdder  REFUSALS     = new LongAdder();
@@ -87,6 +95,35 @@ public final class QueryHeapBudget {
   /** A scan read a batch with its read-ahead reduced by the budget: see {@link #getAvailableBytes()}. */
   public static void scanBatchShrunk() {
     SCAN_SHRINKS.increment();
+  }
+
+  /**
+   * To call for every batch, or row, a query scans (issue #16310). A scan that keeps nothing reserves nothing, yet what it reads fills the heap with
+   * garbage faster than the collector may take it away, and a heap allowed to grow past the memory of the machine or the container
+   * gets the process killed. When there is next to no memory left the scan waits for the collector, and fails if that does not help. It
+   * is one volatile read as long as there is memory.
+   * <p>
+   * It belongs to the queries only: the scans of an index build, a check or a recovery are slowed down but never refused.
+   *
+   * @param guard the bound of the statement: a wait does not outlive its deadline
+   *
+   * @throws QueryHeapBudgetExceededException when the pressure stays critical. Transient, as any refusal of this budget
+   */
+  public static void checkMemoryPressure(final WaitBound guard) {
+    // SMALL ENOUGH TO BE INLINED IN THE LOOP OF A SCAN: THE REST IS IN A METHOD OF ITS OWN
+    if (MemoryPressure.isCritical())
+      awaitMemory(guard);
+  }
+
+  private static void awaitMemory(final WaitBound guard) {
+    if (MemoryPressure.awaitRelief(MEMORY_PRESSURE_MAX_WAIT_MS, guard))
+      return;
+    refused();
+    throw new QueryHeapBudgetExceededException(
+        "The query was stopped because the process is running out of memory: the heap can take only " + FileUtils.getSizeAsString(
+            Math.max(0L, MemoryPressure.getHeadroomBytes())) + " more before the operating system or the container ends it (max heap="
+            + FileUtils.getSizeAsString(Runtime.getRuntime().maxMemory()) + "). Retry later, lower -Xmx to what the system can give, or set "
+            + GlobalConfiguration.QUERY_MEMORY_PRESSURE_THRESHOLD.getKey() + " to 0 to disable this check");
   }
 
   /** How many times a query was refused heap since the JVM started. */

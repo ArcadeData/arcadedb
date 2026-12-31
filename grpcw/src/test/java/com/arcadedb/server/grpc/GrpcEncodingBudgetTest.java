@@ -88,6 +88,25 @@ class GrpcEncodingBudgetTest {
     assertThat(refusal.getStatus().getDescription()).contains("too large to encode");
   }
 
+  // Regression: #15105. Both refusals answer RESOURCE_EXHAUSTED; a stream starts a new batch for the size only
+  @Test
+  void onlyTheSizeRefusalLeavesTheBudgetExhausted() {
+    final GrpcEncodingBudget full = new GrpcEncodingBudget(ONE_MEGABYTE);
+    assertThat(full.exhausted()).isFalse();
+    full.charge(ONE_MEGABYTE);
+    assertThat(full.exhausted()).as("a message filled to the ceiling is not past it").isFalse();
+    refusal(() -> full.charge(1));
+    assertThat(full.exhausted()).isTrue();
+
+    Object nested = 1;
+    for (int i = 0; i < GrpcEncodingBudget.MAX_MESSAGE_DEPTH; i++)
+      nested = List.of(nested);
+    final Object tooDeep = nested;
+    final GrpcEncodingBudget deep = new GrpcEncodingBudget(ONE_MEGABYTE);
+    assertThat(refusal(() -> GrpcTypeConverter.toGrpcValue(tooDeep, deep)).getStatus().getDescription()).contains("nested too deeply");
+    assertThat(deep.exhausted()).isFalse();
+  }
+
   @Test
   void aNestedMapLargerThanTheCeilingIsRefused() {
     final GrpcEncodingBudget budget = new GrpcEncodingBudget(ONE_MEGABYTE);

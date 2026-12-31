@@ -607,7 +607,7 @@ class PostgresSessionSettingsIT extends PostgresWireProtocolTestBase {
   }
 
   @Test
-  @DisplayName("a startup parameter the connection refuses is logged on one line, and the connection still starts")
+  @DisplayName("a startup preference the connection refuses is logged on one line, and the connection still starts")
   void refusedStartupParameterIsLoggedOnOneLine() throws Exception {
     final List<String> records = new ArrayList<>();
     try (final LogCapture capture = new LogCapture(); final Socket socket = connect()) {
@@ -615,8 +615,8 @@ class PostgresSessionSettingsIT extends PostgresWireProtocolTestBase {
       final DataInputStream in = new DataInputStream(socket.getInputStream());
 
       final ByteArrayOutputStream body = new ByteArrayOutputStream();
-      for (final String s : new String[] { "user", "root", "database", getDatabaseName(), "role", "marker-wire-one\r\nmarker-wire-two",
-          "options", "-c session_authorization=marker-wire-three\\\nmarker-wire-four", "DateStyle", String.join(",", Collections.nCopies(500, "SQL")) })
+      for (final String s : new String[] { "user", "root", "database", getDatabaseName(), "server_version", "marker-wire-one\r\nmarker-wire-two",
+          "options", "-c server_encoding=marker-wire-three\\\nmarker-wire-four", "DateStyle", String.join(",", Collections.nCopies(500, "SQL")) })
         writeCString(body, s);
       body.write(0);
       final byte[] bodyBytes = body.toByteArray();
@@ -636,7 +636,7 @@ class PostgresSessionSettingsIT extends PostgresWireProtocolTestBase {
       }
     }
 
-    assertThat(records).as("the refusal of the role parameter is reported").anyMatch(record -> record.contains("marker-wire-one"));
+    assertThat(records).as("the refusal of the parameter is reported").anyMatch(record -> record.contains("marker-wire-one"));
     assertThat(records).as("the refusal of the parameter named by options is reported")
         .anyMatch(record -> record.contains("marker-wire-three"));
     for (final String record : records)

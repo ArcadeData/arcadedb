@@ -22,9 +22,11 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.query.sql.executor.SqlAstInspector;
 import com.arcadedb.query.sql.grammar.SQLParser;
 import com.arcadedb.query.sql.parser.AndBlock;
@@ -141,7 +143,7 @@ final class MaterializedViewGroupedPlan {
   /** The plan of {@code sql}, or null when a commit's delta cannot be applied to its rows exactly. */
   static MaterializedViewGroupedPlan of(final Database database, final String sql) {
     try {
-      final Statement parsed = ((DatabaseInternal) database).getStatementCache().get(sql);
+      final Statement parsed = StatementLengthLimit.allowing(sql, () -> ((DatabaseInternal) database).getStatementCache().get(sql));
       if (!(parsed instanceof SelectStatement select))
         return null;
       if (select.getGroupBy() == null || select.getGroupBy().getItems() == null || select.getGroupBy().getItems().isEmpty())
@@ -166,7 +168,7 @@ final class MaterializedViewGroupedPlan {
         return null;
 
       // a subquery anywhere, the WHERE included, reads more than the record
-      if (countSelects(new SQLAntlrParser(database).parseWithTree(sql).tree()) != 1)
+      if (countSelects(StatementLengthLimit.allowing(sql, () -> new SQLAntlrParser(database).parseWithTree(sql)).tree()) != 1)
         return null;
 
       final WhereClause where = select.getWhereClause();
@@ -179,7 +181,9 @@ final class MaterializedViewGroupedPlan {
 
       final List<String> keys = new ArrayList<>();
       for (final Expression item : select.getGroupBy().getItems()) {
-        final String key = plainProperty(item.toString());
+        // a position (GROUP BY 1) groups by the expression of the column it names, as the query plan does (issue #14590)
+        final ProjectionItem positionalColumn = SelectExecutionPlanner.selectListColumn(projection, item, "GROUP BY");
+        final String key = plainProperty((positionalColumn != null ? positionalColumn.getExpression() : item).toString());
         if (key == null || keys.contains(key))
           return null;
         keys.add(key);

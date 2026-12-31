@@ -1697,10 +1697,53 @@ class MaterializedViewRegressionTest {
 
     /**
      * An ALTER that replaces a grouped view while its pass runs copies the status the pass started from (found in review). The pass
-     * then fails: its rows are rolled back, so the replacement holds the rows from before the pass and must not stay VALID.
+     * then fails: its rows are rolled back, so the replacement holds the rows from before the pass and must not stay VALID. The ALTER
+     * goes to a PERIODIC mode, which runs no pass of its own: an ALTER to INCREMENTAL catches the view up itself (#15043), see
+     * {@link #aGroupedViewReplacedByAnIncrementalOneWhileItsPassFailsIsSettledByTheNextCommit()}.
      */
     @Test
     void aGroupedViewReplacedWhileItsPassFailsIsNotLeftValid() {
+      final MaterializedViewImpl replacement = replaceTheGroupedViewWhileItsPassFails("EVERY 1 HOUR");
+
+      assertThat(replacement.getStatus()).as("the replacement holds the rows from before the failed pass").isNotEqualTo("VALID");
+      assertThat(savedStatus("materializedViews", "MG")).isNotEqualTo("VALID");
+      try (final ResultSet rs = database.query("sql", "SELECT sum(c) AS s FROM MG")) {
+        assertThat(rs.next().<Number>getProperty("s").longValue()).as("the row of b never reached the view").isEqualTo(1L);
+      }
+
+      // a pass of the replacement settles it
+      database.command("sql", "REFRESH MATERIALIZED VIEW MG");
+      assertThat(status("materializedViews", "MG")).isEqualTo("VALID");
+      try (final ResultSet rs = database.query("sql", "SELECT sum(c) AS s FROM MG")) {
+        assertThat(rs.next().<Number>getProperty("s").longValue()).isEqualTo(2L);
+      }
+    }
+
+    /**
+     * The same race, with the ALTER going to INCREMENTAL: the ALTER's own full pass (#15043) brings the replacement up to date, but
+     * the failure of the replaced pass is still handed to it, so it does not say VALID until a pass of its own settles it.
+     */
+    @Test
+    void aGroupedViewReplacedByAnIncrementalOneWhileItsPassFailsIsSettledByTheNextCommit() {
+      final MaterializedViewImpl replacement = replaceTheGroupedViewWhileItsPassFails("INCREMENTAL");
+
+      assertThat(replacement.getStatus()).as("the failure of the replaced pass is handed to the replacement").isNotEqualTo("VALID");
+      assertThat(savedStatus("materializedViews", "MG")).isNotEqualTo("VALID");
+
+      // the next pass of the replacement settles it
+      database.transaction(() -> database.command("sql", "INSERT INTO P SET cat = 'c'"));
+      Awaitility.await().atMost(30, TimeUnit.SECONDS).pollInterval(20, TimeUnit.MILLISECONDS)
+          .until(() -> "VALID".equals(status("materializedViews", "MG")));
+      try (final ResultSet rs = database.query("sql", "SELECT sum(c) AS s FROM MG")) {
+        assertThat(rs.next().<Number>getProperty("s").longValue()).isEqualTo(3L);
+      }
+    }
+
+    /**
+     * Runs the pass of a MANUAL grouped view that, once started, has the whole {@code ALTER MATERIALIZED VIEW MG REFRESH <mode>} run
+     * on another thread and then fails. Returns the instance the ALTER registered.
+     */
+    private MaterializedViewImpl replaceTheGroupedViewWhileItsPassFails(final String alterMode) {
       database.command("sql", "CREATE DOCUMENT TYPE P");
       database.transaction(() -> database.command("sql", "INSERT INTO P SET cat = 'a'"));
       database.command("sql", "CREATE MATERIALIZED VIEW MG AS SELECT cat, count(*) AS c FROM P GROUP BY cat REFRESH MANUAL");
@@ -1724,7 +1767,7 @@ class MaterializedViewRegressionTest {
           if (Thread.currentThread() == passThread && armed.compareAndSet(true, false)) {
             final Thread alterThread = new Thread(() -> {
               try {
-                database.command("sql", "ALTER MATERIALIZED VIEW MG REFRESH INCREMENTAL").close();
+                database.command("sql", "ALTER MATERIALIZED VIEW MG REFRESH " + alterMode).close();
               } catch (final Throwable e) {
                 alterFailure.set(e);
               }
@@ -1753,17 +1796,7 @@ class MaterializedViewRegressionTest {
       assertThat(alterFailure.get()).isNull();
       final MaterializedViewImpl replacement = (MaterializedViewImpl) schema.getMaterializedView("MG");
       assertThat(replacement).isNotSameAs(running);
-      assertThat(replacement.getStatus()).as("the replacement holds the rows from before the failed pass")
-          .isNotEqualTo("VALID");
-      assertThat(savedStatus("materializedViews", "MG")).isNotEqualTo("VALID");
-
-      // the next pass of the replacement settles it
-      database.transaction(() -> database.command("sql", "INSERT INTO P SET cat = 'c'"));
-      Awaitility.await().atMost(30, TimeUnit.SECONDS).pollInterval(20, TimeUnit.MILLISECONDS)
-          .until(() -> "VALID".equals(status("materializedViews", "MG")));
-      try (final ResultSet rs = database.query("sql", "SELECT sum(c) AS s FROM MG")) {
-        assertThat(rs.next().<Number>getProperty("s").longValue()).isEqualTo(3L);
-      }
+      return replacement;
     }
 
     private boolean saveOnce(final AtomicBoolean saved, final AtomicReference<String> statusDuringPass,

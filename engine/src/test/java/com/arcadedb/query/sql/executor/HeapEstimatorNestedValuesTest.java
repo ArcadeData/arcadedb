@@ -199,14 +199,35 @@ class HeapEstimatorNestedValuesTest {
   }
 
   @Test
-  void anEstimateNeverWrapsAround() {
-    // Lists of two million references to one list of the same shape, five levels: far more elements than a long counts
-    Object nested = Collections.nCopies(2_000_000, 1L);
+  void aListHeldManyTimesAtEveryLevelIsCountedOnce() {
+    // Lists of thousands of references to one list of the same shape, seven levels: far more elements than a long counts, and a few
+    // hundred kilobytes of memory
+    Object nested = Collections.nCopies(10_000, 1L);
     for (int i = 0; i < 6; i++)
-      nested = Collections.nCopies(2_000_000, nested);
+      nested = Collections.nCopies(10_000, nested);
 
-    assertThat(HeapEstimator.estimate(row(nested))).isGreaterThan(1L << 40);
-    assertThat(HeapEstimator.estimate(nested)).isGreaterThan(1L << 40);
+    assertThat(HeapEstimator.estimate(nested)).isBetween(7L * 10_000 * REFERENCE_BYTES, 10L * 10_000 * NUMBER_SLOT);
+  }
+
+  /** The list takes a few kilobytes, but the clauses that read the value read it at each position: it is not to be buffered. */
+  @Test
+  @Timeout(60)
+  void aSmallListHeldTwiceAtEveryLevelIsWalkedOnceAndCountedAtEachPosition() {
+    Object nested = List.of("x");
+    final long single = HeapEstimator.estimate(nested);
+    for (int i = 1; i <= 1_000; i++) {
+      nested = List.of(nested, nested);
+      if (i == 10)
+        assertThat(HeapEstimator.estimate(nested)).isGreaterThanOrEqualTo(1_024 * single);
+    }
+    assertThat(HeapEstimator.estimate(row(nested))).isEqualTo(HeapEstimator.MAX_ESTIMATE);
+    assertThat(HeapEstimator.estimate(Collections.nCopies(1_000, nested))).isEqualTo(HeapEstimator.MAX_ESTIMATE);
+    // one an expression builds, and may drop, takes what it takes
+    assertThat(new MeasuredSizes().sizeOf(row(nested))).isPositive().isLessThan(1_000_000L);
+
+    final HeapEstimator.Shared shared = new HeapEstimator.Shared();
+    assertThat(shared.add(nested)).isEqualTo(shared.remove(nested));
+    assertThat(shared.add("x")).as("nothing is left of the value before").isEqualTo(HeapEstimator.estimate("x"));
   }
 
   @Test
@@ -228,7 +249,7 @@ class HeapEstimatorNestedValuesTest {
   static Stream<Arguments> smallContainersHoldingLargeArrays() {
     final List<Arguments> arguments = new ArrayList<>();
     for (final int levels : new int[] { 0, 3, 4, 5, 10, 20, 30, 31, 32, 33 })
-      for (final int elements : new int[] { 2, 3, HeapEstimator.SAMPLED_ELEMENTS })
+      for (final int elements : new int[] { 2, 3, HeapEstimator.SMALL_ELEMENTS })
         for (final boolean distinct : new boolean[] { false, true })
           for (final String kind : new String[] { "list", "array", "map" })
             arguments.add(Arguments.of(kind, levels, elements, distinct));
@@ -322,7 +343,7 @@ class HeapEstimatorNestedValuesTest {
   private static Object randomValue(final Random random, final List<Object> pool, final int levels) {
     if (levels == 0 || random.nextInt(6) == 0)
       return pool.get(random.nextInt(pool.size()));
-    final int size = random.nextInt(4) == 0 ? 1 : 1 + random.nextInt(HeapEstimator.SAMPLED_ELEMENTS);
+    final int size = random.nextInt(4) == 0 ? 1 : 1 + random.nextInt(HeapEstimator.SMALL_ELEMENTS);
     final Object[] held = new Object[size];
     for (int i = 0; i < size; i++)
       held[i] = random.nextBoolean() ? randomValue(random, pool, levels - 1) : pool.get(random.nextInt(pool.size()));
@@ -352,7 +373,7 @@ class HeapEstimatorNestedValuesTest {
 
   /** A list of more elements than a registry counts apart, which holds a large array, under {@code levels} lists of one element. */
   private static Object largeContainersNestedDeep(final int levels) {
-    final List<Object> list = new ArrayList<>(Collections.nCopies(HeapEstimator.SAMPLED_ELEMENTS + 4, null));
+    final List<Object> list = new ArrayList<>(Collections.nCopies(HeapEstimator.SMALL_ELEMENTS + 4, null));
     list.set(0, new byte[4_096]);
     return wrap(list, levels);
   }

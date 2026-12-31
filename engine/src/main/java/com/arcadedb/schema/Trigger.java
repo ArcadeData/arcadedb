@@ -88,6 +88,15 @@ public interface Trigger {
   String getActionCode();
 
   /**
+   * The user who created the trigger, null when none is recorded. The body runs with the permissions of this user, or as
+   * whoever fires the trigger when it is null. The body of a JAVASCRIPT or JAVA trigger is never the administrator of the server,
+   * whoever that user is.
+   */
+  default String getCreator() {
+    return null;
+  }
+
+  /**
    * Serialize this trigger to JSON for schema persistence.
    */
   JSONObject toJSON();

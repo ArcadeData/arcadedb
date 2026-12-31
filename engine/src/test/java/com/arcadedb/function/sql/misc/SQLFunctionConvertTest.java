@@ -28,7 +28,6 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
 
@@ -59,10 +58,11 @@ public class SQLFunctionConvertTest {
       Object convert = results.next().getProperty("convert");
       assertThat(convert instanceof String).as("Found " + convert.getClass() + " instead").isTrue();
 
+      // a number is read as a DATE property reads it, a count of epoch days, in the database's DATE class (issue #14648)
       results = db.query("sql", "select number.asDate() as convert from TestConversion");
       assertThat((Iterator<? extends Result>) results).isNotNull();
       convert = results.next().getProperty("convert");
-      assertThat(convert instanceof Date).as("Found " + convert.getClass() + " instead").isTrue();
+      assertThat(convert).isEqualTo(LocalDate.ofEpochDay(33));
 
       results = db.query("sql", "select dateAsString.asDate(\"yyyy-MM-dd'T'HH:mm:ss.SSS\") as convert from TestConversion");
       assertThat((Iterator<? extends Result>) results).isNotNull();

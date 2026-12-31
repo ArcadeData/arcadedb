@@ -22,7 +22,6 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.index.IndexInternal;
@@ -182,7 +181,7 @@ public class ColumnarGroupByStep extends AbstractExecutionStep implements RowCap
     final ColumnDefinition[] columns = currentColumns(db, type, bucketIds, properties);
 
     // a bucket without a projection, first: the match set would have no entry for it and check nothing of it
-    final ColumnarIndexManager manager = ((LocalDatabase) db.getEmbedded()).getColumnarIndexManager();
+    final ColumnarIndexManager manager = db.getColumnarIndexManager();
     for (final int bucketId : bucketIds)
       if (manager.projection(bucketId) == null)
         throw new Decline(notUsable(db, bucketId));
@@ -400,7 +399,7 @@ public class ColumnarGroupByStep extends AbstractExecutionStep implements RowCap
   }
 
   private static ColumnarStats stats(final DatabaseInternal db) {
-    return ((LocalDatabase) db.getEmbedded()).getColumnarIndexManager().getStats();
+    return db.getColumnarIndexManager().getStats();
   }
 
   @Override

@@ -61,12 +61,29 @@ public class SQLFunctionPercentile extends SQLAggregatedFunction {
       for (int i = 1; i < params.length; ++i) {
         if (params[i] == null)
           throw new InvalidArgumentException(getName() + "() quantiles must not be null");
-        this.quantiles.add(Double.parseDouble(params[i].toString()));
+        this.quantiles.add(toQuantile(params[i]));
       }
     }
 
     accumulateNumeric(params[0], this::addValue);
     return null;
+  }
+
+  /**
+   * A quantile is a number from 0 to 1, as the function documents. NaN made the position of the percentile NaN, which read the
+   * list at index -1 and failed as an IndexOutOfBoundsException (a server fault); a text that is no number failed with the
+   * message of the number parser; and a number outside 0..1 was answered as the nearest end of the sorted values.
+   */
+  private double toQuantile(final Object value) {
+    final double quantile;
+    try {
+      quantile = value instanceof Number number ? number.doubleValue() : Double.parseDouble(value.toString().trim());
+    } catch (final NumberFormatException e) {
+      throw new InvalidArgumentException(getName() + "() quantiles must be numbers from 0 to 1, but received '" + value + "'", e);
+    }
+    if (!(quantile >= 0 && quantile <= 1))
+      throw new InvalidArgumentException(getName() + "() quantiles must be numbers from 0 to 1, but received '" + value + "'");
+    return quantile;
   }
 
   @Override
@@ -131,7 +148,12 @@ public class SQLFunctionPercentile extends SQLAggregatedFunction {
 
     final double lower = lowerValue.doubleValue();
     final double upper = upperValue.doubleValue();
-    return lower + dif * (upper - lower);
+    final double span = upper - lower;
+    if (Double.isInfinite(span))
+      // AN INFINITE NEIGHBOUR (-INF + DIF * (+INF) IS NaN) OR TWO FINITE ONES TOO FAR APART (MAX - (-MAX) OVERFLOWS): WEIGHTING EACH
+      // END ANSWERS THE INFINITY, NaN ONLY BETWEEN -INF AND +INF, AND THE FINITE POINT BETWEEN TWO FINITE VALUES (ISSUE #14931)
+      return lower * (1 - dif) + upper * dif;
+    return lower + dif * span;
   }
 
   /**

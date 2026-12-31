@@ -18,7 +18,10 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.RID;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.TestHelper;
+import org.assertj.core.api.SoftAssertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -361,5 +364,114 @@ class SQLTraverseAdditionalCoverageTest extends TestHelper {
       assertThat(totalVal).isEqualTo(0 + 100 + 200 + 300);
       rs.close();
     });
+  }
+
+  // --- outer WHERE over TRAVERSE ... LIMIT: it applies to the rows the LIMIT left, it is not pushed into the TRAVERSE as an emit filter ---
+  private RID root;
+
+  private void createChain() {
+    database.getSchema().createVertexType("V");
+    database.getSchema().createEdgeType("E");
+    // CHAIN 0 -> 1 -> 2 -> 3 -> 4 -> 5
+    database.transaction(() -> {
+      MutableVertex prev = null;
+      for (int i = 0; i < 6; i++) {
+        final MutableVertex v = database.newVertex("V").set("id", i, "odd", i % 2).save();
+        if (prev == null)
+          root = v.getIdentity();
+        else
+          prev.newEdge("E", v);
+        prev = v;
+      }
+    });
+  }
+
+  // Regression: #14762
+  @Test
+  void whereAppliesAfterTheInnerLimit() {
+    createChain();
+    assertThat(ids("SELECT id FROM (TRAVERSE out() FROM " + root + " LIMIT 3)")).containsExactly(0, 1, 2);
+    assertThat(ids("SELECT id FROM (TRAVERSE out() FROM " + root + " LIMIT 3) WHERE odd = 1")).containsExactly(1);
+    assertThat(ids("SELECT id FROM (TRAVERSE out() FROM " + root + " LIMIT 4 STRATEGY BREADTH_FIRST) WHERE odd = 0")).containsExactly(0, 2);
+    try (final ResultSet rs = database.query("sql", "SELECT count(*) AS c FROM (TRAVERSE out() FROM " + root + " LIMIT 3) WHERE odd = 1")) {
+      assertThat(rs.next().<Long>getProperty("c")).isEqualTo(1L);
+    }
+  }
+
+  // Regression: #14762
+  @Test
+  void whereWithoutLimitStillFilters() {
+    createChain();
+    assertThat(ids("SELECT id FROM (TRAVERSE out() FROM " + root + ") WHERE odd = 1")).containsExactly(1, 3, 5);
+  }
+
+  private List<Integer> ids(final String query) {
+    final List<Integer> ids = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", query)) {
+      while (rs.hasNext())
+        ids.add(rs.next().<Integer>getProperty("id"));
+    }
+    return ids;
+  }
+
+  // --- parallel (twin) lightweight edges: same type and endpoints, so RID.equals. Every strategy, bounded or not, must return both;
+  // a best-depth map keyed by RID refused the second twin. Two record-backed parallel edges are the control ---
+  private static final String[] TAILS = { "", " STRATEGY DEPTH_FIRST", " STRATEGY BREADTH_FIRST", " MAXDEPTH 5", " MAXDEPTH 5 STRATEGY DEPTH_FIRST",
+      " MAXDEPTH 5 STRATEGY BREADTH_FIRST", " WHILE $depth < 5", " WHILE $depth < 5 STRATEGY DEPTH_FIRST", " WHILE $depth < 5 STRATEGY BREADTH_FIRST" };
+
+  private final RID[] v = new RID[4];
+
+  private void createTwinEdges() {
+    database.command("sql", "CREATE VERTEX TYPE V");
+    database.command("sql", "CREATE EDGE TYPE L LIGHTWEIGHT");
+    database.command("sql", "CREATE EDGE TYPE R");
+    database.transaction(() -> {
+      for (int i = 0; i < 4; i++)
+        v[i] = database.newVertex("V").set("id", i).save().getIdentity();
+      // TWO LIGHTWEIGHT TWINS v0 -> v1 AND TWO RECORD-BACKED PARALLEL EDGES v2 -> v3 (THE CONTROL)
+      database.command("sql", "CREATE EDGE L FROM " + v[0] + " TO " + v[1]);
+      database.command("sql", "CREATE EDGE L FROM " + v[0] + " TO " + v[1]);
+      database.command("sql", "CREATE EDGE R FROM " + v[2] + " TO " + v[3]);
+      database.command("sql", "CREATE EDGE R FROM " + v[2] + " TO " + v[3]);
+    });
+  }
+
+  // Regression: #14764
+  @Test
+  void everyStrategyReachesBothParallelEdges() {
+    createTwinEdges();
+    final SoftAssertions softly = new SoftAssertions();
+    for (final RID root : new RID[] { v[0], v[2] })
+      for (final String tail : TAILS)
+        assertEdgesAndVertices(softly, "TRAVERSE outE(), inV() FROM " + root + tail, 2, 2);
+    softly.assertAll();
+  }
+
+  // Regression: #14764
+  @Test
+  void everyStrategyStartsFromBothParallelEdges() {
+    createTwinEdges();
+    // THE TWINS ARE THE ENTRY POINTS: A DEPTH-SENSITIVE WALK STARTS ONE FROM EACH ROW NOT YET REACHED AT DEPTH 0 (#15109), KEYED LIKE THE HOPS
+    final SoftAssertions softly = new SoftAssertions();
+    for (final RID root : new RID[] { v[0], v[2] })
+      for (final String tail : TAILS)
+        assertEdgesAndVertices(softly, "TRAVERSE inV() FROM (SELECT expand(outE()) FROM " + root + ")" + tail, 2, 1);
+    softly.assertAll();
+  }
+
+  private void assertEdgesAndVertices(final SoftAssertions softly, final String query, final int expectedEdges, final int expectedVertices) {
+    int edges = 0;
+    int vertices = 0;
+    try (final ResultSet rs = database.query("sql", query)) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        if (row.isEdge())
+          edges++;
+        else if (row.isVertex())
+          vertices++;
+      }
+    }
+    softly.assertThat(edges).as(query + " edges").isEqualTo(expectedEdges);
+    softly.assertThat(vertices).as(query + " vertices").isEqualTo(expectedVertices);
   }
 }

@@ -40,16 +40,19 @@ import asyncpg
 import pytest
 import pytest_asyncio
 import requests
-import time
 from time import sleep
 from testcontainers.core.container import DockerContainer
 
-arcadedb = (DockerContainer("arcadedata/arcadedb:latest")
-            .with_exposed_ports(2480, 2424, 5432)
-            .with_env("JAVA_OPTS",
-                      "-Darcadedb.server.rootPassword=playwithdata "
-                      "-Darcadedb.server.defaultDatabases=beer[root]{import:https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz} "
-                      "-Darcadedb.server.plugins=PostgresProtocolPlugin,GremlinServerPlugin,PrometheusMetricsPlugin"))
+from beer_dataset import BEER_DATASET_URL, with_beer_dataset
+from container_startup import wait_until_ready
+
+arcadedb = with_beer_dataset(
+    DockerContainer("arcadedata/arcadedb:latest")
+        .with_exposed_ports(2480, 2424, 5432)
+        .with_env("JAVA_OPTS",
+                  "-Darcadedb.server.rootPassword=playwithdata "
+                  "-Darcadedb.server.defaultDatabases=beer[root]{import:" + BEER_DATASET_URL + "} "
+                  "-Darcadedb.server.plugins=PostgresProtocolPlugin,GremlinServerPlugin,PrometheusMetricsPlugin"))
 
 
 def get_connection_params(container):
@@ -65,32 +68,13 @@ def get_connection_params(container):
     }
 
 
-def wait_for_http_endpoint(container, path, port, expected_status, timeout=60):
-    """Wait for HTTP endpoint to become available."""
-    start = time.time()
-    host = container.get_container_host_ip()
-    mapped_port = int(container.get_exposed_port(port))
-    url = f"http://{host}:{mapped_port}{path}"
-
-    while time.time() - start < timeout:
-        try:
-            response = requests.get(url, timeout=2)
-            if response.status_code == expected_status:
-                return True
-        except (requests.ConnectionError, requests.Timeout):
-            pass
-        sleep(1)
-
-    raise TimeoutError(f"HTTP endpoint {url} did not become ready in {timeout}s")
-
-
 @pytest.fixture(scope="module", autouse=True)
 def setup(request):
     """Start container and wait for readiness."""
     arcadedb.start()
     try:
         # Wait for HTTP API to be ready (returns 204 No Content when ready)
-        wait_for_http_endpoint(arcadedb, "/api/v1/ready", 2480, 204)
+        wait_until_ready(arcadedb)
 
         # Create the database via HTTP API
         host = arcadedb.get_container_host_ip()

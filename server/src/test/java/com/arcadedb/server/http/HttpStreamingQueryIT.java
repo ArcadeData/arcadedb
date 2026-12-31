@@ -966,8 +966,9 @@ class HttpStreamingQueryIT {
 
     /**
      * The gate is scoped to the streaming encoding and must stay there. A read that was streamable before is
-     * still streamed, and the buffered encoding is untouched for everything the stream turns away - which is what
-     * makes the refusal a redirection to a working alternative rather than a loss of function.
+     * still streamed, and the buffered encoding of {@code POST /command} still runs what the stream turns away -
+     * which is what makes the refusal a redirection to a working alternative rather than a loss of function.
+     * {@code GET /query} answers from the database alone, so it refuses a backup in either encoding.
      */
     @Test
     void theGateChangesNothingForAReadOrForTheBufferedEncoding() throws Exception {
@@ -980,13 +981,17 @@ class HttpStreamingQueryIT {
           .as("every row plus the trailer")
           .isEqualTo(ROW_COUNT + 1);
 
-      // The buffered encoding is not gated: BACKUP DATABASE over 'Accept: application/json' still runs, so the
-      // fix narrows no capability, it only refuses the encoding that cannot carry the statement soundly.
-      final HttpResponse<String> bufferedBackup = send(getRequest("BACKUP DATABASE", "application/json"));
+      // The buffered encoding is not gated: BACKUP DATABASE over 'Accept: application/json' still runs with POST.
+      final HttpResponse<String> bufferedBackup = send(postRequest("BACKUP DATABASE", "command", "application/json"));
       assertThat(bufferedBackup.statusCode())
           .as("the buffered encoding must keep accepting the statement the stream refuses, answered %s",
               bufferedBackup.body())
           .isEqualTo(200);
+
+      final HttpResponse<String> getBackup = send(getRequest("BACKUP DATABASE", "application/json"));
+      assertThat(getBackup.statusCode())
+          .as("GET /query answers from the database alone, answered %s", getBackup.body())
+          .isEqualTo(400);
     }
 
     private int countTouched() throws Exception {

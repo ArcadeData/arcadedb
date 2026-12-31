@@ -36,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Regression test for issue #8209: the MongoDB tests used to start the plugin on, and connect to, the production default
  * port 27017, so anything already listening there failed the module or answered the tests' connections. This test holds
- * 27017 itself (when it is free) before the server starts, and checks the plugin still comes up on an OS-assigned port
+ * 27017 itself (when it is free) before the server starts, and checks the plugin still comes up on a free port
  * that the tests can reach, while the production default stays 27017.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
@@ -64,11 +64,12 @@ public class Issue8209MongoEphemeralPortIT extends BaseMongoServerTest {
   }
 
   @Test
-  void pluginStartsOnAnEphemeralPortWhileTheDefaultIsTaken() {
+  void pluginStartsOnAFreePortWhileTheDefaultIsTaken() {
     assertThat(getServer(0).isStarted()).isTrue();
 
     final int port = getServerMongoPort();
-    assertThat(port).isGreaterThan(0).isNotEqualTo(DEFAULT_PORT);
+    // Below the ephemeral range, where another program could share the port and answer (issue #16324)
+    assertThat(port).isBetween(FREE_PORT_RANGE_FIRST, FREE_PORT_RANGE_LAST).isNotEqualTo(DEFAULT_PORT);
 
     try (final MongoClient client = new MongoClient(new ServerAddress("localhost", port),
         MongoCredential.createPlainCredential("root", getDatabaseName(), DEFAULT_PASSWORD_FOR_TESTS.toCharArray()),

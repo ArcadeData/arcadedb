@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.temporal;
 
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.time.temporal.IsoFields;
 import java.time.temporal.WeekFields;
 import java.util.Map;
@@ -39,7 +40,7 @@ public class CypherDate implements CypherTemporalValue {
   }
 
   public static CypherDate now() {
-    return new CypherDate(LocalDate.now());
+    return new CypherDate(LocalDate.now(ZoneOffset.UTC));
   }
 
   public static CypherDate parse(final String str) {

@@ -24,11 +24,13 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * A TimeSeries sealed store as it was LISTED at a point in time {@code t0}: its path, and the identity of the file that
@@ -83,12 +85,24 @@ public record ListedSealedStore(File file, BasicFileAttributes identity) {
    * Call it in the frame that fixes t0.
    */
   public static List<ListedSealedStore> listOrNull(final File databaseDirectory) {
+    return listOrNull(databaseDirectory, Set.of());
+  }
+
+  /**
+   * As {@link #listOrNull(File)}, leaving out the files at {@code leftOut}: the sealed files of dropped types that are still on disk
+   * (issue #14339, {@code LocalSchema.getPublishedDropPaths()}). The schema a backup or a snapshot carries does not name them, so
+   * archived they would be orphans where they are restored.
+   *
+   * @param leftOut absolute, normalized paths
+   */
+  public static List<ListedSealedStore> listOrNull(final File databaseDirectory, final Set<Path> leftOut) {
     final File[] files = TimeSeriesSealedStore.listSealedFilesOrNull(databaseDirectory);
     if (files == null)
       return null;
     final List<ListedSealedStore> listed = new ArrayList<>(files.length);
     for (final File file : files)
-      listed.add(capture(file));
+      if (leftOut.isEmpty() || !leftOut.contains(file.toPath().toAbsolutePath().normalize()))
+        listed.add(capture(file));
     return List.copyOf(listed);
   }
 

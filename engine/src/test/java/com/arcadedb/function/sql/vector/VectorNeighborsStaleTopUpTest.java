@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.sparsevector.LSMSparseVectorIndex;
 import com.arcadedb.index.sparsevector.RidScore;
@@ -38,8 +39,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -416,13 +419,15 @@ class VectorNeighborsStaleTopUpTest {
 
       final AtomicBoolean stop = new AtomicBoolean();
       final AtomicLong probes = new AtomicLong();
-      final AtomicLong shortAnswers = new AtomicLong();
+      // The row count of every short answer, so a failure says how short it was
+      final List<Integer> shortAnswers = new ArrayList<>();
       final AtomicReference<Throwable> readerError = new AtomicReference<>();
       final Thread reader = new Thread(() -> {
         try {
           while (!stop.get()) {
-            if (sparsePids("Live", 3, 2, null).size() < 6)
-              shortAnswers.incrementAndGet();
+            final int rows = sparsePids("Live", 3, 2, null).size();
+            if (rows < 6)
+              shortAnswers.add(rows);
             probes.incrementAndGet();
           }
         } catch (final Throwable t) {
@@ -453,7 +458,83 @@ class VectorNeighborsStaleTopUpTest {
 
       assertThat(readerError.get()).isNull();
       assertThat(probes.get()).isPositive();
-      assertThat(shortAnswers.get()).as("grouped probes answering fewer than 3 full groups out of " + probes.get()).isZero();
+      assertThat(shortAnswers).as("rows of the grouped probes answering fewer than 3 full groups out of " + probes.get()).isEmpty();
+    }
+
+    /**
+     * Issue #15727, the race of the smoke test above made deterministic: the emit of each of the first passes is overlapped by
+     * commits that replace the whole corpus, so none of its candidates is still the record the search ranked. After three such
+     * passes the next budget was past the cap, and the loop answered what it had, nothing, without searching again.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = { "vector.neighbors", "vector.sparseNeighbors" })
+    void commitsOverlappingSeveralPassesNeverShortenTheGroupedAnswer(final String function) {
+      final int count = 400;
+      final int rounds = 5;
+      database.command("sql", "CREATE DOCUMENT TYPE Churn BUCKETS 1");
+      database.command("sql", "CREATE PROPERTY Churn.pid INTEGER");
+      database.command("sql", "CREATE PROPERTY Churn.grp INTEGER");
+      database.command("sql", "CREATE PROPERTY Churn.vector ARRAY_OF_FLOATS");
+      database.command("sql", "CREATE PROPERTY Churn.tokens ARRAY_OF_INTEGERS");
+      database.command("sql", "CREATE PROPERTY Churn.weights ARRAY_OF_FLOATS");
+      database.command("sql", "CREATE INDEX ON Churn (vector) LSM_VECTOR METADATA { \"dimensions\": 2, \"similarity\": \"EUCLIDEAN\" }");
+      database.command("sql",
+          "CREATE INDEX ON Churn (tokens, weights) LSM_SPARSE_VECTOR METADATA { dimensions: 16, rescoreOversample: 0 }");
+      insertChurn(0, count);
+
+      final Thread searcher = Thread.currentThread();
+      final AtomicReference<Throwable> writerError = new AtomicReference<>();
+      final AtomicInteger overlapped = new AtomicInteger();
+      final AtomicBoolean ranking = new AtomicBoolean();
+      // A pass reads a record for its group key while the search ranks it, then again at the emit: the first read of the emit
+      // is where the commits land, once per pass
+      final BeforeRecordReadListener listener = rid -> {
+        if (Thread.currentThread() != searcher)
+          return true;
+        if (StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
+            .walk(frames -> frames.anyMatch(f -> f.getDeclaringClass() == SQLFunctionVectorAbstract.GroupKeyMemo.class))) {
+          ranking.set(true);
+          return true;
+        }
+        if (ranking.getAndSet(false) && overlapped.get() < rounds) {
+          final int from = overlapped.incrementAndGet() * count;
+          final Thread writer = new Thread(() -> {
+            database.transaction(() -> database.command("sql", "DELETE FROM Churn").close());
+            insertChurn(from, count);
+          });
+          writer.setUncaughtExceptionHandler((t, e) -> writerError.set(e));
+          writer.start();
+          try {
+            writer.join();
+          } catch (final InterruptedException e) {
+            throw new IllegalStateException(e);
+          }
+        }
+        return true;
+      };
+      final String query = function.equals("vector.neighbors") ?
+          "`vector.neighbors`('Churn[vector]', [0.0, 0.0], 3" :
+          "`vector.sparseNeighbors`('Churn[tokens,weights]', [0], [1.0], 3";
+      final List<Integer> pids = new ArrayList<>();
+      database.getSchema().getType("Churn").getEvents().registerListener(listener);
+      try (final ResultSet rs = database.query("sql",
+          "SELECT pid FROM (SELECT expand(" + query + ", { groupBy: 'grp', groupSize: 2 })))")) {
+        rs.forEachRemaining(r -> pids.add(r.getProperty("pid")));
+      } finally {
+        database.getSchema().getType("Churn").getEvents().unregisterListener(listener);
+      }
+
+      assertThat(writerError.get()).isNull();
+      assertThat(overlapped.get()).as("passes overlapped by the commits").isEqualTo(rounds);
+      assertThat(pids).hasSize(6).allMatch(pid -> pid >= rounds * count);
+    }
+
+    private void insertChurn(final int from, final int count) {
+      database.transaction(() -> {
+        for (int i = from; i < from + count; i++)
+          database.newDocument("Churn").set("pid", i, "grp", i % 5, "vector", new float[] { i, 0f }, "tokens", new int[] { 0 },
+              "weights", new float[] { 1.0f }).save();
+      });
     }
 
     /** The RIDs of the {@code count} nearest records, ordered by pid. */
@@ -512,7 +593,7 @@ class VectorNeighborsStaleTopUpTest {
     private record Step(int rows, int... stale) {
     }
 
-    /** Replays the steps in order and records the budgets each pass was asked for. */
+    /** Replays the steps in order, the last one for as long as it is asked, and records the budgets each pass was asked for. */
     private static class ScriptedPass implements SQLFunctionVectorAbstract.GroupedSearchPass {
       private final Step[]      steps;
       final         List<int[]> asked = new ArrayList<>();
@@ -523,7 +604,7 @@ class VectorNeighborsStaleTopUpTest {
 
       @Override
       public ArrayList<Object> run(final int fetchGroups, final int fetchGroupSize, final Set<RID> staleRids) {
-        final Step step = steps[asked.size()];
+        final Step step = steps[Math.min(asked.size(), steps.length - 1)];
         asked.add(new int[] { fetchGroups, fetchGroupSize });
         for (final int position : step.stale())
           staleRids.add(new RID(1, position));
@@ -556,19 +637,31 @@ class VectorNeighborsStaleTopUpTest {
     }
 
     @Test
-    void aPassThatDoesNotGrowAndMeetsNoNewStaleCandidateStopsOnTheFresherAnswer() {
-      final ScriptedPass pass = new ScriptedPass(new Step(4, 0, 1), new Step(4, 0, 1));
+    void aPassThatDoesNotGrowAndMeetsNoNewStaleCandidateStopsOnTheFresherAnswerWithoutWidening() {
+      final ScriptedPass pass = new ScriptedPass(new Step(4, 0, 1));
       final List<Object> answer = SQLFunctionVectorAbstract.searchGroupedWithStaleTopUp(3, 2, 100_000, pass);
-      assertThat(answer).hasSize(4).allMatch(row -> row.toString().startsWith("pass2-"));
-      assertThat(pass.asked).hasSize(2);
+      assertThat(answer).hasSize(4).allMatch(row -> row.toString().startsWith("pass" + pass.asked.size() + "-"));
+      assertThat(pass.asked).hasSize(2 + SQLFunctionVectorAbstract.MAX_GROUPED_EXTRA_PASSES);
+      assertThat(pass.asked.getLast()).containsExactly(5, 4);
     }
 
     @Test
-    void aPassThatShrinksAndMeetsNoNewStaleCandidateStopsOnTheLargerEarlierAnswer() {
+    void passesThatShrinkAndMeetNoNewStaleCandidateStopOnTheLargerEarlierAnswer() {
       final ScriptedPass pass = new ScriptedPass(new Step(4, 0, 1), new Step(3, 0, 1));
       final List<Object> answer = SQLFunctionVectorAbstract.searchGroupedWithStaleTopUp(3, 2, 100_000, pass);
       assertThat(answer).hasSize(4).allMatch(row -> row.toString().startsWith("pass1-"));
-      assertThat(pass.asked).hasSize(2);
+      assertThat(pass.asked).hasSize(2 + SQLFunctionVectorAbstract.MAX_GROUPED_EXTRA_PASSES);
+    }
+
+    /**
+     * Issue #15727: an insert takes the RID a delete freed, so commits that keep replacing the same records make every pass
+     * meet the same stale RIDs. That is a race like any other, and the pass no commit overlaps answers in full.
+     */
+    @Test
+    void theSameStaleRidsMetAgainAreSearchedAgain() {
+      final ScriptedPass pass = new ScriptedPass(new Step(0, 0, 1), new Step(0, 0, 1), new Step(0, 0, 1), new Step(6));
+      assertThat(SQLFunctionVectorAbstract.searchGroupedWithStaleTopUp(3, 2, 100_000, pass)).hasSize(6);
+      assertThat(pass.asked).containsExactly(new int[] { 3, 2 }, new int[] { 5, 4 }, new int[] { 5, 4 }, new int[] { 5, 4 });
     }
 
     /**
@@ -587,7 +680,7 @@ class VectorNeighborsStaleTopUpTest {
     /** A shrinking pass that met new stale candidates widens again too, and the larger answer wins if nothing better comes. */
     @Test
     void aShrinkingPassThatMeetsNewStaleCandidatesWidensAgainAndKeepsTheLargerAnswer() {
-      final ScriptedPass pass = new ScriptedPass(new Step(4, 0, 1), new Step(3, 2), new Step(3, 2));
+      final ScriptedPass pass = new ScriptedPass(new Step(4, 0, 1), new Step(3, 2), new Step(3));
       final List<Object> answer = SQLFunctionVectorAbstract.searchGroupedWithStaleTopUp(3, 2, 100_000, pass);
       assertThat(answer).hasSize(4).allMatch(row -> row.toString().startsWith("pass1-"));
       assertThat(pass.asked).containsExactly(new int[] { 3, 2 }, new int[] { 5, 4 }, new int[] { 10, 8 });
@@ -595,11 +688,12 @@ class VectorNeighborsStaleTopUpTest {
 
     /**
      * Issue #10002: a writer that keeps deleting what the searches rank hands every pass stale candidates no earlier pass met,
-     * and never a full answer. The loop keeps widening, doubling once a pass stops growing, and the candidate budget is what
-     * ends it - after a number of passes that grows with the log of the budget, not with the budget.
+     * and never a full answer. The loop keeps widening, doubling once a pass stops growing, up to the candidate budget, which
+     * takes a number of passes that grows with the log of the budget. There it searches again a bounded number of times, and
+     * never asks for more than the budget (issue #15727).
      */
     @Test
-    void anEndlessStreamOfFreshStaleCandidatesStopsAtTheBudget() {
+    void anEndlessStreamOfFreshStaleCandidatesStopsAfterABoundedNumberOfPassesAtTheBudget() {
       final ScriptedPass pass = new ScriptedPass() {
         @Override
         public ArrayList<Object> run(final int fetchGroups, final int fetchGroupSize, final Set<RID> staleRids) {
@@ -614,24 +708,52 @@ class VectorNeighborsStaleTopUpTest {
         }
       };
       // (3,2) grows from nothing and widens by 3 to (6,5); from there no pass grows, so each doubles: (12,10) costs 600, the
-      // next, (24,20), would cost 2,400 > 1,000
+      // next, (24,20), would cost 2,400 > 1,000 and is scaled down to (15,13), which costs 975
       List<Object> answer = SQLFunctionVectorAbstract.searchGroupedWithStaleTopUp(3, 2, 1_000, pass);
       assertThat(answer).hasSize(4);
-      assertThat(pass.asked).containsExactly(new int[] { 3, 2 }, new int[] { 6, 5 }, new int[] { 12, 10 });
+      assertThat(pass.asked).startsWith(new int[] { 3, 2 }, new int[] { 6, 5 }, new int[] { 12, 10 }, new int[] { 15, 13 });
+      assertThat(pass.asked).hasSize(3 + SQLFunctionVectorAbstract.MAX_GROUPED_EXTRA_PASSES);
+      assertThat(pass.asked).allMatch(asked -> SQLFunctionVectorAbstract.groupedFetchBudget(asked[0], asked[1]) <= 1_000);
 
       // Against the default budget the race costs a handful of passes, not one per stale candidate
       pass.asked.clear();
       answer = SQLFunctionVectorAbstract.searchGroupedWithStaleTopUp(5, 3, 100_000, pass);
       assertThat(answer).hasSize(4);
-      assertThat(pass.asked.size()).isLessThanOrEqualTo(8);
+      assertThat(pass.asked.size()).isLessThanOrEqualTo(8 + SQLFunctionVectorAbstract.MAX_GROUPED_EXTRA_PASSES);
+    }
+
+    /**
+     * Issue #15727: the budgets of a race as seen on 2,000 records in 5 groups. The third pass meets so many stale candidates
+     * that widening by their number is past the cap, and the short answer it left used to be returned as it was.
+     */
+    @Test
+    void aRaceThatOutgrowsTheBudgetIsSearchedAgainWithinIt() {
+      final ScriptedPass pass = new ScriptedPass(new Step(0, positions(0, 6)), new Step(0, positions(6, 40)),
+          new Step(1, positions(46, 240)), new Step(6));
+      assertThat(SQLFunctionVectorAbstract.searchGroupedWithStaleTopUp(3, 2, 100_000, pass)).hasSize(6);
+      assertThat(pass.asked).hasSize(4);
+      final int[] last = pass.asked.getLast();
+      assertThat(SQLFunctionVectorAbstract.groupedFetchBudget(last[0], last[1])).isLessThanOrEqualTo(100_000);
+    }
+
+    /** At the cap the budget cannot grow, but a pass that meets other stale candidates than the last one is still racing. */
+    @Test
+    void aRaceAtTheBudgetIsSearchedAgainWithTheSameBudget() {
+      final ScriptedPass pass = new ScriptedPass(new Step(4, 0), new Step(4, 1), new Step(4, 0), new Step(6));
+      assertThat(SQLFunctionVectorAbstract.searchGroupedWithStaleTopUp(3, 2, 30, pass)).hasSize(6);
+      assertThat(pass.asked).containsExactly(new int[] { 3, 2 }, new int[] { 3, 2 }, new int[] { 3, 2 }, new int[] { 3, 2 });
+    }
+
+    private static int[] positions(final int from, final int count) {
+      return IntStream.range(from, from + count).toArray();
     }
 
     @Test
     void aWiderBudgetPastTheCapIsNeverAsked() {
-      // groups=3, groupSize=2 costs 30 candidates; widening by 1 would cost 4 * 3 * 5 = 60, past a cap of 50.
-      final ScriptedPass pass = new ScriptedPass(new Step(4, 0));
+      // groups=3, groupSize=2 costs 30 candidates; widening by 1 would cost 4 * 3 * 5 = 60, past a cap of 50: (3,3) fits it.
+      final ScriptedPass pass = new ScriptedPass(new Step(4, 0), new Step(4));
       assertThat(SQLFunctionVectorAbstract.searchGroupedWithStaleTopUp(3, 2, 50, pass)).hasSize(4);
-      assertThat(pass.asked).hasSize(1);
+      assertThat(pass.asked).containsExactly(new int[] { 3, 2 }, new int[] { 3, 3 });
     }
   }
 }

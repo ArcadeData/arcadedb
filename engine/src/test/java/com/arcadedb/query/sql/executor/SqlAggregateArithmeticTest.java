@@ -475,4 +475,77 @@ class SqlAggregateArithmeticTest extends TestHelper {
       return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
     }
   }
+
+  // ---- an aggregate outside an aggregation (INSERT or UPDATE SET value) answered only its per-row step, so median(), percentile(),
+  // variance(), stddev() and concat() stored null
+
+  // Regression: #15024
+  @Test
+  void anAggregateInAWriteStoresTheValueSelectWithoutFromAnswers() {
+    createWriteTarget();
+    assertThat(insertedValue("median([1, 2, 3])")).isEqualTo(2.0);
+    assertThat(insertedValue("percentile([1, 2, 3], 0.5)")).isEqualTo(2.0);
+    // the SAMPLE variance and standard deviation of 1, 2, 3: sum((x - 2)^2) / (n - 1) = 2 / 2
+    assertThat(insertedValue("variance([1, 2, 3])")).isEqualTo(1.0);
+    assertThat(insertedValue("stddev([1, 2, 3])")).isEqualTo(1.0);
+    assertThat(insertedValue("concat('a')")).isEqualTo("a");
+
+    // the five above stored null; the others already stored their value and must keep storing the same one
+    for (final String function : List.of("median([1, 2, 3])", "percentile([1, 2, 3], 0.5, 1.0)", "variance([1, 2, 3])",
+        "stddev([1, 2, 3])", "concat('a')", "sum(5)", "sum(1, 2)", "count(*)", "avg([1, 2, 3])", "min([3, 1])", "max(3, 1)",
+        "mode([1, 1, 2])", "list(1)")) {
+      final Object selected = selectedValue(function);
+      assertThat(selected).as("SELECT " + function).isNotNull();
+      assertThat(insertedValue(function)).as("INSERT " + function).isEqualTo(selected);
+    }
+  }
+
+  // Regression: #15024
+  @Test
+  void anAggregateInAnUpdateStoresItsValue() {
+    createWriteTarget();
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO D SET id = 1").close();
+      database.command("sql", "UPDATE D SET w = median([4, 5, 6])").close();
+    });
+    try (final ResultSet rs = database.query("sql", "SELECT w FROM D WHERE id = 1")) {
+      assertThat(rs.next().<Object>getProperty("w")).isEqualTo(5.0);
+    }
+  }
+
+  // Regression: #15024
+  @Test
+  void anAggregateOutsideAnAggregationInAReadAnswersItsValue() {
+    createWriteTarget();
+    database.transaction(() -> database.command("sql", "INSERT INTO D SET id = 1").close());
+
+    // the same evaluation path, reached by a per-row LET and by a condition, answered null as well
+    try (final ResultSet rs = database.query("sql", "SELECT $m AS m FROM D LET $m = median([1, 2, 3])")) {
+      assertThat(rs.next().<Object>getProperty("m")).isEqualTo(2.0);
+    }
+    try (final ResultSet rs = database.query("sql", "SELECT id FROM D WHERE percentile([1, 2, 3], 0.5) = 2")) {
+      assertThat(rs.hasNext()).isTrue();
+      assertThat(rs.next().<Integer>getProperty("id")).isEqualTo(1);
+    }
+  }
+
+  private void createWriteTarget() {
+    database.transaction(() -> database.command("sql", "CREATE DOCUMENT TYPE D"));
+  }
+
+  private Object selectedValue(final String function) {
+    try (final ResultSet rs = database.query("sql", "SELECT " + function + " AS v")) {
+      return rs.next().getProperty("v");
+    }
+  }
+
+  private Object insertedValue(final String function) {
+    final Object[] stored = new Object[1];
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("sql", "INSERT INTO D SET v = " + function)) {
+        stored[0] = rs.next().getProperty("v");
+      }
+    });
+    return stored[0];
+  }
 }

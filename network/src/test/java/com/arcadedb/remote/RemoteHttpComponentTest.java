@@ -1039,10 +1039,27 @@ class RemoteHttpComponentTest {
     assertThat(component.getUrl("command")).isEqualTo("http://localhost:2480/api/v1/command");
   }
 
+  // Regression for issue #13330: the node that holds a remote transaction is the route of every request of it, whatever the strategy
+
   @Test
-  void roundRobinStrategyIgnoresStickyServer() {
+  void roundRobinStrategyUrlUsesTheTransactionServer() {
     component.setConnectionStrategy(RemoteHttpComponent.CONNECTION_STRATEGY.ROUND_ROBIN);
     component.setStickyTransactionServer(new Pair<>("leader-host", 2480));
+
+    assertThat(component.getUrl("command")).isEqualTo("http://leader-host:2480/api/v1/command");
+    assertThat(component.getRoutedServer()).isEqualTo(new Pair<>("leader-host", 2480));
+    assertThat(component.getWebSocketUrl()).isEqualTo("ws://leader-host:2480/ws");
+  }
+
+  @Test
+  void roundRobinStrategyUrlUsesCurrentServerOutsideATransaction() {
+    component.setConnectionStrategy(RemoteHttpComponent.CONNECTION_STRATEGY.ROUND_ROBIN);
+
+    assertThat(component.getUrl("command")).isEqualTo("http://localhost:2480/api/v1/command");
+    assertThat(component.getWebSocketUrl()).isEqualTo("ws://localhost:2480/ws");
+
+    component.setStickyTransactionServer(new Pair<>("leader-host", 2480));
+    component.setStickyTransactionServer(null);
 
     assertThat(component.getUrl("command")).isEqualTo("http://localhost:2480/api/v1/command");
   }

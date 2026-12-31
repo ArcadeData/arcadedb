@@ -21,6 +21,7 @@ package com.arcadedb.schema;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.grammar.SQLParser;
 import com.arcadedb.query.sql.parser.Identifier;
@@ -65,7 +66,7 @@ public final class MaterializedViewSources {
    * @throws CommandSQLParsingException if the query does not parse
    */
   static MaterializedViewSources of(final Database database, final String query) {
-    final ParseTree tree = new SQLAntlrParser(database).parseWithTree(query).tree();
+    final ParseTree tree = StatementLengthLimit.allowing(query, () -> new SQLAntlrParser(database).parseWithTree(query)).tree();
     final Collector collector = new Collector();
     collector.collect(tree);
     return new MaterializedViewSources(List.copyOf(collector.typeNames), collector.untrackable);
@@ -79,7 +80,7 @@ public final class MaterializedViewSources {
    * @throws CommandSQLParsingException if the query does not parse
    */
   public static Set<String> everyTypeNamedBy(final Database database, final String query) {
-    final ParseTree tree = new SQLAntlrParser(database).parseWithTree(query).tree();
+    final ParseTree tree = StatementLengthLimit.allowing(query, () -> new SQLAntlrParser(database).parseWithTree(query)).tree();
     final Collector collector = new Collector();
     collector.collect(tree);
     if (collector.untrackable != null)
