@@ -41,6 +41,7 @@ import org.locationtech.spatial4j.shape.Circle;
 import org.locationtech.spatial4j.shape.Point;
 import org.locationtech.spatial4j.shape.Rectangle;
 import org.locationtech.spatial4j.shape.Shape;
+import org.locationtech.spatial4j.shape.ShapeCollection;
 import org.locationtech.spatial4j.shape.SpatialRelation;
 import org.locationtech.spatial4j.shape.jts.JtsGeometry;
 import org.locationtech.spatial4j.shape.jts.JtsShapeFactory;
@@ -61,6 +62,9 @@ public class GeoUtils {
   static final JtsSpatialContext        SPATIAL_CONTEXT = new JtsSpatialContext(FACTORY);
   /** Mean Earth radius of the haversine formula {@code geo.distance()} answers with, in kilometres. */
   public static final double EARTH_RADIUS_KM = 6371.0;
+
+  // Spatial4j's readers are thread-safe. Declared after FACTORY and SPATIAL_CONTEXT, which it is built from
+  private static final BoundedWKTReader SHAPE_READER = new BoundedWKTReader(SPATIAL_CONTEXT, FACTORY);
 
   // WKTReader/WKTWriter are not thread-safe; use ThreadLocal to avoid per-call allocation
   private static final ThreadLocal<WKTReader> WKT_READER = ThreadLocal.withInitial(WKTReader::new);
@@ -156,14 +160,31 @@ public class GeoUtils {
     final String wkt = value.toString().trim();
     if (wkt.isEmpty())
       return null;
+    final Shape shape;
     try {
-      return SPATIAL_CONTEXT.getFormats().getReader(ShapeIO.WKT).read(wkt);
+      shape = SHAPE_READER.parse(wkt);
     } catch (final Exception e) {
+      // raised inside a BUFFER, which Spatial4j reports as the cause of its own exception
+      if (e.getCause() instanceof GeometryTooComplexException tooComplex)
+        throw tooComplex;
       final Shape wrapped = splitAtAntimeridian(wkt);
       if (wrapped != null)
         return wrapped;
       throw new IllegalArgumentException("Cannot parse geometry from: " + wkt + " (" + e.getMessage() + ")", e);
     }
+    GeometryComplexity.check(shape);
+    return shape;
+  }
+
+  /**
+   * The relation of {@code a} to {@code b}, as {@link Shape#relate(Shape)} answers it, for a pair of shapes within the
+   * limits of {@link GeometryComplexity}.
+   *
+   * @throws IllegalArgumentException if the two shapes are too complex to compare
+   */
+  public static SpatialRelation relate(final Shape a, final Shape b) {
+    GeometryComplexity.checkPair(a, b);
+    return a.relate(b);
   }
 
   /**
@@ -186,6 +207,8 @@ public class GeoUtils {
         || envelope.getMaxY() > 90 || envelope.getMinX() < -540 || envelope.getMaxX() > 540)
       return null;
 
+    // the cut below works on every point where the segments of the geometry meet
+    GeometryComplexity.check(geometry);
     try {
       final GeometryFactory factory = geometry.getFactory();
       final List<Geometry> parts = new ArrayList<>(3);
@@ -193,9 +216,13 @@ public class GeoUtils {
         // the part that lands inside [-180, 180] once moved by 'shift'
         addPartInStrip(geometry, factory.toGeometry(new Envelope(-180 - shift, 180 - shift, -90, 90)),
             AffineTransformation.translationInstance(shift, 0), factory, parts);
+      // the parts are laid on each other by the union, so they are counted together
+      GeometryComplexity.check(factory.createGeometryCollection(parts.toArray(new Geometry[0])));
       // the union of a list takes geometries of every dimension, Geometry.union refuses a collection
       final Geometry result = parts.isEmpty() ? null : UnaryUnionOp.union(parts);
       return result == null ? null : SPATIAL_CONTEXT.getShapeFactory().makeShapeFromGeometry(result);
+    } catch (final GeometryTooComplexException e) {
+      throw e;
     } catch (final RuntimeException e) {
       // an invalid shape (a self-intersecting polygon) fails in the overlay: not a geometry, like any other unreadable one
       LogManager.instance().log(GeoUtils.class, Level.FINE, "Cannot split the geometry '%s' at the antimeridian: %s", wkt,
@@ -250,7 +277,7 @@ public class GeoUtils {
    * holding that very shape (issue #12271).
    */
   public static boolean contains(final Shape a, final Shape b) {
-    final SpatialRelation relation = a.relate(b);
+    final SpatialRelation relation = relate(a, b);
     if (relation == SpatialRelation.CONTAINS)
       return true;
     return relation == SpatialRelation.WITHIN ? sameSet(a, b) : equalShapes(relation, a, b);
@@ -261,7 +288,7 @@ public class GeoUtils {
    * relation {@code geo.within} and the {@code isWithin()} method answer.
    */
   public static boolean within(final Shape a, final Shape b) {
-    final SpatialRelation relation = a.relate(b);
+    final SpatialRelation relation = relate(a, b);
     if (relation == SpatialRelation.WITHIN)
       return true;
     return relation == SpatialRelation.CONTAINS ? sameSet(a, b) : equalShapes(relation, a, b);
@@ -320,12 +347,12 @@ public class GeoUtils {
       return Math.max(0.0, distanceDegrees(a, circle.getCenter()) - circle.getRadius());
     if (a instanceof Point p1 && b instanceof Point p2)
       return haversineDegrees(p1.getX(), p1.getY(), p2.getX(), p2.getY());
-    if (a.relate(b).intersects())
+    if (relate(a, b).intersects())
       return 0.0;
 
-    final JtsShapeFactory shapeFactory = SPATIAL_CONTEXT.getShapeFactory();
-    final Geometry ga = shapeFactory.getGeometryFrom(a);
-    final Geometry gb = shapeFactory.getGeometryFrom(b);
+    // a GEOMETRYCOLLECTION of mixed members is a ShapeCollection, which getGeometryFrom refuses (issue #15440)
+    final Geometry ga = shapeToJts(a, true);
+    final Geometry gb = shapeToJts(b, true);
     double min = Double.MAX_VALUE;
     for (int shift = -360; shift <= 360; shift += 360) {
       final Geometry moved = shift == 0 ? gb : AffineTransformation.translationInstance(shift, 0).transform(gb);
@@ -381,26 +408,18 @@ public class GeoUtils {
    * Parse a WKT string or Shape into a JTS Geometry for advanced operations (buffer, envelope, etc.).
    * Returns null if the value is null.
    * <p>
-   * When the input is a {@link JtsGeometry}, the underlying JTS geometry is returned directly to
-   * avoid lossy WKT round-trips. A {@link Rectangle}, and Spatial4j's {@code ENVELOPE} text (which the JTS WKT reader
-   * does not understand), are converted by {@link #rectangleToJts}.
+   * A {@link Shape} is converted as it is by {@link #shapeToJts}, with no WKT round-trip. A WKT text is read by the JTS
+   * reader, but for Spatial4j's {@code ENVELOPE} text (which the JTS WKT reader does not understand), converted by
+   * {@link #rectangleToJts}, also as a member of a GEOMETRYCOLLECTION.
    * </p>
    */
   public static Geometry parseJtsGeometry(final Object value) {
     if (value == null)
       return null;
-    // Fast path: JtsGeometry wraps the JTS Geometry directly — no WKT round-trip needed
-    if (value instanceof JtsGeometry jtsShape)
-      return jtsShape.getGeom();
-    // A Rectangle (bounding box shape) is converted as it is: written as WKT it would be ENVELOPE, which JTS cannot read
-    if (value instanceof Rectangle rect)
-      return rectangleToJts(rect);
-    final String wkt;
     if (value instanceof Shape shape)
-      wkt = toWKT(shape);
-    else
-      wkt = value.toString().trim();
-    if (wkt == null || wkt.isEmpty())
+      return shapeToJts(shape, false);
+    final String wkt = value.toString().trim();
+    if (wkt.isEmpty())
       return null;
     // Spatial4j's ENVELOPE (minX, maxX, maxY, minY), which JTS cannot read: read as the Rectangle it is
     if (wkt.startsWith("ENVELOPE")) {
@@ -409,8 +428,64 @@ public class GeoUtils {
       throw new IllegalArgumentException("Invalid ENVELOPE WKT: " + wkt);
     }
     try {
+      final Geometry geometry = WKT_READER.get().read(wkt);
+      GeometryComplexity.check(geometry);
+      return geometry;
+    } catch (final ParseException e) {
+      // an ENVELOPE member of a GEOMETRYCOLLECTION, which only Spatial4j reads: converted as the collection it is
+      final Shape shape = parseShapeOrNull(wkt);
+      if (shape instanceof ShapeCollection<?>)
+        return shapeToJts(shape, false);
+      throw new IllegalArgumentException("Cannot parse JTS geometry from WKT: " + wkt, e);
+    }
+  }
+
+  private static Shape parseShapeOrNull(final String wkt) {
+    try {
+      return parseGeometry(wkt);
+    } catch (final GeometryTooComplexException e) {
+      throw e;
+    } catch (final IllegalArgumentException e) {
+      return null;
+    }
+  }
+
+  /**
+   * The JTS geometry of a Spatial4j shape, converted as it is: a {@link JtsGeometry} is the geometry it wraps, a
+   * {@link Point} the JTS point of its coordinates, a {@link Rectangle} goes through {@link #rectangleToJts}, and a
+   * {@link ShapeCollection} (what Spatial4j makes of a GEOMETRYCOLLECTION of mixed members) is the GEOMETRYCOLLECTION of
+   * its members, each converted the same way. Written as WKT, a rectangle is {@code ENVELOPE}, which the JTS reader cannot
+   * read, so a collection holding an axis-aligned box was refused (issue #15440); and the Spatial4j WKT writer keeps 6
+   * decimals, so a point read back from it had moved.
+   * <p>
+   * Any other shape (a circle, a buffered line) has no exact JTS form: with {@code approximate} it is the polygon
+   * {@link JtsShapeFactory#getGeometryFrom} approximates it with, which throws for a shape it has none for; without, it is
+   * read back from its WKT, which the JTS reader refuses.
+   */
+  static Geometry shapeToJts(final Shape shape, final boolean approximate) {
+    if (shape instanceof JtsGeometry jtsShape)
+      return jtsShape.getGeom();
+    if (shape instanceof Rectangle rect)
+      return rectangleToJts(rect);
+    if (shape instanceof Point point)
+      return point.isEmpty() ?
+          SPATIAL_CONTEXT.getGeometryFactory().createPoint() :
+          SPATIAL_CONTEXT.getShapeFactory().getGeometryFrom(point);
+    if (shape instanceof ShapeCollection<?> collection) {
+      final Geometry[] members = new Geometry[collection.size()];
+      for (int i = 0; i < members.length; i++)
+        members[i] = shapeToJts(collection.get(i), approximate);
+      return SPATIAL_CONTEXT.getGeometryFactory().createGeometryCollection(members);
+    }
+    if (approximate)
+      return SPATIAL_CONTEXT.getShapeFactory().getGeometryFrom(shape);
+    return readJts(toWKT(shape));
+  }
+
+  private static Geometry readJts(final String wkt) {
+    try {
       return WKT_READER.get().read(wkt);
-    } catch (ParseException e) {
+    } catch (final ParseException e) {
       throw new IllegalArgumentException("Cannot parse JTS geometry from WKT: " + wkt, e);
     }
   }

@@ -26,6 +26,7 @@ import com.arcadedb.server.grpc.BackupInfo;
 import com.arcadedb.server.grpc.ImportProgress;
 import com.arcadedb.server.grpc.RestoreProgress;
 import com.arcadedb.utility.FileUtils;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -38,6 +39,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -231,6 +233,11 @@ class Issue7308RemoteGrpcServerRestoreImportIT extends BaseGrpcClientServerTest 
     assertThatThrownBy(() -> client.restoreDatabase(target, "file://" + archive.toAbsolutePath(), progress -> {
       throw new IllegalStateException("callback blew up");
     })).isInstanceOf(IllegalStateException.class).hasMessage("callback blew up");
+
+    // Abandoning the stream stops the reporting, not the restore, which runs to its end on the server. Left running, it is still
+    // creating its temporary database while this test is torn down and the next one starts (#16068). The target is registered last.
+    Awaitility.await("the abandoned restore ends on the server").atMost(60, TimeUnit.SECONDS)
+        .until(() -> getServer(0).existsDatabase(target));
   }
 
   /** The progress callback is optional: a caller that only wants the outcome passes null. */

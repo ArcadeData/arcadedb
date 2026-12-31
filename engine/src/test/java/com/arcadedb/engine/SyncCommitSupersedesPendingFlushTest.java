@@ -480,6 +480,88 @@ class SyncCommitSupersedesPendingFlushTest {
     }
   }
 
+  // Regression: #16081
+  /**
+   * The flush thread holds the page in the batch it is writing, out of reach of the detach, when the same instance is
+   * written synchronously and the file is forced (a compaction does that before it publishes its files). Written again by
+   * the flush thread, the page left the file modified after the fsync that was to make it durable.
+   */
+  @Test
+  @Timeout(value = 2, unit = TimeUnit.MINUTES)
+  void theSameInstanceInFlightIsNotWrittenAgainAfterTheSynchronousWrite() throws Exception {
+    try (final DatabaseInternal db = (DatabaseInternal) new DatabaseFactory(DATABASE_PATH).create()) {
+      try {
+        final PageManager pageManager = db.getPageManager();
+        final PaginatedComponent bucket = (PaginatedComponent) db.getSchema().createDocumentType("Item").getBuckets(false)
+            .getFirst();
+        final PaginatedComponent other = (PaginatedComponent) db.getSchema().createDocumentType("Other").getBuckets(false)
+            .getFirst();
+        assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(db)).isTrue();
+
+        final PageId pageId = new PageId(db, bucket.getFileId(), bucket.getTotalPages());
+        final CountDownLatch held = new CountDownLatch(1);
+        PageManager.setPageWriteFaultInjector(id -> {
+          if (isFlushThread() && pageId.equals(id)) {
+            held.countDown();
+            awaitQuietly(release, 3_600);
+          }
+        });
+
+        final MutablePage page = new MutablePage(pageId, bucket.getPageSize());
+        final int markerOffset = page.getMaxContentSize() - Integer.BYTES;
+        page.writeInt(markerOffset, 1);
+        pageManager.updatePageVersion(page, true);
+        // The last page of the batch tells when the flush thread is past the first one
+        final MutablePage last = new MutablePage(new PageId(db, other.getFileId(), other.getTotalPages()), other.getPageSize());
+        pageManager.updatePageVersion(last, true);
+        pageManager.writePages(List.of(page, last), true);
+        assertThat(held.await(30, TimeUnit.SECONDS)).as("the flush thread must be held on the page").isTrue();
+
+        // Still filled after it was queued, as a compaction does
+        page.writeInt(markerOffset, 2);
+        pageManager.writePages(List.of(page), false);
+
+        final PaginatedComponentFile file = (PaginatedComponentFile) db.getFileManager().getFile(bucket.getFileId());
+        assertThat(db.getFileManager().syncFile(bucket.getFileId())).isTrue();
+        assertThat(file.isModifiedSinceLastSync()).isFalse();
+
+        release.countDown();
+        assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(db)).isTrue();
+        assertThat(pageManager.getPendingVersionOfPage(last.getPageId())).as("the flush thread is past the page").isEqualTo(-1);
+
+        assertThat(file.isModifiedSinceLastSync()).as("the flush thread must not write the page again after the fsync").isFalse();
+        assertThat(markerInTheFile(file, pageId, markerOffset)).isEqualTo(2);
+
+        // Changed and published again, the same instance is written again: synchronously, then asynchronously
+        page.writeInt(markerOffset, 3);
+        pageManager.writePages(List.of(page), false);
+        assertThat(markerInTheFile(file, pageId, markerOffset)).as("second synchronous write").isEqualTo(3);
+
+        // Marked by hand from here on: the writes above found no pending copy, so they left no mark to clear
+        page.markWrittenSynchronously();
+        page.writeInt(markerOffset, 4);
+        pageManager.writePages(List.of(page), true);
+        assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(db)).isTrue();
+        assertThat(markerInTheFile(file, pageId, markerOffset)).as("asynchronous write after it").isEqualTo(4);
+
+        page.markWrittenSynchronously();
+        page.writeInt(markerOffset, 5);
+        pageManager.overwritePage(page);
+        assertThat(markerInTheFile(file, pageId, markerOffset)).as("overwrite after it").isEqualTo(5);
+      } finally {
+        // Before the close, which waits for the held flush thread
+        release.countDown();
+      }
+    }
+  }
+
+  private static int markerInTheFile(final PaginatedComponentFile file, final PageId pageId, final int markerOffset)
+      throws IOException {
+    final CachedPage read = new CachedPage(PageManager.INSTANCE, pageId, file.getPageSize());
+    file.read(read);
+    return read.useAsImmutable().readInt(markerOffset);
+  }
+
   /** The application's sequence of the issue: async flush turned off right after {@code create()}, then the schema. */
   private static Map<String, Integer> declareSchemaSynchronously(final Database db) {
     db.setAsyncFlush(false);

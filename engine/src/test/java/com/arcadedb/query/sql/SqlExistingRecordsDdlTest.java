@@ -28,8 +28,10 @@ import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -457,7 +459,8 @@ class SqlExistingRecordsDdlTest {
     /** A value a scan and an index read alike is still accepted: a narrower number, a number that fits, an epoch under DATETIME. */
     @Test
     void storedValuesOfACompatibleClassAreAccepted() {
-      final String[][] cases = { { "LONG", "5" }, { "DOUBLE", "5" }, { "DECIMAL", "5.5" }, { "INTEGER", "5.0" },
+      final String[][] cases = { { "LONG", "5" }, { "DOUBLE", "5" }, { "FLOAT", "5" }, { "DECIMAL", "5" }, { "INTEGER", "5.0" },
+          { "DOUBLE", "5.5" },
           { "DATETIME", "1700000000000" }, { "DATE", "date('2024-01-02', 'yyyy-MM-dd')" }, { "BOOLEAN", "true" },
           { "STRING", "'5'" } };
       for (int i = 0; i < cases.length; i++) {
@@ -466,6 +469,140 @@ class SqlExistingRecordsDdlTest {
         insert(typeName, "n = " + cases[i][1]);
         database.command("sql", "CREATE PROPERTY " + typeName + ".n " + cases[i][0]);
         assertThat(hasProperty(typeName, "n")).as(cases[i][0] + " over " + cases[i][1]).isTrue();
+      }
+    }
+
+    /** A record holding {@code value} as {@code n} in a new vertex type, written through the API to keep the class of the value. */
+    private void storeUndeclared(final String typeName, final Object value) {
+      database.command("sql", "CREATE VERTEX TYPE " + typeName);
+      database.transaction(() -> database.newVertex(typeName).set("id", 1).set("n", value).save());
+    }
+
+    private long matches(final String language, final String query, final Object value) {
+      try (final ResultSet rs = database.query(language, query, Map.of("v", value))) {
+        return rs.stream().count();
+      }
+    }
+
+    // Regression: #15826
+    @Test
+    void createPropertyOverANumberAnIndexComparesUnlikeAScanIsRefused() {
+      final Object[][] cases = { { Type.DECIMAL, 0.1f }, { Type.DECIMAL, 0.3d }, { Type.DOUBLE, 0.1f }, { Type.DOUBLE, new BigDecimal("0.3") },
+          { Type.FLOAT, 0.1d }, { Type.FLOAT, new BigDecimal("0.1") }, { Type.DOUBLE, 9007199254740993L }, { Type.DOUBLE, 1L << 60 },
+          { Type.DOUBLE, Long.MAX_VALUE }, { Type.FLOAT, 16777217 } };
+      for (int i = 0; i < cases.length; i++) {
+        final String typeName = "R" + i;
+        final Object stored = cases[i][1];
+        storeUndeclared(typeName, stored);
+        final String declaration = "CREATE PROPERTY " + typeName + ".n " + cases[i][0];
+        assertThatThrownBy(() -> database.command("sql", declaration)).as(declaration + " over " + stored)
+            .isInstanceOf(ValidationException.class).hasMessageContaining("Cannot create property '" + typeName + ".n'")
+            .hasMessageContaining("a stored value is a " + stored.getClass().getSimpleName())
+            .hasMessageContaining("convert('" + cases[i][0] + "')");
+        assertThat(hasProperty(typeName, "n")).isFalse();
+      }
+    }
+
+    // Regression: #15826
+    @Test
+    void createPropertyOverANumberOfTheDeclaredTypeOrAnIntegerItHoldsIsAccepted() {
+      final Object[][] cases = { { Type.DECIMAL, new BigDecimal("0.3") }, { Type.DECIMAL, 5 }, { Type.DECIMAL, 9007199254740993L },
+          { Type.DOUBLE, 0.3d }, { Type.DOUBLE, 5L }, { Type.DOUBLE, -9007199254740992L }, { Type.DOUBLE, (short) 5 }, { Type.FLOAT, 0.1f },
+          { Type.FLOAT, (byte) 5 }, { Type.FLOAT, 16777216 }, { Type.FLOAT, 16777218 } };
+      for (int i = 0; i < cases.length; i++) {
+        final String typeName = "K" + i;
+        final Object stored = cases[i][1];
+        storeUndeclared(typeName, stored);
+        database.command("sql", "CREATE PROPERTY " + typeName + ".n " + cases[i][0]);
+        database.command("sql", "CREATE INDEX ON " + typeName + " (n) NOTUNIQUE");
+        assertThat(matches("sql", "SELECT FROM " + typeName + " WHERE n = :v", stored)).as(cases[i][0] + " over " + stored).isEqualTo(1);
+      }
+    }
+
+    /** The command the refusal suggests rewrites the stored value, and the index then answers as a scan does. */
+    // Regression: #15826
+    @Test
+    void onceConvertedAnIndexOverStoredFloatsAndDoublesAgreesWithAScan() {
+      final Object[][] cases = { { 0.1f, "0.1", (double) 0.1f }, { 0.3d, "0.3", new BigDecimal("0.30000000000000001") } };
+      for (int i = 0; i < cases.length; i++) {
+        final String typeName = "C" + i;
+        final Object bound = cases[i][2];
+        storeUndeclared(typeName, cases[i][0]);
+        assertThatThrownBy(() -> database.command("sql", "CREATE PROPERTY " + typeName + ".n DECIMAL")).isInstanceOf(
+            ValidationException.class);
+
+        database.transaction(() -> database.command("sql", "UPDATE " + typeName + " SET n = n.convert('DECIMAL')").close());
+        try (final ResultSet rs = database.query("sql", "SELECT n FROM " + typeName)) {
+          assertThat(rs.next().<Object>getProperty("n")).isEqualTo(new BigDecimal((String) cases[i][1]));
+        }
+        database.command("sql", "CREATE PROPERTY " + typeName + ".n DECIMAL");
+
+        final String[][] queries = { { "sql", "SELECT FROM " + typeName + " WHERE n = :v" },
+            { "sql", "SELECT FROM " + typeName + " WHERE n >= :v" }, { "sql", "SELECT FROM " + typeName + " WHERE n < :v" },
+            { "opencypher", "MATCH (x:" + typeName + ") WHERE x.n = $v RETURN x" },
+            { "opencypher", "MATCH (x:" + typeName + " {n: $v}) RETURN x" },
+            { "opencypher", "UNWIND [$v] AS b MATCH (x:" + typeName + ") WHERE x.n = b RETURN x" } };
+        final long[] scanned = new long[queries.length];
+        for (int q = 0; q < queries.length; q++)
+          scanned[q] = matches(queries[q][0], queries[q][1], bound);
+        database.command("sql", "CREATE INDEX ON " + typeName + " (n) NOTUNIQUE");
+        for (int q = 0; q < queries.length; q++)
+          assertThat(matches(queries[q][0], queries[q][1], bound)).as(queries[q][1] + " with " + bound).isEqualTo(scanned[q]);
+        // the value itself is found
+        assertThat(matches("sql", queries[0][1], new BigDecimal((String) cases[i][1]))).isEqualTo(1);
+      }
+    }
+
+    /** A database that already declares DECIMAL over a stored DOUBLE is repaired by the same command, its index included. */
+    // Regression: #15826
+    @Test
+    void convertingUnderADeclarationAlreadyInPlaceRepairsTheIndexedValue() {
+      storeUndeclared("T", 0.3d);
+      // declared through the API, which does not scan the stored records
+      database.getSchema().getType("T").createProperty("n", Type.DECIMAL);
+      database.command("sql", "CREATE INDEX ON T (n) NOTUNIQUE");
+
+      database.transaction(() -> database.command("sql", "UPDATE T SET n = n.convert('DECIMAL')").close());
+
+      try (final ResultSet rs = database.query("sql", "SELECT n FROM T")) {
+        assertThat(rs.next().<Object>getProperty("n")).isEqualTo(new BigDecimal("0.3"));
+      }
+      assertThat(matches("sql", "SELECT FROM T WHERE n = :v", new BigDecimal("0.3"))).isEqualTo(1);
+      assertThat(matches("sql", "SELECT FROM T WHERE n = :v", 0.3d)).isEqualTo(1);
+      // an exact decimal equals only itself once the value is one, with the index as without it
+      assertThat(matches("sql", "SELECT FROM T WHERE n = :v", new BigDecimal("0.30000000000000001"))).isZero();
+    }
+
+    // Regression: #15826
+    @Test
+    void renamingOrLinkingADecimalOverAStoredDoubleIsRefused() {
+      storeUndeclared("T", 0.3d);
+      database.command("sql", "CREATE PROPERTY T.a DECIMAL");
+      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY T.a NAME n")).isInstanceOf(ValidationException.class)
+          .hasMessageContaining("Cannot rename property 'T.a' to 'n'").hasMessageContaining("Double");
+      assertThat(hasProperty("T", "n")).isFalse();
+
+      database.command("sql", "CREATE VERTEX TYPE S");
+      database.command("sql", "CREATE PROPERTY S.n DECIMAL");
+      assertThatThrownBy(() -> database.command("sql", "ALTER TYPE T SUPERTYPE +S")).isInstanceOf(ValidationException.class)
+          .hasMessageContaining("Double").hasMessageContaining("convert('DECIMAL')");
+      assertThat(database.getSchema().getType("T").getSuperTypes()).isEmpty();
+    }
+
+    /** ALTER PROPERTY does not re-check the declared type, and still holds such a value to the bound it declares. */
+    // Regression: #15826
+    @Test
+    void alterPropertyBoundsOverStoredNumbersOfAnotherClassAreUnchanged() {
+      final Object[][] cases = { { Type.DECIMAL, 50.5d }, { Type.DOUBLE, 9007199254740993L } };
+      for (int i = 0; i < cases.length; i++) {
+        final String typeName = "B" + i;
+        storeUndeclared(typeName, cases[i][1]);
+        // declared through the API, which does not scan the stored records
+        database.getSchema().getType(typeName).createProperty("n", (Type) cases[i][0]);
+        database.command("sql", "ALTER PROPERTY " + typeName + ".n MIN 1");
+        assertThat(database.getSchema().getType(typeName).getProperty("n").getMin()).isEqualTo("1");
+        assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY " + typeName + ".n MAX 10")).isInstanceOf(
+            ValidationException.class).hasMessageContaining("MAX 10").hasMessageNotContaining("convert(");
       }
     }
 

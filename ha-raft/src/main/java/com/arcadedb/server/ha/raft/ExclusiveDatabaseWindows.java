@@ -142,7 +142,7 @@ final class ExclusiveDatabaseWindows {
    *
    * @return {@code true} when nothing was left in flight, {@code false} when the wait gave up
    */
-  private boolean awaitReservationsApplied(final String databaseName, final long drainTimeoutMs) {
+  boolean awaitReservationsApplied(final String databaseName, final long drainTimeoutMs) {
     final long deadline = System.currentTimeMillis() + drainTimeoutMs;
     long pauseMs = 2L;
     int live;

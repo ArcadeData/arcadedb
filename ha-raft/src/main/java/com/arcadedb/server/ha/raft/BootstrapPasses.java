@@ -135,13 +135,13 @@ final class BootstrapPasses {
       return;
     sm.baselines.ensureBootstrapBaselinesLoaded();
     for (final String dbName : dbNames) {
-      if (dbName == null || ArcadeDBServer.isReservedDatabaseName(dbName) || sm.baselines.bootstrapBaselines.containsKey(dbName))
+      if (dbName == null || ArcadeDBServer.isReservedDatabaseName(dbName) || sm.baselines.hasBaselineOfThisLog(dbName))
         continue;
       bootstrapPassesPending.put(dbName, pending);
       // No lock spans the two maps, and none is needed: the apply thread records the baseline BEFORE it removes the
       // hold, and each ConcurrentHashMap operation is a happens-before edge. So either the apply's remove comes after
       // this put and clears it, or it came before - in which case the baseline it recorded earlier is visible here.
-      if (sm.baselines.bootstrapBaselines.containsKey(dbName))
+      if (sm.baselines.hasBaselineOfThisLog(dbName))
         bootstrapPassesPending.remove(dbName, pending);
     }
   }
@@ -165,7 +165,7 @@ final class BootstrapPasses {
       final PendingBootstrapPass pending = entry.getValue();
       if (passId != null && !passId.equals(pending.passId()))
         continue;
-      if (!committedNames.contains(dbName) || sm.baselines.bootstrapBaselines.containsKey(dbName))
+      if (!committedNames.contains(dbName) || sm.baselines.hasBaselineOfThisLog(dbName))
         bootstrapPassesPending.remove(dbName, pending);
     }
   }

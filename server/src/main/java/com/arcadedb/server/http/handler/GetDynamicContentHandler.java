@@ -187,6 +187,11 @@ public class GetDynamicContentHandler extends AbstractServerHttpHandler {
   }
 
   @Override
+  protected boolean isOriginAccepted(final HttpServerExchange exchange) {
+    return isPageRequest(exchange) || super.isOriginAccepted(exchange);
+  }
+
+  @Override
   public boolean isRequireAuthentication() {
     return false;
   }

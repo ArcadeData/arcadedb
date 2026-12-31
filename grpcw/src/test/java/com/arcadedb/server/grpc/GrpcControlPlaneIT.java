@@ -207,6 +207,21 @@ public class GrpcControlPlaneIT extends BaseGrpcServerTest {
           .hasMessageContaining("INVALID_ARGUMENT");
     }
 
+    /** Issue #15541: as over HTTP, a setting no database reads is not stored in the database's configuration. */
+    @Test
+    void setDatabaseSettingRefusesASettingOfAnotherScope() {
+      for (final GlobalConfiguration setting : new GlobalConfiguration[] { GlobalConfiguration.NETWORK_SSL_KEYSTORE_PASSWORD,
+          GlobalConfiguration.SERVER_NAME, GlobalConfiguration.PROFILE }) {
+        assertThatThrownBy(() -> adminStub.setDatabaseSetting(SetDatabaseSettingRequest.newBuilder().setCredentials(root())
+            .setDatabase(getDatabaseName()).setKey(setting.getKey()).setValue("value15541").build()))
+            .isInstanceOf(StatusRuntimeException.class)
+            .hasMessageContaining("INVALID_ARGUMENT")
+            .hasMessageContaining("cannot be set per database");
+
+        assertThat(getServer(0).getDatabaseForOperator(getDatabaseName()).getConfiguration().hasValue(setting.getKey())).isFalse();
+      }
+    }
+
     // -------------------------------------------------------------------------------------------
     // Security
     // -------------------------------------------------------------------------------------------

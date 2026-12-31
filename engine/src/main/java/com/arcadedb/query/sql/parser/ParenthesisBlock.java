@@ -38,6 +38,11 @@ public class ParenthesisBlock extends BooleanExpression {
     return subElement != null && subElement.isCheapAndInfallible();
   }
 
+  @Override
+  public boolean keepsNoReferenceToTheRow() {
+    return subElement != null && subElement.keepsNoReferenceToTheRow();
+  }
+
   public BooleanExpression getSubElement() {
     return subElement;
   }

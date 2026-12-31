@@ -28,6 +28,7 @@ import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.google.protobuf.Message;
+import io.grpc.Attributes;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.ServerCall;
@@ -56,6 +57,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -91,6 +93,7 @@ class GrpcAuthInterceptorTest {
 
     // Setup method descriptor to return a method name
     when(mockCall.getMethodDescriptor()).thenReturn(mockMethodDescriptor);
+    when(mockCall.getAttributes()).thenReturn(Attributes.EMPTY);
     when(mockMethodDescriptor.getFullMethodName()).thenReturn("com.arcadedb.grpc.TestService/TestMethod");
   }
 
@@ -163,6 +166,30 @@ class GrpcAuthInterceptorTest {
 
     // Handler's startCall should be invoked (call proceeds)
     verify(mockHandler).startCall(any(), any());
+    verify(mockCall, never()).close(any(), any());
+  }
+
+  // Regression for #14600: the scheme of the authorization header is case-insensitive (RFC 9110 11.1). "bearer <token>" fell
+  // through to the user and password headers and the call was closed as "Authentication required"
+  @Test
+  void aBearerTokenIsAcceptedWhateverTheCaseOfTheScheme() {
+    final ServerSecurityUser user = TestServerHelper.securityUser("testuser");
+    mockSecurity.returns("getUsers", Collections.singleton("testuser"));
+    mockSecurity.on("getUser", args -> "testuser".equals(args[0]) ? user : null);
+    final GrpcAuthInterceptor interceptorWithSession = new GrpcAuthInterceptor(mockSecurity, sessionManager, sessionResolver);
+    when(mockMethodDescriptor.getFullMethodName()).thenReturn("com.arcadedb.grpc.ArcadeDbService/Query");
+
+    int accepted = 0;
+    for (final String scheme : new String[] { "bearer", "BEARER", "bEaReR" }) {
+      final Metadata headers = new Metadata();
+      headers.put(Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER),
+          scheme + " " + sessionManager.createSession(user).getToken());
+      headers.put(Metadata.Key.of("x-arcade-database", Metadata.ASCII_STRING_MARSHALLER), "testdb");
+
+      interceptorWithSession.interceptCall(mockCall, headers, mockHandler);
+
+      verify(mockHandler, times(++accepted)).startCall(any(), any());
+    }
     verify(mockCall, never()).close(any(), any());
   }
 
@@ -275,6 +302,7 @@ class GrpcAuthInterceptorTest {
 
       final MethodDescriptor<Object, Object> method = mock(MethodDescriptor.class);
       when(call.getMethodDescriptor()).thenReturn(method);
+      when(call.getAttributes()).thenReturn(Attributes.EMPTY);
       when(method.getFullMethodName()).thenReturn("com.arcadedb.grpc.ArcadeDbService/ExecuteQuery");
 
       // Security is enabled: at least one principal is configured.
@@ -462,6 +490,7 @@ class GrpcAuthInterceptorTest {
       methodDescriptor = mock(MethodDescriptor.class);
       downstream = mock(ServerCall.Listener.class);
       when(call.getMethodDescriptor()).thenReturn(methodDescriptor);
+      when(call.getAttributes()).thenReturn(Attributes.EMPTY);
       when(handler.startCall(any(), any())).thenReturn(downstream);
 
       // The logger stays at the default INFO: what is asserted is what an operator sees without turning anything on

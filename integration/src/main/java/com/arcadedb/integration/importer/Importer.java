@@ -21,6 +21,8 @@ package com.arcadedb.integration.importer;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.security.LocalSourceAccess;
+import com.arcadedb.utility.UrlRedaction;
+import com.univocity.parsers.common.TextParsingException;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -227,7 +229,7 @@ public class Importer extends AbstractImporter {
    */
   private String importFailureMessage(final Exception e) {
     final String where = loadingUrl != null ? loadingUrl : source != null ? source.toString() : settings.url;
-    return "Error on parsing source '" + where + "': " + causeChain(e);
+    return "Error on parsing source '" + UrlRedaction.redact(where) + "': " + UrlRedaction.redact(causeChain(e));
   }
 
   /**
@@ -246,15 +248,62 @@ public class Importer extends AbstractImporter {
 
     final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
     visited.add(e);
-    for (Throwable current = e.getCause(); current != null && visited.add(current); current = current.getCause())
+    for (Throwable current = reportableCause(e); current != null && visited.add(current); current = reportableCause(current))
       buffer.append(" -> ").append(describe(current));
 
     return buffer.toString();
   }
 
+  /**
+   * The cause of {@code e} worth reporting. Only the overflow of a buffer of the parser is left out, because
+   * {@link #describeParsingFailure} says what it means: the parser wraps a failure of the input (a read timeout, a truncated
+   * stream) in a {@link TextParsingException} too, and there the cause is the only part that tells what went wrong.
+   */
+  private static Throwable reportableCause(final Throwable e) {
+    return isParserLimitExceeded(e) ? null : e.getCause();
+  }
+
+  /** The CSV/TSV parser has fixed-size buffers for the characters of a value and for the columns of a row, and fails by overflowing one. */
+  private static boolean isParserLimitExceeded(final Throwable e) {
+    return e instanceof TextParsingException && e.getCause() instanceof ArrayIndexOutOfBoundsException;
+  }
+
   /** A throwable's message, or its simple class name when it has none - a link in the chain is never blank. */
   private static String describe(final Throwable e) {
+    if (e instanceof TextParsingException parsing)
+      return describeParsingFailure(parsing);
     return e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+  }
+
+  /**
+   * What went wrong, the line of the source the parser stopped at and, for a value or a row over a limit of the parser, the setting
+   * that raises it.
+   */
+  private static String describeParsingFailure(final TextParsingException e) {
+    final String reason = parsingFailureReason(e);
+    final long line = e.getLineIndex() + 1;
+
+    if (!isParserLimitExceeded(e))
+      return line > 0 ? reason + " (near line " + line + " of the source)" : reason;
+
+    // THE TWO LIMITS FAIL WITH THE SAME EXCEPTION: ONLY THE WORDING OF THE LIBRARY (UNIVOCITY 2.9.1) TELLS THEM APART, AND
+    // CsvValueLongerThanTheLimitTest PINS BOTH
+    if (reason.contains("exceeds the maximum number of characters"))
+      return reason + " (line " + line + " of the source). A value longer than that is refused: raise the limit with -maxPropertySize "
+          + "(WITH maxPropertySize = <characters>)";
+
+    // THE COLUMN THAT DID NOT FIT IS ALREADY COUNTED. WHEN IT IS THE LAST ONE OF ITS ROW, SO IS THE LINE: HENCE "NEAR"
+    return "A row has more than " + (e.getColumnIndex() - 1) + " columns (near line " + line
+        + " of the source), the most the parser reads: raise the limit with -maxProperties (WITH maxProperties = <columns>)";
+  }
+
+  /**
+   * The first line of the message of a CSV/TSV parser failure. The rest of it, about 40 lines, is the dump of the parser's settings
+   * and the text it had read.
+   */
+  static String parsingFailureReason(final TextParsingException e) {
+    final String message = e.getMessage();
+    return message == null ? "the text cannot be parsed" : message.lines().findFirst().orElse("").trim();
   }
 
   protected void loadFromSource(final String url, AnalyzedEntity.EntityType entityType, final AnalyzedSchema analyzedSchema)
@@ -290,12 +339,14 @@ public class Importer extends AbstractImporter {
     // REFUSED HERE AND NOT ONLY IN THE FORMAT THAT USED TO ANSWER IT, SO THAT NO ANALYZER CAN TURN A FAILURE INTO A QUIET
     // "NOTHING TO DO" AGAIN: THE IMPORT ANSWERED OK WITH NOTHING READ (ISSUE #11309)
     if (sourceSchema == null)
-      throw new ImportException("Unable to determine the schema of the source '" + url + "'");
+      throw new ImportException("Unable to determine the schema of the source '" + UrlRedaction.redact(url) + "'");
 
     if (entityType == AnalyzedEntity.EntityType.DOCUMENT || entityType == AnalyzedEntity.EntityType.DATABASE)
       checkDocumentsCarryTheTypeIdProperty(sourceSchema.getSchema());
     if (entityType == AnalyzedEntity.EntityType.DOCUMENT)
       createDeferredTypeIdProperty();
+
+    sourceSchema.getContentImporter().checkSchema(sourceSchema.getSchema(), entityType, database, context);
 
     updateDatabaseSchema(sourceSchema.getSchema());
 
@@ -324,7 +375,8 @@ public class Importer extends AbstractImporter {
       // IS NOT REFUSED, BUT IT IS SAID: THE FORMAT THE SOURCE WAS READ AS IS WHAT TELLS AN EMPTY SOURCE FROM A MISREAD ONE
       // (ISSUE #11311)
       if (context.getCreatedTotal() == createdBefore)
-        context.addWarning("No record was created from the source '" + url + "', read as " + format.getFormat());
+        context.addWarning(
+            "No record was created from the source '" + UrlRedaction.redact(url) + "', read as " + format.getFormat());
     }
   }
 

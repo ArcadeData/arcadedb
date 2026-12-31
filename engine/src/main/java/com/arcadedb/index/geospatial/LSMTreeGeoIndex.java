@@ -25,6 +25,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.function.sql.geo.GeoUtils;
+import com.arcadedb.function.sql.geo.GeometryTooComplexException;
 import com.arcadedb.index.EmptyIndexCursor;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexBuildTestHooks;
@@ -290,6 +291,12 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     try {
       // the parser of the geo.* functions, so the index and a scan read a value as the same shape
       shape = GeoUtils.parseGeometry(wkt);
+    } catch (final GeometryTooComplexException e) {
+      // left as it is, so the caller of a refused write sees a mistake of its own and not a fault of the index
+      if (!skipInvalid)
+        throw e;
+      skipValue(rids, e);
+      return;
     } catch (final IllegalArgumentException e) {
       // A write the index cannot hold is refused: skipped, the record was missing from the index while every scan that
       // evaluated it failed, so the index answered where the scan threw (issue #10210). A build over existing records
@@ -297,14 +304,18 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
       if (!skipInvalid)
         throw new IndexException(
             "Geospatial index '" + getName() + "' cannot index " + Arrays.toString(rids) + ": " + e.getMessage(), e);
-      LogManager.instance().log(this, Level.WARNING, "Geospatial index '%s': skipping %s, invalid geometry: %s", getName(),
-          Arrays.toString(rids), e.getMessage());
+      skipValue(rids, e);
       return;
     }
     if (shape == null)
       return;
 
     indexShape(shape, tokens);
+  }
+
+  private void skipValue(final RID[] rids, final IllegalArgumentException e) {
+    LogManager.instance().log(this, Level.WARNING, "Geospatial index '%s': skipping %s, invalid geometry: %s", getName(),
+        Arrays.toString(rids), e.getMessage());
   }
 
   /**
@@ -346,6 +357,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     if (keys == null || keys.length == 0 || keys[0] == null)
       return new EmptyIndexCursor();
 
+    // throws for a search shape over the limit: answered with no rows, it would read as "nothing matches"
     final Shape searchShape = toShape(keys[0]);
     if (searchShape == null)
       return new EmptyIndexCursor();
@@ -385,6 +397,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
   public void remove(final Object[] keys) {
     if (keys == null || keys.length == 0 || keys[0] == null)
       return;
+    // throws for a value over the limit: with no cells to compute and no record named, nothing can be removed
     for (final String token : extractTokens(keys[0]))
       underlyingIndex.remove(new Object[] { token });
   }
@@ -393,8 +406,46 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
   public void remove(final Object[] keys, final Identifiable rid) {
     if (keys == null || keys.length == 0 || keys[0] == null)
       return;
-    for (final String token : extractTokens(keys[0]))
+    final List<String> tokens;
+    try {
+      tokens = extractTokens(keys[0]);
+    } catch (final GeometryTooComplexException e) {
+      // a value indexed before the limit, or skipped by a build: its cells cannot be computed again. In a BY ITEM, BY KEY
+      // or BY VALUE index the record has other members whose entries must stay, so its entries are left to REBUILD INDEX
+      if (!indexesMembers())
+        removeAllEntriesOf(rid);
+      return;
+    }
+    for (final String token : tokens)
       underlyingIndex.remove(new Object[] { token }, rid);
+  }
+
+  /** Whether a record is indexed under one key for each member of a collection ({@code BY ITEM}, {@code BY KEY}, {@code BY VALUE}). */
+  private boolean indexesMembers() {
+    for (final String property : getPropertyNames())
+      if (property.endsWith(" by item") || property.endsWith(" by key") || property.endsWith(" by value"))
+        return true;
+    return false;
+  }
+
+  /**
+   * Removes the entries of a record by walking the whole index, for a value whose cells cannot be computed. It costs a
+   * scan of the index for each such record, which only a value stored before the limit, or left out by a build, can be.
+   */
+  private void removeAllEntriesOf(final Identifiable rid) {
+    final List<Object[]> keys = new ArrayList<>();
+    final IndexCursor cursor = underlyingIndex.iterator(true);
+    try {
+      while (cursor.hasNext()) {
+        final Identifiable entry = cursor.next();
+        if (entry != null && entry.getIdentity().equals(rid.getIdentity()))
+          keys.add(cursor.getKeys().clone());
+      }
+    } finally {
+      cursor.close();
+    }
+    for (final Object[] key : keys)
+      underlyingIndex.remove(key, rid);
   }
 
   /**
@@ -765,6 +816,8 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
       return s;
     try {
       return GeoUtils.parseGeometry(obj);
+    } catch (final GeometryTooComplexException e) {
+      throw e;
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING,
           "Geospatial index: cannot parse shape '%s'", obj);

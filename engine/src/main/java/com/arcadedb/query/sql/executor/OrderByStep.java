@@ -235,8 +235,6 @@ public class OrderByStep extends AbstractExecutionStep implements RowCapAwareSte
     int consumed = 0;
     if (topKInParallel(context, timeoutBegin, maxResults))
       return;
-    // The heap lets rows go one at a time: each row it keeps is estimated, so a row that leaves gives back what it held
-    limit.estimateEachElement();
     // Each row's keys are extracted once, also for the rows the heap rejects: the keys decide the rejection (issue #12860)
     final List<OrderByItem> items = orderBy.getItems();
     final boolean charging = limit.isCharging();
@@ -347,7 +345,7 @@ public class OrderByStep extends AbstractExecutionStep implements RowCapAwareSte
                 return reused;
               final PartialTopK partial = new PartialTopK(types, pipeline.copyConditions(),
                   pipeline.projection() == null ? null : pipeline.projection().copy(), orderBy.copy(), workerContext, maxResults,
-                  OperationHeapLimit.of(workerContext, "ORDER BY").estimateEachElement());
+                  OperationHeapLimit.of(workerContext, "ORDER BY"));
               workerPartials.add(partial);
               return partial;
             }, (partial, row, position, ignored) -> partial.accept(row, roundPosition + position), onWait);

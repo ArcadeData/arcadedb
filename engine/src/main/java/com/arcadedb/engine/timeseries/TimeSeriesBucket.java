@@ -30,10 +30,12 @@ import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.schema.Type;
+import com.arcadedb.utility.FailPoints;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -302,11 +304,17 @@ public class TimeSeriesBucket extends PaginatedComponent implements PageApplyLis
     super.rename(newComponentName);
     try {
       final String directory = database.getDatabasePath() + File.separator;
+      // LISTED BEFORE IT MOVES, AS THE COMPONENT WAS (ISSUE #15775). NOTHING TO LIST FOR A SHARD THAT NEVER SEALED A BLOCK
+      final File sealedFile = new File(directory + oldComponentName + TimeSeriesSealedStore.FILE_EXTENSION);
+      if (sealedFile.exists())
+        database.getSchema().getEmbedded()
+            .journalFileRename(sealedFile.toPath(), Path.of(directory + newComponentName + TimeSeriesSealedStore.FILE_EXTENSION));
       final TimeSeriesSealedStore store = sealedStore;
       if (store != null)
         store.rename(directory + newComponentName);
       else
         TimeSeriesSealedStore.renameFile(directory + oldComponentName, directory + newComponentName);
+      FailPoints.hit(FailPoints.TYPE_RENAME_AFTER_FILE_MOVED);
     } catch (final IOException | RuntimeException e) {
       try {
         super.rename(oldComponentName);
@@ -610,6 +618,16 @@ public class TimeSeriesBucket extends PaginatedComponent implements PageApplyLis
    */
   public List<Object[]> scanRange(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final AggregationMetrics metrics) throws IOException {
+    return scanRange(fromTs, toTs, columnIndices, tagFilter, metrics, null);
+  }
+
+  /**
+   * Same as above, with every row it holds added to {@code account} as it is read.
+   *
+   * @param account may be {@code null}, which charges nothing and never ends the scan
+   */
+  List<Object[]> scanRange(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final List<Object[]> results = new ArrayList<>();
     final int dataPageCount = getDataPageCount();
 
@@ -621,6 +639,8 @@ public class TimeSeriesBucket extends PaginatedComponent implements PageApplyLis
       return results;
 
     for (int pageNum = 1; pageNum <= dataPageCount; pageNum++) {
+      if (account != null)
+        account.check();
       final BasePage page = database.getTransaction().getPage(new PageId(database, fileId, pageNum), pageSize);
 
       final int sampleCount = page.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
@@ -657,6 +677,8 @@ public class TimeSeriesBucket extends PaginatedComponent implements PageApplyLis
           continue;
 
         final Object[] sample = readRow(page, rowOffset, columnIndices);
+        if (account != null)
+          account.add(sample);
         results.add(sample);
         materialized++;
       }
@@ -689,6 +711,16 @@ public class TimeSeriesBucket extends PaginatedComponent implements PageApplyLis
    */
   public List<Object[]> scanRangeDescending(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final int limit, final AggregationMetrics metrics) throws IOException {
+    return scanRangeDescending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /**
+   * Same as above, with every row it holds added to {@code account} as it is read.
+   *
+   * @param account may be {@code null}, which charges nothing and never ends the scan
+   */
+  List<Object[]> scanRangeDescending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
     final int dataPageCount = getDataPageCount();
 
@@ -713,6 +745,8 @@ public class TimeSeriesBucket extends PaginatedComponent implements PageApplyLis
     int held = 0;
 
     for (int pageNum = dataPageCount; pageNum >= 1; pageNum--) {
+      if (account != null)
+        account.check();
       final BasePage page = database.getTransaction().getPage(new PageId(database, fileId, pageNum), pageSize);
 
       final int sampleCount = page.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
@@ -760,6 +794,9 @@ public class TimeSeriesBucket extends PaginatedComponent implements PageApplyLis
           continue;
 
         final Object[] materialized = readRow(page, rowOffset, columnIndices);
+        // Once the limit is reached a row takes the place of another one, and what is held stays the same
+        if (account != null && held < need)
+          account.add(materialized);
         if (metrics != null)
           metrics.addMaterializedRows(1);
 
@@ -804,6 +841,16 @@ public class TimeSeriesBucket extends PaginatedComponent implements PageApplyLis
    */
   public List<Object[]> scanRangeAscending(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final int limit, final AggregationMetrics metrics) throws IOException {
+    return scanRangeAscending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /**
+   * Same as above, with every row it holds added to {@code account} as it is read.
+   *
+   * @param account may be {@code null}, which charges nothing and never ends the scan
+   */
+  List<Object[]> scanRangeAscending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
     final int dataPageCount = getDataPageCount();
 
@@ -828,6 +875,8 @@ public class TimeSeriesBucket extends PaginatedComponent implements PageApplyLis
     int held = 0;
 
     for (int pageNum = 1; pageNum <= dataPageCount; pageNum++) {
+      if (account != null)
+        account.check();
       final BasePage page = database.getTransaction().getPage(new PageId(database, fileId, pageNum), pageSize);
 
       final int sampleCount = page.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
@@ -873,6 +922,9 @@ public class TimeSeriesBucket extends PaginatedComponent implements PageApplyLis
           continue;
 
         final Object[] materialized = readRow(page, rowOffset, columnIndices);
+        // Once the limit is reached a row takes the place of another one, and what is held stays the same
+        if (account != null && held < need)
+          account.add(materialized);
         if (metrics != null)
           metrics.addMaterializedRows(1);
 
@@ -1799,7 +1851,7 @@ public class TimeSeriesBucket extends PaginatedComponent implements PageApplyLis
     final List<String> problems = new ArrayList<>();
     final List<String> repairs = new ArrayList<>();
 
-    final long fileSize = file.getSize();
+    final long fileSize = file.getSizeBetweenAppends();
     if (fileSize % pageSize != 0)
       problems.add("the file is " + fileSize + " bytes, which is not a whole number of " + pageSize
           + "-byte pages: it was written at a different page size, or its tail was truncated");

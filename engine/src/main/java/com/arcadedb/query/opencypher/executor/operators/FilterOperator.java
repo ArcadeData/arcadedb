@@ -79,6 +79,10 @@ public class FilterOperator extends AbstractPhysicalOperator {
       }
       }
 
+    // Tested on each pair before the product makes a row of it: most pairs are thrown away
+    if (child instanceof CartesianProduct product)
+      return product.execute(context, nRecords, predicate);
+
     // Bounds this operator's row loop by the command deadline - see WorkGuard for why between-batches is
     // not enough (issue #6266).
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
