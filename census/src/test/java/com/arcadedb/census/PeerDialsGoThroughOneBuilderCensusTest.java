@@ -43,7 +43,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *       client driver connects to, a file to import) are listed, and must never carry the cluster token, which the rule below
  *       keeps true of them;</li>
  *   <li>every call that SETS a header - {@code HttpRequest.Builder.header/setHeader},
- *       {@code URLConnection.setRequestProperty/addRequestProperty} - naming one of the two cluster headers, in every module,
+ *       {@code URLConnection.setRequestProperty/addRequestProperty} - naming one of the cluster headers, in every module,
  *       outside the builder ({@link CallOperands}).</li>
  * </ul>
  * The source-text censuses it replaces matched five spellings line by line, so a call split after the dot passed them, and they
@@ -56,7 +56,8 @@ class PeerDialsGoThroughOneBuilderCensusTest {
   private static final String       BUILDER         = "server/PeerRequest";
   /** A request start outside the two modules that dial peers today: reaching it proves the census reads every module. */
   private static final String       REMOTE_DRIVER   = "remote/RemoteHttpComponent#";
-  private static final Set<String>  CLUSTER_HEADERS = Set.of("X-ArcadeDB-Cluster-Token", "X-ArcadeDB-Forwarded-User");
+  private static final Set<String>  CLUSTER_HEADERS = Set.of("X-ArcadeDB-Cluster-Token", "X-ArcadeDB-Forwarded-User",
+      "X-ArcadeDB-Forwarded-User-Encoded");
 
   /** What starts a request: owner to method names. */
   private static final Map<String, Set<String>> STARTS_A_REQUEST = Map.of(//
@@ -101,7 +102,8 @@ class PeerDialsGoThroughOneBuilderCensusTest {
       // issue #11619: the request starts of the modules that dial no peer, read since the census ranges over every module
       Map.entry("network/binary/SocketFactory#getAsStream", "the SSL key or trust store a client configuration names, a URL or a file"),//
       Map.entry("remote/RemoteHttpComponent#createRequestBuilder", "the server a client driver connects to, with the client's own credentials"),//
-      Map.entry("utility/SafeHttpFetcher#open", "the caller-supplied URL of a LOAD CSV, IMPORT DATABASE or restore, checked against SSRF")));
+      Map.entry("utility/SafeHttpFetcher#open", "the caller-supplied URL of a LOAD CSV, IMPORT DATABASE or restore, checked against SSRF"),//
+      Map.entry("utility/SafeHttpFetcher#parse", "the same URL, parsed for SafeHttpFetcher.open, which checks it before it connects")));
 
   @Test
   void noPeerDialStartsItsRequestOutsideTheBuilder() throws Exception {

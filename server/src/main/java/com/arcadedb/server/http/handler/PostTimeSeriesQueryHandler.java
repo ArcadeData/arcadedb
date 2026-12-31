@@ -21,6 +21,7 @@ package com.arcadedb.server.http.handler;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.timeseries.AggregationLimits;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.AggregationType;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
@@ -30,7 +31,9 @@ import com.arcadedb.engine.timeseries.TagFilter;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway.TypeResolution;
+import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.http.HttpServer;
@@ -140,15 +143,17 @@ public class PostTimeSeriesQueryHandler extends DatabaseAbstractHandler {
     // Check if aggregation is requested. isNull rather than has: an explicit "aggregation": null means the caller
     // stated no aggregation, the same reading the optional 'tags' and 'fields' members get, and the same one the
     // Grafana endpoint gives a target's own "aggregation": null.
-    if (!payload.isNull("aggregation"))
-      return executeAggregation(payload, engine, database.getName(), columns, typeName, fromTs, toTs, tagFilter);
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(database)) {
+      if (!payload.isNull("aggregation"))
+        return executeAggregation(payload, engine, database.getName(), columns, typeName, fromTs, toTs, tagFilter, bounds);
 
-    return executeRawQuery(payload, engine, database.getName(), columns, typeName, fromTs, toTs, tagFilter);
+      return executeRawQuery(payload, engine, database.getName(), columns, typeName, fromTs, toTs, tagFilter, bounds);
+    }
   }
 
   private ExecutionResponse executeRawQuery(final JSONObject payload, final TimeSeriesEngine engine,
       final String databaseName, final List<ColumnDefinition> columns, final String typeName, final long fromTs,
-      final long toTs, final TagFilter tagFilter) throws Exception {
+      final long toTs, final TagFilter tagFilter, final TimeSeriesReadBounds bounds) throws Exception {
 
     // Same cap and same semantics as the query/command endpoints: a non-positive value means unlimited.
     // requireIntLimit rather than payload.getInt: the latter narrows with Number.intValue(), so a limit an int
@@ -172,7 +177,10 @@ public class PostTimeSeriesQueryHandler extends DatabaseAbstractHandler {
     // The hard ceiling no caller can widen (issue #5719): a caller that states a huge 'limit', or an unlimited
     // one, is refused rather than served an arbitrarily large response.
     final int maxResultRows = getMaxResultRows();
-    final int ceiling = applyMaxResultRows(limit, maxResultRows);
+    // The resultSetLimit of the user's groups cuts the answer as it cuts the one of a SQL query: a tighter limit, not a refusal.
+    // -1 is no limit at all, 0 answers no row
+    final int rowLimit = bounds.tighterRowLimit(limit);
+    final int ceiling = rowLimit == 0 ? 0 : applyMaxResultRows(rowLimit, maxResultRows);
 
     // The bound on the FETCH (issue #7336). Everything this method has to decide - the row count, whether the
     // response was cut short, and whether the ceiling refuses it - is answered by the rows up to the ceiling
@@ -183,19 +191,19 @@ public class PostTimeSeriesQueryHandler extends DatabaseAbstractHandler {
     // A non-positive ceiling means the ceiling is disabled AND the caller asked for everything, which is the one
     // request that genuinely has no bound; Integer.MAX_VALUE is left alone rather than overflowed, and is
     // unlimited in practice because no List can hold more.
-    final int fetchLimit = ceiling <= 0 || ceiling == Integer.MAX_VALUE ? 0 : ceiling + 1;
+    final int fetchLimit = ceiling < 0 || ceiling == Integer.MAX_VALUE ? 0 : ceiling + 1;
 
     // What the read actually did, published to whatever the server's metrics subsystem feeds (issue #7717).
     // null - and therefore free - whenever metrics are off.
     final AggregationMetrics readMetrics = TimeSeriesReadMetrics.start();
     final List<Object[]> rows;
     try {
-      rows = engine.queryAscending(fromTs, toTs, columnIndices, tagFilter, fetchLimit, readMetrics);
+      rows = engine.queryAscending(fromTs, toTs, columnIndices, tagFilter, fetchLimit, readMetrics, bounds);
     } finally {
       TimeSeriesReadMetrics.publish(readMetrics, databaseName, typeName, TimeSeriesReadMetrics.SURFACE_TS_QUERY);
     }
 
-    if (ceiling != limit && rows.size() > ceiling)
+    if (ceiling != rowLimit && rows.size() > ceiling)
       throw resultSetTooLarge(maxResultRows);
 
     // Build column names for response
@@ -203,7 +211,7 @@ public class PostTimeSeriesQueryHandler extends DatabaseAbstractHandler {
 
     // Build rows array, applying limit
     final JSONArray rowsArray = new JSONArray();
-    final int count = limit > 0 ? Math.min(rows.size(), limit) : rows.size();
+    final int count = rowLimit >= 0 ? Math.min(rows.size(), rowLimit) : rows.size();
     for (int i = 0; i < count; i++) {
       final Object[] row = rows.get(i);
       final JSONArray rowArray = new JSONArray();
@@ -220,10 +228,10 @@ public class PostTimeSeriesQueryHandler extends DatabaseAbstractHandler {
     result.put("count", count);
     // A response cut by the limit must not look like a complete one (issue #5711).
     final boolean truncated = rows.size() > count;
-    result.put("limit", limit > 0 ? limit : -1);
+    result.put("limit", rowLimit);
     result.put("truncated", truncated);
 
-    if (truncated && !callerSuppliedLimit)
+    if (truncated && !callerSuppliedLimit && rowLimit == limit)
       // The caller stated no limit, so this truncation is the only one it did not ask for: an operator must be
       // able to find it in the log, exactly as on the query and command endpoints.
       // The message no longer states the total: the fetch now stops one row past the cap, so the only honest
@@ -239,7 +247,7 @@ public class PostTimeSeriesQueryHandler extends DatabaseAbstractHandler {
 
   private ExecutionResponse executeAggregation(final JSONObject payload, final TimeSeriesEngine engine,
       final String databaseName, final List<ColumnDefinition> columns, final String typeName, final long fromTs,
-      final long toTs, final TagFilter tagFilter) throws Exception {
+      final long toTs, final TagFilter tagFilter, final TimeSeriesReadBounds bounds) throws Exception {
 
     final long bucketInterval;
     final long bucketOffset;
@@ -265,7 +273,7 @@ public class PostTimeSeriesQueryHandler extends DatabaseAbstractHandler {
       final JSONArray requestsJson = TimeSeriesHandlerUtils.requireArray(aggJson, "requests", "aggregation.requests");
       // An empty array is not an aggregation of nothing: it used to answer a bucket per interval whose 'values'
       // array was empty, a shape no client has anything to do with (issue #7675).
-      TimeSeriesGateway.requireAggregationRequests(requestsJson.length(), "aggregation.requests");
+      TimeSeriesGateway.requireAggregationRequests(requestsJson.length(), columns, "aggregation.requests");
 
       for (int i = 0; i < requestsJson.length(); i++) {
         final String reqPath = "aggregation.requests[" + i + "]";
@@ -313,15 +321,19 @@ public class PostTimeSeriesQueryHandler extends DatabaseAbstractHandler {
     final AggregationMetrics readMetrics = TimeSeriesReadMetrics.start();
     final MultiColumnAggregationResult aggResult;
     try {
-      aggResult = engine.aggregateMulti(fromTs, toTs, requests, bucketInterval, bucketOffset, tagFilter, readMetrics, maxResultRows);
+      aggResult = engine.aggregateMulti(fromTs, toTs, requests, bucketInterval, bucketOffset, tagFilter, null, readMetrics,
+          new AggregationLimits(maxResultRows, bounds));
     } finally {
       TimeSeriesReadMetrics.publish(readMetrics, databaseName, typeName, TimeSeriesReadMetrics.SURFACE_TS_QUERY);
     }
 
-    final List<Long> timestamps = aggResult.getBucketTimestamps();
+    final List<Long> computed = aggResult.getBucketTimestamps();
 
-    if (maxResultRows > 0 && timestamps.size() > maxResultRows)
+    if (maxResultRows > 0 && computed.size() > maxResultRows)
       throw resultSetTooLarge(maxResultRows);
+
+    // Cut to what the groups of the user let one answer carry, once every bucket is complete
+    final List<Long> timestamps = TimeSeriesReadBounds.earliest(computed, bounds.getRowLimit());
 
     final JSONArray buckets = new JSONArray();
 
@@ -341,6 +353,7 @@ public class PostTimeSeriesQueryHandler extends DatabaseAbstractHandler {
     result.put("aggregations", aggNames);
     result.put("buckets", buckets);
     result.put("count", timestamps.size());
+    result.put("truncated", timestamps.size() < computed.size());
 
     return new ExecutionResponse(200, result.toString());
   }

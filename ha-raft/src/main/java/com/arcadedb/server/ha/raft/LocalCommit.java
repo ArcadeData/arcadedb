@@ -116,6 +116,14 @@ final class LocalCommit {
     return state.get() == State.CLAIMED;
   }
 
+  /**
+   * Whether this registration will publish no page any more (issue #15660): the apply thread has concluded the publication, or the
+   * committing thread withdrew the transaction and its entry, if the log accepted it, is applied from its WAL bytes.
+   */
+  boolean isSettled() {
+    return concluded.getCount() == 0L || state.get() == State.WITHDRAWN;
+  }
+
   void published() {
     concluded.countDown();
   }

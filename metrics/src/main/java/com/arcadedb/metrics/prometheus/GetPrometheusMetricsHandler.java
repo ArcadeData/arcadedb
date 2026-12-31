@@ -58,6 +58,11 @@ public class GetPrometheusMetricsHandler extends AbstractServerHttpHandler {
   public ExecutionResponse execute(HttpServerExchange exchange, ServerSecurityUser user, final JSONObject payload) {
     String response = registry.scrape();
 
+    // The server administrator, and everybody when the endpoint was opened with no authentication, gets the whole
+    // registry. Any other user gets the series of the databases and types it may access
+    if (isRequireAuthentication() && !(user != null && ServerSecurityUser.isServerAdministrator(user.getName())))
+      response = user == null ? "" : new PrometheusScrapeScope(httpServer.getServer(), user).apply(response);
+
     exchange.getResponseHeaders()
         .put(Headers.CONTENT_TYPE, MimeMappings.DEFAULT.getMimeType("txt"));
 

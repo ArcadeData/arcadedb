@@ -18,6 +18,7 @@
  */
 package com.arcadedb.graph.olap;
 
+import com.arcadedb.database.CallerUser;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.OrderedAfterCommitCallback;
@@ -293,6 +294,7 @@ class DeltaCollector
       frozen.updatedProperties.putAll(delta.updatedProperties);
       frozen.updatedEdges.putAll(delta.updatedEdges);
       frozen.forceEdgePropertyRebuild = delta.forceEdgePropertyRebuild;
+      frozen.committer = CallerUser.triggerUser((DatabaseInternal) view.getDatabase());
       delta.clear();
       return frozen;
     }

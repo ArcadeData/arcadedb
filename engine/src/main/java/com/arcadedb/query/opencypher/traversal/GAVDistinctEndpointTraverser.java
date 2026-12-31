@@ -24,11 +24,11 @@ import com.arcadedb.graph.GAVVertex;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.olap.BoundedBreadthFirstSearch;
+import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.PathMode;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
-import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 
 import java.util.BitSet;
@@ -107,20 +107,20 @@ public final class GAVDistinctEndpointTraverser {
    * vertex: what {@code count(DISTINCT b)} over the rows of the walk counts (issue #10548).
    *
    * @param excludeStart leave the start out, for a {@code WHERE b <> a}
-   * @param targetLabel  the label an end vertex must carry, or null
+   * @param targetLabels the labels an end vertex must carry one of, or null
    * @param counted      the node ids counted so far, by every walk of the statement
    *
    * @return how many end vertices were not in {@code counted} yet, or -1 when the view does not map {@code start} and the
    * caller has to walk the records
    */
-  public long countInto(final Vertex start, final boolean excludeStart, final String targetLabel, final BitSet counted) {
+  public long countInto(final Vertex start, final boolean excludeStart, final TargetLabels targetLabels, final BitSet counted) {
     final Endpoints endpoints = walk(start);
     if (endpoints == null)
       return -1L;
-    final Schema schema = targetLabel != null ? database.getSchema() : null;
+    final Schema schema = targetLabels != null ? database.getSchema() : null;
     long added = 0;
     for (int nodeId = endpoints.nextId(); nodeId >= 0; nodeId = endpoints.nextId())
-      if (!counted.get(nodeId) && isEnd(nodeId, endpoints.startId, excludeStart, targetLabel, schema)) {
+      if (!counted.get(nodeId) && isEnd(nodeId, endpoints.startId, excludeStart, targetLabels, schema)) {
         counted.set(nodeId);
         ++added;
       }
@@ -133,18 +133,18 @@ public final class GAVDistinctEndpointTraverser {
    *
    * @return 1 if it does, 0 if it does not, or -1 when the view does not map {@code start} and the caller has to walk the records
    */
-  public int reachesAny(final Vertex start, final boolean excludeStart, final String targetLabel) {
+  public int reachesAny(final Vertex start, final boolean excludeStart, final TargetLabels targetLabels) {
     final Endpoints endpoints = walk(start);
     if (endpoints == null)
       return -1;
-    final Schema schema = targetLabel != null ? database.getSchema() : null;
+    final Schema schema = targetLabels != null ? database.getSchema() : null;
     for (int nodeId = endpoints.nextId(); nodeId >= 0; nodeId = endpoints.nextId())
-      if (isEnd(nodeId, endpoints.startId, excludeStart, targetLabel, schema))
+      if (isEnd(nodeId, endpoints.startId, excludeStart, targetLabels, schema))
         return 1;
     return 0;
   }
 
-  private boolean isEnd(final int nodeId, final int startId, final boolean excludeStart, final String targetLabel,
+  private boolean isEnd(final int nodeId, final int startId, final boolean excludeStart, final TargetLabels targetLabels,
       final Schema schema) {
     if (excludeStart && nodeId == startId)
       return false;
@@ -154,8 +154,7 @@ public final class GAVDistinctEndpointTraverser {
       return false;
     if (schema == null)
       return true;
-    final DocumentType type = schema.getTypeByBucketId(bucketId);
-    return type != null && type.instanceOf(targetLabel);
+    return targetLabels.matches(schema.getTypeByBucketId(bucketId));
   }
 
   private Endpoints walk(final Vertex start) {

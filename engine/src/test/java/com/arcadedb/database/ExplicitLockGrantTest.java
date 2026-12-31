@@ -119,8 +119,13 @@ class ExplicitLockGrantTest {
     final Throwable refused = catchThrowable(() -> database.command("sql", "LOCK TYPE Account"));
     assertThat(refused).isInstanceOf(SecurityException.class).hasMessageContaining("Account");
 
-    // the files of the refused type stay out of the lock the same transaction then takes on a type it may write
-    final LocalTransactionExplicitLock lock = (LocalTransactionExplicitLock) database.acquireLock().type("Ledger");
+    // the files of the refused type and of its refused bucket stay out of the request that was refused them, which the same
+    // transaction then uses for a type it may write. One request throughout: a new one would be empty whatever the refusal left
+    final String accountBucket = database.getSchema().getType("Account").getBuckets(false).getFirst().getName();
+    final LocalTransactionExplicitLock lock = (LocalTransactionExplicitLock) database.acquireLock();
+    assertThat(catchThrowable(() -> lock.type("Account"))).isInstanceOf(SecurityException.class).hasMessageContaining("Account");
+    assertThat(catchThrowable(() -> lock.bucket(accountBucket))).isInstanceOf(SecurityException.class).hasMessageContaining("Account");
+    lock.type("Ledger");
     for (final int fileId : database.getSchema().getType("Account").getBucketIds(false))
       assertThat(lock.collectsFile(fileId)).isFalse();
     for (final var typeIndex : database.getSchema().getType("Account").getAllIndexes(true))
@@ -147,9 +152,17 @@ class ExplicitLockGrantTest {
     assertThat(catchThrowable(() -> database.command("sql", "LOCK TYPE Ledger, Account"))).isInstanceOf(SecurityException.class);
     assertThat(((DatabaseInternal) database).getTransaction().holdsExplicitLocks()).isFalse();
 
-    final LocalTransactionExplicitLock lock = (LocalTransactionExplicitLock) database.acquireLock();
+    // the same on one request of the Java API: the type named before the refused one is collected, the refused one is not
+    final LocalTransactionExplicitLock lock = (LocalTransactionExplicitLock) database.acquireLock().type("Ledger");
+    assertThat(catchThrowable(() -> lock.type("Account"))).isInstanceOf(SecurityException.class);
     for (final int fileId : database.getSchema().getType("Account").getBucketIds(false))
       assertThat(lock.collectsFile(fileId)).isFalse();
+    for (final var typeIndex : database.getSchema().getType("Account").getAllIndexes(true))
+      for (final var index : typeIndex.getIndexesOnBuckets())
+        for (final int fileId : index.getFileIds())
+          assertThat(lock.collectsFile(fileId)).isFalse();
+    for (final int fileId : database.getSchema().getType("Ledger").getBucketIds(false))
+      assertThat(lock.collectsFile(fileId)).isTrue();
     database.rollback();
   }
 

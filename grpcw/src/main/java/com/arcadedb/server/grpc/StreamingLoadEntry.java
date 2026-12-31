@@ -180,13 +180,30 @@ final class StreamingLoadEntry {
 
   /**
    * What the client of a terminated load is told: mapped to {@code CANCELLED}, with the trailer the Java client rebuilds
-   * a {@link QueryTerminatedException} from. {@code outcome} says what became of what the stream sent.
+   * a {@link QueryTerminatedException} from. {@code outcome} says what became of what the stream sent. A load whose user was
+   * removed ends with the refusal its next chunk would have got, see {@link #failureFor}.
    */
-  QueryTerminatedException terminated(final String outcome) {
+  RuntimeException terminated(final String outcome) {
     final RunningQuery current = entry;
+    if (isUserRemoved())
+      return new GrpcCallUser.NoLongerValid();
     return new QueryTerminatedException(
         rpc + " has been terminated" + (current != null ? " (query " + current.getId() + ", terminated by " + current.getTerminatedBy() + ")" : "")
             + (outcome != null ? ": " + outcome : ""));
+  }
+
+  /**
+   * The failure to answer the client with when a chunk or the end of the stream failed with {@code failure}: the refusal of a
+   * user that can no longer act when the load was terminated because its user was removed, so the status does not depend on
+   * whether the termination or the check of the user came first; {@code failure} itself otherwise.
+   */
+  Exception failureFor(final Exception failure) {
+    return isUserRemoved() ? new GrpcCallUser.NoLongerValid() : failure;
+  }
+
+  private boolean isUserRemoved() {
+    final RunningQuery current = entry;
+    return current != null && current.isUserRemoved();
   }
 
   /** Records that what the load wrote was rolled back, so the termination counts as having stopped it. */

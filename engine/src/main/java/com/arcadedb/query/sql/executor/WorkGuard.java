@@ -24,8 +24,10 @@ import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.RunningQueryRegistry;
+import com.arcadedb.utility.WaitBound;
 
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
 
 /**
  * Cooperative abort check for a loop whose length is a property of the data rather than of the statement.
@@ -53,7 +55,7 @@ import java.util.concurrent.TimeUnit;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public final class WorkGuard {
+public final class WorkGuard implements WaitBound {
   /**
    * Iterations between two checks in {@link #checkPeriodically(int)}. One less than a power of two so the
    * throttle is a single AND, and small enough that the work between two checks stays well under a
@@ -163,6 +165,13 @@ public final class WorkGuard {
   }
 
   /**
+   * The heap tracker of the query this guard was made for, or null for a guard made without a command context.
+   */
+  public QueryHeapTracker getQueryHeapTracker() {
+    return context != null ? context.getQueryHeapTracker() : null;
+  }
+
+  /**
    * Whether {@code t} is one of the aborts {@link #check()} raises (deadline, termination, interrupt), as opposed to a failure
    * of the work itself. A layer that wraps the failures of work run on other threads uses it to let an abort through unchanged,
    * so the caller sees the abort and not a wrapper around it. An interrupt is raised as a plain {@link CommandExecutionException},
@@ -171,6 +180,14 @@ public final class WorkGuard {
    */
   public static boolean isAbort(final Throwable t) {
     return t instanceof TimeoutException || t instanceof QueryTerminatedException || t instanceof CommandExecutionException;
+  }
+
+  /**
+   * Whether {@link #check()} can ever abort: there is a deadline, a statement that can be terminated or an interrupt to
+   * test. A caller that would have to pay for being able to stop - a wait moved off its thread - asks this first.
+   */
+  public boolean canAbort() {
+    return runningQuery != null || interruptible || deadline < Long.MAX_VALUE;
   }
 
   /**
@@ -197,6 +214,7 @@ public final class WorkGuard {
    *
    * @throws InterruptedException if the thread is interrupted while it waits
    */
+  @Override
   public void sleep(final long millis) throws InterruptedException {
     if (millis <= 0)
       return;
@@ -204,7 +222,7 @@ public final class WorkGuard {
     // Saturates at Long.MAX_VALUE, so a value of any size is a wait that never runs out rather than a negative one
     final long totalNanos = TimeUnit.MILLISECONDS.toNanos(millis);
 
-    if (runningQuery == null && !interruptible && deadline == Long.MAX_VALUE) {
+    if (!canAbort()) {
       TimeUnit.NANOSECONDS.sleep(totalNanos);
       return;
     }
@@ -221,9 +239,62 @@ public final class WorkGuard {
   }
 
   /**
+   * Takes {@code lock} like {@link Lock#lock()}, but waits in short slices that each start with a {@link #check()}, so the wait for a
+   * lock held for long ends soon after the statement is terminated or the command deadline passes. A thread interrupt does not end the
+   * wait, as it does not end {@link Lock#lock()}: the flag is set again once the wait is over. A free lock is taken without a check, and
+   * a guard that has nothing to check waits in one piece.
+   */
+  @Override
+  public void lock(final Lock lock) {
+    if (lock.tryLock())
+      return;
+    if (!canAbort()) {
+      lock.lock();
+      return;
+    }
+
+    boolean interrupted = false;
+    try {
+      while (true)
+        try {
+          if (tryLock(lock, Long.MAX_VALUE))
+            return;
+        } catch (final InterruptedException e) {
+          interrupted = true;
+        }
+    } finally {
+      if (interrupted)
+        Thread.currentThread().interrupt();
+    }
+  }
+
+  /**
+   * Takes {@code lock} like {@link Lock#tryLock(long, TimeUnit)}, in the slices of {@link #lock(Lock)}.
+   *
+   * @param maxWaitMs the longest wait in milliseconds, {@link Long#MAX_VALUE} for no limit
+   *
+   * @return {@code false} when the lock was not free in time
+   */
+  public boolean tryLock(final Lock lock, final long maxWaitMs) throws InterruptedException {
+    final long maxWaitNanos = TimeUnit.MILLISECONDS.toNanos(maxWaitMs);
+    final long begin = System.nanoTime();
+    long remainingNanos = maxWaitNanos;
+    while (remainingNanos > 0) {
+      check();
+      final long sliceNanos = Math.min(remainingNanos,
+          Math.min(SLEEP_SLICE_NANOS, TimeUnit.MILLISECONDS.toNanos(Math.max(1L, millisToDeadline()))));
+      if (lock.tryLock(sliceNanos, TimeUnit.NANOSECONDS))
+        return true;
+      remainingNanos = maxWaitNanos - (System.nanoTime() - begin);
+    }
+    return false;
+  }
+
+  /**
    * Aborts the call if the statement was terminated, the query thread was interrupted or the command deadline has
    * passed. Call from a loop whose single iteration already costs enough to swallow a flag test.
    */
+  @Override
   public void check() {
     if (runningQuery != null)
       runningQuery.checkNotTerminated(what);

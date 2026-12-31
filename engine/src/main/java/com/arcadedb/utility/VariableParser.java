@@ -20,6 +20,8 @@ package com.arcadedb.utility;
 
 import com.arcadedb.log.LogManager;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.logging.Level;
 
 /**
@@ -33,23 +35,35 @@ public class VariableParser {
     return resolveVariables(iText, iBegin, iEnd, iListener, null);
   }
 
+  /**
+   * Replaces the variables of {@code text}, from the last to the first. A value is inserted literally and never scanned for other
+   * variables: what is in it can come from a user (template injection). A variable that lacks its end, or that the listener fails to
+   * resolve, stays as it is with all the text before it.
+   *
+   * @return the object the variable resolves to when {@code text} is one variable and nothing else, otherwise a string
+   */
   public static Object resolveVariables(final String text, final String beginPattern, final String endPattern,
       final VariableParserListener listener, final Object defaultValue) {
-    try {
-      if (listener == null)
-        throw new IllegalArgumentException("Missed VariableParserListener listener");
+    if (listener == null)
+      throw new IllegalArgumentException("Missed VariableParserListener listener");
+    if (text == null)
+      return null;
 
-      final int beginPos = text.lastIndexOf(beginPattern);
+    // The pieces of the result after `limit`, the last one first. A loop and not a recursion: the text can be long and full of variables
+    List<String> pieces = null;
+    int limit = text.length();
+
+    while (limit > 0) {
+      final int beginPos = text.lastIndexOf(beginPattern, limit - beginPattern.length());
       if (beginPos == -1)
-        return text;
+        break;
 
-      final int endPos = text.indexOf(endPattern, beginPos + 1);
-      if (endPos == -1)
-        return text;
+      final int varPos = beginPos + beginPattern.length();
+      final int endPos = text.indexOf(endPattern, varPos);
+      if (endPos == -1 || endPos + endPattern.length() > limit)
+        break;
 
-      final String pre = text.substring(0, beginPos);
-      String var = text.substring(beginPos + beginPattern.length(), endPos);
-      final String post = text.substring(endPos + endPattern.length());
+      String var = text.substring(varPos, endPos);
 
       // DECODE INTERNAL
       if ("${".equals(beginPattern))
@@ -57,28 +71,40 @@ public class VariableParser {
       if ("}".equals(endPattern))
         var = var.replace("\\}", "}");
 
-      Object resolved = listener.resolve(var);
+      Object resolved;
+      try {
+        resolved = listener.resolve(var);
+      } catch (final Exception e) {
+        // Without the text: this parser formats the log messages too, so what it logs must not hold the variable that failed
+        LogManager.instance().log(null, Level.SEVERE, "Error on resolving a variable of a text (error=%s)", e.getClass().getName());
+        break;
+      }
 
       if (resolved == null) {
-        if (defaultValue == null)
+        // The default is for the last variable only
+        if (defaultValue == null || pieces != null)
           LogManager.instance().log(null, Level.FINE, "Error on resolving property: %s", var);
         else
           resolved = defaultValue;
       }
 
-      if (!pre.isEmpty() || !post.isEmpty()) {
-        // RESOLVE THE TEXT AROUND THE VARIABLE INDEPENDENTLY: THE RESOLVED VALUE MUST BE INSERTED LITERALLY AND NOT
-        // RE-SCANNED FOR PLACEHOLDERS, OTHERWISE ANY BEGIN/END PATTERN PRESENT IN THE RESOLVED CONTENT (E.G. USER OR
-        // LLM SUPPLIED TEXT) WOULD BE WRONGLY INTERPRETED AS A VARIABLE (TEMPLATE INJECTION).
-        final Object resolvedPre = pre.isEmpty() ? "" : resolveVariables(pre, beginPattern, endPattern, listener);
-        final Object resolvedPost = post.isEmpty() ? "" : resolveVariables(post, beginPattern, endPattern, listener);
-        return resolvedPre.toString() + (resolved != null ? resolved.toString() : "") + resolvedPost.toString();
-      }
+      final int afterPos = endPos + endPattern.length();
+      if (beginPos == 0 && afterPos == text.length())
+        return resolved;
 
-      return resolved;
-    } catch (Throwable e) {
-      LogManager.instance().log(null, Level.SEVERE, "Error on resolving text: %s", e, text);
-      return text;
+      if (pieces == null)
+        pieces = new ArrayList<>();
+      pieces.add(text.substring(afterPos, limit));
+      pieces.add(resolved != null ? resolved.toString() : "");
+      limit = beginPos;
     }
+
+    if (pieces == null)
+      return text;
+
+    final StringBuilder result = new StringBuilder(text.length()).append(text, 0, limit);
+    for (int i = pieces.size() - 1; i >= 0; i--)
+      result.append(pieces.get(i));
+    return result.toString();
   }
 }

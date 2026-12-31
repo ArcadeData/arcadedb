@@ -196,7 +196,7 @@ class SuperTypeStoredRecordsTest extends TestHelper {
     database.transaction(() -> {
       database.command("sql", "INSERT INTO T SET p = 10");
       database.command("sql", "INSERT INTO T SET p = 100");
-      database.command("sql", "INSERT INTO T SET p = '50'");
+      database.command("sql", "INSERT INTO T SET p = 50L");
     });
 
     assertThatCode(() -> database.command("sql", "ALTER TYPE T SUPERTYPE +S")).doesNotThrowAnyException();

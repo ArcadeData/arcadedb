@@ -190,6 +190,27 @@ class CypherBoundEndpointsShorterSideTest extends TestHelper {
     }
   }
 
+  /**
+   * Issue #13147: the cost tests above keep every list on one classic chain. With the hub's list striped, the statement naming the
+   * hub first opened the head chunk of every stripe for each row, and the one naming the leaf first read a single chunk: the same
+   * pair, 15 times the allocation. Both orders read the leaf's list and cost alike now, and find the same relationship.
+   */
+  @Test
+  void aStripedHubNamedFirstCostsWhatTheLeafNamedFirstDoes() {
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 100);
+    createSchema();
+    hub("striped", 1_500);
+
+    final String hubFirst = "MATCH (a:N {k: $hub}) MATCH (b:N {k: $leaf}) MERGE (a)-[r:T {p: 1}]->(b) RETURN count(r) AS v";
+    final String leafFirst = "MATCH (a:N {k: $hub}) MATCH (b:N {k: $leaf}) MERGE (b)<-[r:T {p: 1}]-(a) RETURN count(r) AS v";
+    final long hubFirstPages = pages(hubFirst, "striped");
+    final long leafFirstPages = pages(leafFirst, "striped");
+    assertThat(hubFirstPages).as("pages read by the MERGE naming the striped hub first, against %d naming the leaf first",
+        leafFirstPages).isLessThanOrEqualTo(leafFirstPages + 8);
+    // every row matched: nothing was created by either order
+    assertThat(count("MATCH (a:N {k: 'striped'})-[r:T {p: 1}]->(b:N {k: 'striped-leaf'}) RETURN count(r) AS v")).isEqualTo(1L);
+  }
+
   /** Keys written in WHERE rather than inline: the chain count declines for them as for inline keys. */
   @Test
   void costOfWhereKeyedCountDoesNotGrowWithTheHubDegree() {

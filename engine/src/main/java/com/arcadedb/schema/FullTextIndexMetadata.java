@@ -104,7 +104,7 @@ public class FullTextIndexMetadata extends IndexMetadata {
 
   private static final String ANALYZER_SUFFIX         = "_analyzer";
   private static final String BOOST_SUFFIX            = "_boost";
-  private static final String FIELD_ANALYZERS_APPLIED = "ft_fieldAnalyzersApplied";
+  static final         String FIELD_ANALYZERS_APPLIED = "ft_fieldAnalyzersApplied";
 
   /**
    * Fixed keys a user may write in {@code METADATA}. The key space is not closed: {@code <field>_analyzer} and

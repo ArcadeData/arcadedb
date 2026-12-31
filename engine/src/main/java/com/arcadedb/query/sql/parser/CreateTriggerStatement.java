@@ -29,6 +29,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Trigger;
 import com.arcadedb.schema.TriggerImpl;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.Locale;
 import java.util.Map;
@@ -117,6 +118,16 @@ public class CreateTriggerStatement extends DDLStatement {
     // Validate inputs
     validate();
 
+    // Parse enums
+    final Trigger.TriggerTiming triggerTiming = Trigger.TriggerTiming.valueOf(timing.getStringValue().toUpperCase(Locale.ROOT));
+    final Trigger.TriggerEvent triggerEvent = Trigger.TriggerEvent.valueOf(event.getStringValue().toUpperCase(Locale.ROOT));
+    final Trigger.ActionType triggerActionType = Trigger.ActionType.valueOf(actionType.getStringValue().toUpperCase(Locale.ROOT));
+
+    // The same permissions Schema.createTrigger() requires, for the whole statement, IF NOT EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    if (triggerActionType != Trigger.ActionType.SQL)
+      context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
+
     // Check if trigger already exists
     if (database.getSchema().existsTrigger(name.getStringValue())) {
       if (ifNotExists) {
@@ -136,11 +147,6 @@ public class CreateTriggerStatement extends DDLStatement {
     if (!database.getSchema().existsType(typeName.getStringValue())) {
       throw new SchemaException("Type '" + typeName.getStringValue() + "' does not exist");
     }
-
-    // Parse enums
-    final Trigger.TriggerTiming triggerTiming = Trigger.TriggerTiming.valueOf(timing.getStringValue().toUpperCase(Locale.ROOT));
-    final Trigger.TriggerEvent triggerEvent = Trigger.TriggerEvent.valueOf(event.getStringValue().toUpperCase(Locale.ROOT));
-    final Trigger.ActionType triggerActionType = Trigger.ActionType.valueOf(actionType.getStringValue().toUpperCase(Locale.ROOT));
 
     // Create trigger
     final Trigger trigger = new TriggerImpl(

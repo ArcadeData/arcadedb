@@ -19,7 +19,9 @@
 package com.arcadedb.mongo;
 
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.SuspendedCursor;
 import de.bwaldvogel.mongo.backend.Cursor;
 import de.bwaldvogel.mongo.bson.BinData;
 import de.bwaldvogel.mongo.bson.BsonRegularExpression;
@@ -77,6 +79,8 @@ final class MongoFindCursor implements Cursor {
   /** Asked for with {@code noCursorTimeout}: never closed for being idle. */
   private          boolean noTimeout;
   private volatile long    lastUsedNanos;
+  /** What the cursor is to the other queries between two batches (see {@link SuspendedCursor}), null when it holds no heap of theirs. */
+  private          SuspendedCursor suspension;
 
   /**
    * @param rows       the rows in the order they are answered: ArcadeDB records or rows, or the documents of an answer that had to be
@@ -218,6 +222,8 @@ final class MongoFindCursor implements Cursor {
       return;
     closed = true;
     pending = null;
+    if (suspension != null)
+      suspension.resume();
     if (resource != null)
       try {
         resource.close();
@@ -288,6 +294,40 @@ final class MongoFindCursor implements Cursor {
     this.collection = collection;
     this.noTimeout = noTimeout;
     touch(nowNanos);
+  }
+
+  /**
+   * The rows still to be answered may be closed until {@link #resume()} takes them back.
+   *
+   * @param statement the find that opened the cursor, whose buffers hold the rows
+   * @param forget    drops the cursor from the ones a getMore finds
+   */
+  synchronized void suspend(final RunningQuery statement, final Runnable forget) {
+    suspension = new SuspendedCursor() {
+      @Override
+      protected long getReservedBytes() {
+        return statement.getReservedHeap();
+      }
+
+      @Override
+      protected void closeResources(final boolean terminated) {
+        forget.run();
+        close();
+      }
+    };
+    suspend();
+  }
+
+  /** A batch was answered: see {@link #suspend(RunningQuery, Runnable)}. */
+  synchronized void suspend() {
+    if (suspension != null && !closed)
+      // no connection: any of them may ask for the next batch
+      suspension.suspend(null);
+  }
+
+  /** Takes the rows back for a batch, or answers false when they were closed meanwhile. */
+  synchronized boolean resume() {
+    return suspension == null || suspension.resume();
   }
 
   void touch(final long nowNanos) {

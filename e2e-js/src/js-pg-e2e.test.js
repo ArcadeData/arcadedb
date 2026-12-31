@@ -18,6 +18,7 @@
  */
 const { Client } = require("pg");
 const { GenericContainer, Wait } = require("testcontainers");
+const { BEER_DATASET_URL, BEER_DATASET_FILES } = require("./beer-dataset");
 
 describe("E2E tests using pg client", () => {
   jest.setTimeout(60000);
@@ -30,8 +31,9 @@ describe("E2E tests using pg client", () => {
       .withExposedPorts(2480, 6379, 5432, 8182)
       .withEnvironment({
       JAVA_OPTS:
-          "-Darcadedb.server.rootPassword=playwithdata -Darcadedb.server.defaultDatabases=beer[root]{import:https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz} -Darcadedb.server.plugins=PostgresProtocolPlugin,GremlinServerPlugin,PrometheusMetricsPlugin",
+          `-Darcadedb.server.rootPassword=playwithdata -Darcadedb.server.defaultDatabases=beer[root]{import:${BEER_DATASET_URL}} -Darcadedb.server.plugins=PostgresProtocolPlugin,GremlinServerPlugin,PrometheusMetricsPlugin`,
     })
+      .withCopyFilesToContainer(BEER_DATASET_FILES)
       .withStartupTimeout(60000)
       .withWaitStrategy(Wait.forHttp("/api/v1/ready", 2480).forStatusCodeMatching((statusCode) => statusCode === 204))
       .start();

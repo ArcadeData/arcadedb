@@ -22,16 +22,24 @@ import com.arcadedb.database.RID;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
+import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
+import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
+import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
+import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.steps.MatchNodeStep;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -94,31 +102,143 @@ final class FilterPushdown {
    * The conjuncts stay in the clause's filter too: the step evaluates them on the row it answers, so the filter re-checks a
    * predicate that already holds there, and a conjunct this extraction misses is still decided after the step.
    *
-   * @param pathVariable   the path variable the shortestPath() pattern binds, or {@code null} when it binds none
-   * @param boundVariables variables bound in previous MATCH clauses
-   * @param matchVariables variables bound earlier in the current MATCH clause, the pattern's endpoints included
+   * @param pathVariable         the path variable the shortestPath() pattern binds, or {@code null} when it binds none
+   * @param relationshipVariable the relationship variable the shortestPath() pattern binds, or {@code null} when it binds none
+   * @param boundVariables       variables bound in previous MATCH clauses
+   * @param matchVariables       variables bound earlier in the current MATCH clause, the pattern's endpoints included
+   * @param matchClause          the MATCH clause the pattern and the WHERE belong to: the only variables its WHERE can read that
+   *                             the step has yet to see are the ones its own patterns bind after the step
+   * @param statement            the statement: when it writes nothing, a conjunct that reads the graph answers the same on both
+   *                             evaluations and restricts the search too (issue #14827)
    */
   static BooleanExpression extractShortestPathPredicate(final WhereClause whereClause, final String pathVariable,
-      final Set<String> boundVariables, final Set<String> matchVariables) {
-    if (pathVariable == null || pathVariable.isEmpty() || whereClause == null || whereClause.getConditionExpression() == null)
+      final String relationshipVariable, final Set<String> boundVariables, final Set<String> matchVariables,
+      final MatchClause matchClause, final CypherStatement statement) {
+    final boolean hasPath = pathVariable != null && !pathVariable.isEmpty();
+    final boolean hasRelationships = relationshipVariable != null && !relationshipVariable.isEmpty();
+    if ((!hasPath && !hasRelationships) || whereClause == null || whereClause.getConditionExpression() == null)
       return null;
 
     final Set<String> available = new HashSet<>(boundVariables);
     available.addAll(matchVariables);
-    available.add(pathVariable);
+    if (hasPath)
+      available.add(pathVariable);
+    if (hasRelationships)
+      available.add(relationshipVariable);
+    final boolean readOnly = statement.isReadOnly();
+    Set<String> clauseVariables = null;
 
     BooleanExpression result = null;
     for (final BooleanExpression conjunct : WhereClause.conjuncts(whereClause.getConditionExpression())) {
       final Set<String> vars = WhereClause.collectVariables(conjunct);
-      if (!vars.contains(pathVariable) || !available.containsAll(vars))
+      // a conjunct that reads the path, or the relationships of the path, limits the search (a WHERE all(x IN r WHERE ...) is read by Neo4j as
+      // part of the shortest-path search, not as a filter of the one path found first: issue #13944)
+      final boolean readsThePath = hasPath && vars.contains(pathVariable) || hasRelationships && vars.contains(relationshipVariable);
+      if (!readsThePath)
         continue;
-      // A conjunct that may answer differently on a second evaluation (rand(), a pattern or subquery that reads the graph) is
-      // left to the clause's filter alone: the search and the filter would otherwise decide it twice, and could disagree
-      if (!RowIndependentValues.isDeterministic(new BooleanWrapperExpression(conjunct)))
+      if (!available.containsAll(vars)) {
+        // The names a subquery body or a pattern comprehension binds for itself are collected too (q in EXISTS { MATCH (q) ... }).
+        // The WHERE of a MATCH sees the variables bound before the clause and the ones the clause binds, nothing else: a name that
+        // is neither available nor bound by this clause is such a local name, not a variable this step has yet to see. A later
+        // clause binding the same name does not make it one, it is not in scope here (issue #14827)
+        if (!readOnly)
+          continue;
+        if (clauseVariables == null)
+          clauseVariables = patternVariables(matchClause);
+        if (readsAVariableBoundLater(vars, available, clauseVariables))
+          continue;
+      }
+      // A conjunct that may answer differently on a second evaluation (rand(), or a pattern or subquery that reads the graph a
+      // writing statement may change) is left to the clause's filter alone: the search and the filter would otherwise decide it
+      // twice, and could disagree
+      final BooleanWrapperExpression wrapped = new BooleanWrapperExpression(conjunct);
+      if (!RowIndependentValues.isDeterministic(wrapped, readOnly))
+        continue;
+      // A graph-reading conjunct is handed to the search only when the names it reads are all known: one holding a shape the
+      // variable walk does not model (a procedure CALL in a subquery body) had them read from its text, which can miss a variable
+      // this clause binds after the search
+      if (readOnly && !RowIndependentValues.isDeterministic(wrapped) && !CypherReferencedVariables.freeOf(conjunct).isComplete())
         continue;
       result = result == null ? conjunct : new LogicalExpression(LogicalExpression.Operator.AND, result, conjunct);
     }
     return result;
+  }
+
+  /**
+   * The top-level conjuncts of a MATCH clause's WHERE that read only variables the clauses before it bound, so they answer the same
+   * on every row the clause's patterns produce from one input row: a filter applies them once per input row, before the patterns
+   * fan out, where the clause's filter evaluated them once per row produced (issues #15390, #15417). A correlated {@code EXISTS} or
+   * {@code COUNT} on the carried binding is the costly case. Never for an OPTIONAL MATCH, whose WHERE decides which rows the clause
+   * matches and not which input rows survive.
+   * <p>
+   * A conjunct is moved only when it answers the same on each of those evaluations: deterministic, and reading the graph (a pattern,
+   * a subquery) only in a statement that writes nothing. A conjunct whose names cannot all be resolved (a procedure CALL in a subquery
+   * body) stays where it is.
+   * <p>
+   * The names a subquery body binds for itself are collected with the ones it reads from outside ({@code x} in
+   * {@code EXISTS { MATCH (w)-[:L]->(x) }}): a body auto-correlates to the names in scope where it is written. The WHERE of a MATCH
+   * sees the variables bound before the clause and the ones the clause's patterns bind, nothing else, so a name that is neither is
+   * such a local name and keeps nothing in place; a name the patterns bind does, the body then reads the clause's binding.
+   *
+   * @param matchClause    the MATCH clause the WHERE belongs to
+   * @param boundVariables the variables the clauses before the MATCH bound
+   * @param readOnly       whether the statement writes nothing
+   *
+   * @return the conjuncts to apply before the patterns, empty when there is none
+   */
+  static List<BooleanExpression> extractInputConjuncts(final MatchClause matchClause, final Set<String> boundVariables,
+      final boolean readOnly) {
+    final WhereClause whereClause = matchClause.getWhereClause();
+    if (whereClause == null || whereClause.getConditionExpression() == null || boundVariables.isEmpty())
+      return List.of();
+    List<BooleanExpression> result = null;
+    Set<String> clauseVariables = null;
+    for (final BooleanExpression conjunct : WhereClause.conjuncts(whereClause.getConditionExpression())) {
+      final CypherReferencedVariables free = CypherReferencedVariables.freeOf(conjunct);
+      if (!free.isComplete())
+        continue;
+      if (!boundVariables.containsAll(free.getNames())) {
+        if (clauseVariables == null)
+          clauseVariables = patternVariables(matchClause);
+        if (readsAVariableBoundLater(free.getNames(), boundVariables, clauseVariables))
+          continue;
+      }
+      if (!RowIndependentValues.isDeterministic(new BooleanWrapperExpression(conjunct), readOnly))
+        continue;
+      if (result == null)
+        result = new ArrayList<>(2);
+      result.add(conjunct);
+    }
+    return result != null ? result : List.of();
+  }
+
+  private static boolean readsAVariableBoundLater(final Set<String> vars, final Set<String> available,
+      final Set<String> clauseVariables) {
+    for (final String name : vars)
+      if (!available.contains(name) && clauseVariables.contains(name))
+        return true;
+    return false;
+  }
+
+  /** The node, relationship and path variables the patterns of {@code match} name, quantified group variables included. */
+  private static Set<String> patternVariables(final MatchClause match) {
+    final Set<String> names = new HashSet<>();
+    if (match == null || !match.hasPathPatterns())
+      return names;
+    for (final PathPattern pattern : match.getPathPatterns()) {
+      if (pattern.hasPathVariable())
+        names.add(pattern.getPathVariable());
+      for (final NodePattern node : pattern.getNodes())
+        if (node.getVariable() != null)
+          names.add(node.getVariable());
+      for (final RelationshipPattern relationship : pattern.getRelationships()) {
+        if (relationship.getVariable() != null)
+          names.add(relationship.getVariable());
+        if (relationship instanceof QuantifiedPathPattern quantified)
+          names.addAll(quantified.getGroupVariables());
+      }
+    }
+    return names;
   }
 
   /**

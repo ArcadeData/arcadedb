@@ -49,6 +49,7 @@ import com.arcadedb.schema.TypeGeoIndexBuilder;
 import com.arcadedb.schema.TypeIndexBuilder;
 import com.arcadedb.schema.TypeLSMSparseVectorIndexBuilder;
 import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -236,6 +237,14 @@ public class CreateIndexStatement extends DDLStatement {
   @Override
   public ResultSet executeDDL(final CommandContext context) {
     final Database database = context.getDatabase();
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+
+    // The grammar accepts CREATE INDEX `name` <index type> without an ON clause (the legacy shape), which names neither the type nor
+    // the properties to index: there is nothing to build, and it used to end in a NullPointerException on the missing type
+    if (this.typeName == null)
+      throw new CommandSQLParsingException(
+          "CREATE INDEX needs an ON clause naming the type and the properties to index: CREATE INDEX [<name>] ON <type> (<property>[, ...]) <index type>");
 
     final String typeName;
     if (this.typeName.getStringValue().startsWith("$")) {

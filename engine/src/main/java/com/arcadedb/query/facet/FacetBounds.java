@@ -19,7 +19,7 @@
 package com.arcadedb.query.facet;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.index.columnar.ColumnDefinition;
 import com.arcadedb.index.columnar.ColumnKind;
 import com.arcadedb.schema.Type;
@@ -33,7 +33,9 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Converts the literals of a range or histogram facet (bounds, BOUNDS) into the encoding of the column they are compared with, by the
- * rules stored values are converted with, and the epoch counts of a date column into epoch milliseconds.
+ * rules stored values are converted with, and the epoch counts of a date column into epoch milliseconds. A literal that is not a value
+ * of the column is the caller's to change, so it is refused as a bad query ({@link CommandSQLParsingException}, HTTP 400), not as an
+ * execution failure.
  */
 final class FacetBounds {
   private static final BigDecimal LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
@@ -71,8 +73,8 @@ final class FacetBounds {
    *
    * @param propertyType the property's schema type, null when unknown (the cursor is then taken as it is)
    *
-   * @throws CommandExecutionException when the cursor is not a value of the type: it would sort before or after every value and return
-   *                                   the first page again, or none, depending on the path that counts the facet
+   * @throws CommandSQLParsingException when the cursor is not a value of the type: it would sort before or after every value and return
+   *                                    the first page again, or none, depending on the path that counts the facet
    */
   static Object cursorConverted(final String alias, final String property, final DatabaseInternal database, final Type propertyType,
       final Object value) {
@@ -84,9 +86,9 @@ final class FacetBounds {
     return converted;
   }
 
-  static CommandExecutionException cursorNotAValue(final String alias, final String property, final Type propertyType,
+  static CommandSQLParsingException cursorNotAValue(final String alias, final String property, final Type propertyType,
       final Object cursor) {
-    return new CommandExecutionException(
+    return new CommandSQLParsingException(
         "FACETS " + alias + ": the AFTER cursor '" + cursor + "' is not a value of '" + property + "' (" + propertyType + ")");
   }
 
@@ -96,7 +98,7 @@ final class FacetBounds {
    * half-open range), saturating at the long limits; anything else (a date, a date string) is converted as a stored value is
    * ({@link ColumnConversion#toColumnLong}), after the conversion WHERE applies.
    *
-   * @throws CommandExecutionException when the literal is not a value of the column
+   * @throws CommandSQLParsingException when the literal is not a value of the column
    */
   static long toColumnLong(final String alias, final DatabaseInternal database, final ColumnConversion extractor,
       final ColumnDefinition column, final Object literal) {
@@ -114,7 +116,7 @@ final class FacetBounds {
   /**
    * A literal as a bound of a DOUBLE column.
    *
-   * @throws CommandExecutionException when the literal is not a number
+   * @throws CommandSQLParsingException when the literal is not a number
    */
   static double toColumnDouble(final String alias, final ColumnDefinition column, final Object literal) {
     if (literal instanceof Number number && !Double.isNaN(number.doubleValue()))
@@ -133,7 +135,7 @@ final class FacetBounds {
    * A BOUNDS literal of a time histogram no column converts (the match set holds no bucket): a number as epoch milliseconds, a date
    * or a date string (read as a UTC wall clock when it carries no offset, as a DATETIME reads it) as its epoch milliseconds.
    *
-   * @throws CommandExecutionException when the literal is no instant
+   * @throws CommandSQLParsingException when the literal is no instant
    */
   static long toEpochMs(final String alias, final Object literal) {
     if (literal instanceof Number number)
@@ -142,10 +144,10 @@ final class FacetBounds {
     try {
       epochMs = DateUtils.dateTimeToTimestamp(literal, ChronoUnit.MILLIS);
     } catch (final RuntimeException e) {
-      throw new CommandExecutionException("FACETS " + alias + ": the bound " + literal + " is not a date");
+      throw new CommandSQLParsingException("FACETS " + alias + ": the bound " + literal + " is not a date");
     }
     if (epochMs == null)
-      throw new CommandExecutionException("FACETS " + alias + ": the bound " + literal + " is not a date");
+      throw new CommandSQLParsingException("FACETS " + alias + ": the bound " + literal + " is not a date");
     return epochMs;
   }
 
@@ -153,14 +155,14 @@ final class FacetBounds {
   static long toLong(final String alias, final Object literal) {
     if (literal instanceof Number number)
       return ceilToLong(alias, number);
-    throw new CommandExecutionException("FACETS " + alias + ": the bound " + literal + " is not a number");
+    throw new CommandSQLParsingException("FACETS " + alias + ": the bound " + literal + " is not a number");
   }
 
   /** A BOUNDS literal of a numeric histogram on a double grid that no column converts. */
   static double toDouble(final String alias, final Object literal) {
     if (literal instanceof Number number && !Double.isNaN(number.doubleValue()))
       return number.doubleValue();
-    throw new CommandExecutionException("FACETS " + alias + ": the bound " + literal + " is not a number");
+    throw new CommandSQLParsingException("FACETS " + alias + ": the bound " + literal + " is not a number");
   }
 
   /** An epoch count of a date column in {@code unit} as epoch milliseconds, rounded down; a column that is not a date holds ms. */
@@ -187,7 +189,7 @@ final class FacetBounds {
       return saturate(decimal.setScale(0, RoundingMode.CEILING));
     final double value = number.doubleValue();
     if (Double.isNaN(value))
-      throw new CommandExecutionException("FACETS " + alias + ": NaN is not a bound");
+      throw new CommandSQLParsingException("FACETS " + alias + ": NaN is not a bound");
     // the cast saturates at the long limits
     return (long) Math.ceil(value);
   }
@@ -200,8 +202,8 @@ final class FacetBounds {
     return integral.longValueExact();
   }
 
-  private static CommandExecutionException notAValue(final String alias, final ColumnDefinition column, final Object literal) {
-    return new CommandExecutionException(
+  private static CommandSQLParsingException notAValue(final String alias, final ColumnDefinition column, final Object literal) {
+    return new CommandSQLParsingException(
         "FACETS " + alias + ": the bound " + literal + " is not a value of '" + column.property() + "' (" + column.propertyType() + ")");
   }
 }

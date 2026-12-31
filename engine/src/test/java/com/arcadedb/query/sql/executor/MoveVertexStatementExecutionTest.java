@@ -20,8 +20,14 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.event.BeforeRecordCreateListener;
+import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.LightEdge;
 import com.arcadedb.graph.MutableVertex;
@@ -32,10 +38,12 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -569,6 +577,333 @@ class MoveVertexStatementExecutionTest extends TestHelper {
         .hasMessageContaining("Missing payload for MOVE VERTEX ... CONTENT");
   }
 
+  // ---- #14552: the SET / MERGE / CONTENT values reach the vertex before it is saved and validated in the target type ----
+
+  /** The target type of the issue: a MANDATORY property, a MAX, a NOTNULL, a MIN and a READONLY one. */
+  private void createIssue14552Types() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552Source");
+      final VertexType target = database.getSchema().createVertexType("Issue14552Target");
+      target.createProperty("m", Type.STRING).setMandatory(true);
+      target.createProperty("k", Type.INTEGER).setMax("5");
+      target.createProperty("n", Type.INTEGER).setNotNull(true);
+      target.createProperty("lo", Type.INTEGER).setMin("3");
+      final VertexType readOnly = database.getSchema().createVertexType("Issue14552ReadOnly");
+      readOnly.createProperty("r", Type.STRING).setReadonly(true);
+      database.command("sql", "CREATE VERTEX Issue14552Source SET k = 1, n = 1, lo = 4").close();
+      database.command("sql", "CREATE VERTEX Issue14552Source SET k = 9, n = 1, lo = 4").close();
+    });
+    database.setAutoTransaction(true);
+  }
+
+  private Result moveVertexOfIssue14552(final String where, final String tail) {
+    try (final ResultSet rs = database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552Source WHERE k = " + where + ") TO TYPE:Issue14552Target " + tail)) {
+      final Result moved = rs.next();
+      assertThat(rs.hasNext()).isFalse();
+      return moved;
+    }
+  }
+
+  /** A MANDATORY property of the target type is given by the SET of the same statement, as INSERT INTO X SET does. */
+  @Test
+  void aSetCanSatisfyAMandatoryPropertyOfTheTargetType() {
+    createIssue14552Types();
+
+    final Result moved = moveVertexOfIssue14552("1", "SET m = 'x'");
+
+    assertThat(moved.getElement().get().getTypeName()).isEqualTo("Issue14552Target");
+    assertThat(moved.<String>getProperty("m")).isEqualTo("x");
+    assertThat(countRecords("Issue14552Source")).isEqualTo(1);
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Issue14552Target")) {
+      final Result stored = rs.next();
+      assertThat(stored.<String>getProperty("m")).isEqualTo("x");
+      assertThat(stored.<Integer>getProperty("k")).isEqualTo(1);
+      assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  /** The same for MERGE. */
+  @Test
+  void aMergeCanSatisfyAMandatoryPropertyOfTheTargetType() {
+    createIssue14552Types();
+
+    final Result moved = moveVertexOfIssue14552("1", "MERGE {\"m\": \"x\"}");
+
+    assertThat(moved.<String>getProperty("m")).isEqualTo("x");
+    assertThat(moved.<Integer>getProperty("k")).isEqualTo(1);
+    assertThat(countRecords("Issue14552Source")).isEqualTo(1);
+    assertThat(countRecords("Issue14552Target")).isEqualTo(1);
+  }
+
+  /** The same for CONTENT, which replaces every property. */
+  @Test
+  void aContentCanSatisfyTheConstraintsOfTheTargetType() {
+    createIssue14552Types();
+
+    final Result moved = moveVertexOfIssue14552("1", "CONTENT {\"k\": 1, \"m\": \"x\", \"n\": 2}");
+
+    assertThat(moved.<String>getProperty("m")).isEqualTo("x");
+    assertThat(moved.<Integer>getProperty("n")).isEqualTo(2);
+    assertThat(moved.hasProperty("lo")).as("CONTENT replaced the old properties").isFalse();
+    assertThat(countRecords("Issue14552Source")).isEqualTo(1);
+    assertThat(countRecords("Issue14552Target")).isEqualTo(1);
+  }
+
+  /** A value over the MAX of the target type is brought under it by the SET of the same statement. */
+  @Test
+  void aSetCanBringAValueUnderTheMaxOfTheTargetType() {
+    createIssue14552Types();
+
+    final Result moved = moveVertexOfIssue14552("9", "SET m = 'x', k = 2");
+
+    assertThat(moved.<Integer>getProperty("k")).isEqualTo(2);
+    assertThat(moved.<String>getProperty("m")).isEqualTo("x");
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Issue14552Target")) {
+      final Result stored = rs.next();
+      assertThat(stored.<Integer>getProperty("k")).isEqualTo(2);
+      assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  /** A NOTNULL and a MIN of the target type: a value the vertex does not have, and one below the MIN, both given by the SET. */
+  @Test
+  void aSetCanSatisfyANotNullAndAMinOfTheTargetType() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552NnSource");
+      final VertexType target = database.getSchema().createVertexType("Issue14552NnTarget");
+      target.createProperty("n", Type.INTEGER).setNotNull(true);
+      target.createProperty("lo", Type.INTEGER).setMin("3");
+      database.command("sql", "CREATE VERTEX Issue14552NnSource SET n = null, lo = 1").close();
+    });
+    database.setAutoTransaction(true);
+
+    try (final ResultSet rs = database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552NnSource) TO TYPE:Issue14552NnTarget SET n = 7, lo = 5")) {
+      final Result moved = rs.next();
+      assertThat(moved.<Integer>getProperty("n")).isEqualTo(7);
+      assertThat(moved.<Integer>getProperty("lo")).isEqualTo(5);
+    }
+    assertThat(countRecords("Issue14552NnSource")).isZero();
+    assertThat(countRecords("Issue14552NnTarget")).isEqualTo(1);
+  }
+
+  /** A READONLY property of the target type can be given, as it can on a new record: the move creates the vertex there. */
+  @Test
+  void aSetCanGiveAReadonlyPropertyOfTheTargetType() {
+    createIssue14552Types();
+
+    try (final ResultSet rs = database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552Source WHERE k = 9) TO TYPE:Issue14552ReadOnly SET r = 'x'")) {
+      final Result moved = rs.next();
+      assertThat(moved.getElement().get().getTypeName()).isEqualTo("Issue14552ReadOnly");
+      assertThat(moved.<String>getProperty("r")).isEqualTo("x");
+    }
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Issue14552ReadOnly")) {
+      assertThat(rs.next().<String>getProperty("r")).isEqualTo("x");
+      assertThat(rs.hasNext()).isFalse();
+    }
+    assertThat(countRecords("Issue14552Source")).isEqualTo(1);
+  }
+
+  /** The bucket form goes through the same move, so it takes the values the same way. */
+  @Test
+  void aSetCanSatisfyAMandatoryPropertyWhenMovingToABucket() {
+    createIssue14552Types();
+    final String bucket = database.getSchema().getType("Issue14552Target").getBuckets(false).getFirst().getName();
+
+    try (final ResultSet rs = database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552Source WHERE k = 1) TO BUCKET:" + bucket + " SET m = 'x'")) {
+      final Result moved = rs.next();
+      assertThat(moved.getElement().get().getTypeName()).isEqualTo("Issue14552Target");
+      assertThat(moved.<String>getProperty("m")).isEqualTo("x");
+    }
+    assertThat(countRecords("Issue14552Source")).isEqualTo(1);
+    assertThat(countRecords("Issue14552Target")).isEqualTo(1);
+  }
+
+  /** The values of the SET are written to the vertex that is moved and the edges follow it: nothing is left of the old record. */
+  @Test
+  void aMoveWithASetKeepsTheEdgesOfTheVertex() {
+    aMoveKeepsTheEdgesOfTheVertex("SET m = 'x'");
+  }
+
+  /** The same for MERGE. */
+  @Test
+  void aMoveWithAMergeKeepsTheEdgesOfTheVertex() {
+    aMoveKeepsTheEdgesOfTheVertex("MERGE {\"m\": \"x\"}");
+  }
+
+  /** The same for CONTENT, which replaces every property. */
+  @Test
+  void aMoveWithAContentKeepsTheEdgesOfTheVertex() {
+    aMoveKeepsTheEdgesOfTheVertex("CONTENT {\"k\": 1, \"m\": \"x\", \"n\": 2}");
+  }
+
+  private void aMoveKeepsTheEdgesOfTheVertex(final String tail) {
+    createIssue14552Types();
+    database.transaction(() -> {
+      database.getSchema().createEdgeType("Issue14552Edge");
+      database.command("sql",
+          "CREATE EDGE Issue14552Edge FROM (SELECT FROM Issue14552Source WHERE k = 1) TO (SELECT FROM Issue14552Source WHERE k = 9)")
+          .close();
+    });
+
+    final Result moved = moveVertexOfIssue14552("1", tail);
+
+    final Vertex movedVertex = moved.getVertex().get();
+    assertThat(movedVertex.countEdges(Vertex.DIRECTION.OUT, "Issue14552Edge")).isEqualTo(1);
+    assertThat(movedVertex.countEdges(Vertex.DIRECTION.IN, "Issue14552Edge")).isZero();
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Issue14552Source")) {
+      final Vertex remaining = rs.next().getVertex().get();
+      assertThat(remaining.countEdges(Vertex.DIRECTION.IN, "Issue14552Edge")).isEqualTo(1);
+      assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  /** A SET that does not satisfy the target type is still refused, and the refusal moves nothing. */
+  @Test
+  void aSetThatDoesNotSatisfyTheTargetTypeIsStillRefused() {
+    createIssue14552Types();
+
+    assertThatThrownBy(() -> database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552Source WHERE k = 9) TO TYPE:Issue14552Target SET m = 'x'").close())
+        .hasMessageContaining("greater than 5");
+
+    assertThat(countRecords("Issue14552Source")).as("the source stayed").isEqualTo(2);
+    assertThat(countRecords("Issue14552Target")).isZero();
+  }
+
+  /**
+   * A property both types declare, with different types: the values of the SET / MERGE / CONTENT are read as the TARGET type declares
+   * the property, as INSERT INTO does. Read by the source type first they were refused, or changed, before the target saw them.
+   */
+  @Test
+  void theValuesOfTheStatementAreConvertedByTheTargetTypeNotBySourceType() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552ConvSource").createProperty("x", Type.INTEGER);
+      database.getSchema().createVertexType("Issue14552ConvTarget").createProperty("x", Type.STRING);
+      for (int i = 0; i < 4; i++)
+        database.command("sql", "CREATE VERTEX Issue14552ConvSource SET x = " + i).close();
+    });
+    database.setAutoTransaction(true);
+
+    for (final String tail : new String[] { "SET x = 'abc'", "MERGE {\"x\": \"abc\"}", "CONTENT {\"x\": \"abc\"}" })
+      try (final ResultSet rs = database.command("sql",
+          "MOVE VERTEX (SELECT FROM Issue14552ConvSource LIMIT 1) TO TYPE:Issue14552ConvTarget " + tail)) {
+        assertThat(rs.next().<String>getProperty("x")).as(tail).isEqualTo("abc");
+      }
+
+    final String bucket = database.getSchema().getType("Issue14552ConvTarget").getBuckets(false).getFirst().getName();
+    try (final ResultSet rs = database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552ConvSource LIMIT 1) TO BUCKET:" + bucket + " SET x = 'abc'")) {
+      final Result moved = rs.next();
+      assertThat(moved.getElement().get().getTypeName()).isEqualTo("Issue14552ConvTarget");
+      assertThat(moved.<String>getProperty("x")).isEqualTo("abc");
+    }
+    assertThat(countRecords("Issue14552ConvSource")).isZero();
+    assertThat(countRecords("Issue14552ConvTarget")).isEqualTo(4);
+  }
+
+  /** A property only the source type declares: the target type holds whatever the statement gives it, as it holds an INSERT's. */
+  @Test
+  void aPropertyOnlyTheSourceTypeDeclaresTakesWhateverTheStatementGives() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552LooseSource").createProperty("x", Type.INTEGER);
+      database.getSchema().createVertexType("Issue14552LooseTarget");
+      database.command("sql", "CREATE VERTEX Issue14552LooseSource SET x = 1").close();
+    });
+    database.setAutoTransaction(true);
+
+    try (final ResultSet rs = database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552LooseSource) TO TYPE:Issue14552LooseTarget SET x = 'abc'")) {
+      final Result moved = rs.next();
+      assertThat(moved.getElement().get().getTypeName()).isEqualTo("Issue14552LooseTarget");
+      assertThat(moved.<String>getProperty("x")).isEqualTo("abc");
+    }
+    assertThat(countRecords("Issue14552LooseSource")).isZero();
+    assertThat(countRecords("Issue14552LooseTarget")).isEqualTo(1);
+  }
+
+  /** The time of a DATETIME of the target type survives a source type that declares the same property as a DATE. */
+  @Test
+  void aDatetimeOfTheTargetTypeKeepsItsTimeWhenTheSourceTypeDeclaresADate() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552DateSource").createProperty("d", Type.DATE);
+      database.getSchema().createVertexType("Issue14552DateTarget").createProperty("d", Type.DATETIME);
+      database.command("sql", "CREATE VERTEX Issue14552DateSource SET d = date('2024-01-01', 'yyyy-MM-dd')").close();
+    });
+    database.setAutoTransaction(true);
+    final String value = "date('2024-05-06 10:20:30', 'yyyy-MM-dd HH:mm:ss')";
+
+    final Object inserted;
+    try (final ResultSet rs = database.command("sql", "INSERT INTO Issue14552DateTarget SET d = " + value)) {
+      inserted = rs.next().getProperty("d");
+    }
+    try (final ResultSet rs = database.command("sql", "MOVE VERTEX (SELECT FROM Issue14552DateSource) TO TYPE:Issue14552DateTarget SET d = " + value)) {
+      assertThat(rs.next().<Object>getProperty("d")).as("as INSERT INTO gives it").isEqualTo(inserted);
+    }
+  }
+
+  /** A REMOVE of a property the SOURCE type makes MANDATORY is not refused: the vertex is validated in the target type alone. */
+  @Test
+  void aRemoveOfAPropertyMandatoryInTheSourceTypeIsNotRefused() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552MandSource").createProperty("s", Type.STRING).setMandatory(true);
+      database.getSchema().createVertexType("Issue14552MandTarget");
+      database.command("sql", "CREATE VERTEX Issue14552MandSource SET s = 'a', keep = 1").close();
+    });
+    database.setAutoTransaction(true);
+
+    try (final ResultSet rs = database.command("sql", "MOVE VERTEX (SELECT FROM Issue14552MandSource) TO TYPE:Issue14552MandTarget REMOVE s")) {
+      final Result moved = rs.next();
+      assertThat(moved.hasProperty("s")).isFalse();
+      assertThat(moved.<Integer>getProperty("keep")).isEqualTo(1);
+    }
+    assertThat(countRecords("Issue14552MandSource")).isZero();
+    assertThat(countRecords("Issue14552MandTarget")).isEqualTo(1);
+  }
+
+  /**
+   * A move re-creates the vertex, so a READONLY property of the target type can be given by the statement even when the type does not
+   * change, as INSERT INTO gives it: what the record holds after the move is a new record's, not the update of the old one.
+   */
+  @Test
+  void aMoveInsideOneTypeCanGiveItsReadonlyProperty() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552SameType").createProperty("r", Type.STRING).setReadonly(true);
+      database.command("sql", "CREATE VERTEX Issue14552SameType SET r = 'old'").close();
+    });
+    database.setAutoTransaction(true);
+
+    try (final ResultSet rs = database.command("sql", "MOVE VERTEX (SELECT FROM Issue14552SameType) TO TYPE:Issue14552SameType SET r = 'new'")) {
+      assertThat(rs.next().<String>getProperty("r")).isEqualTo("new");
+    }
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Issue14552SameType")) {
+      assertThat(rs.next().<String>getProperty("r")).isEqualTo("new");
+      assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  /** A SET expression reads the properties the vertex holds, as before the move: the record it is written to starts as a copy of them. */
+  @Test
+  void aSetExpressionReadsThePropertiesOfTheMovedVertex() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552ExprSource");
+      database.getSchema().createVertexType("Issue14552ExprTarget");
+      database.command("sql", "CREATE VERTEX Issue14552ExprSource SET a = 1, b = 5").close();
+    });
+    database.setAutoTransaction(true);
+
+    try (final ResultSet rs = database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552ExprSource) TO TYPE:Issue14552ExprTarget SET a = b, b = a, sum = a + b")) {
+      final Result moved = rs.next();
+      assertThat(moved.<Integer>getProperty("a")).as("every right-hand side reads the row as it was").isEqualTo(5);
+      assertThat(moved.<Integer>getProperty("b")).isEqualTo(1);
+      assertThat(moved.<Integer>getProperty("sum")).isEqualTo(6);
+    }
+  }
+
   // ---- #7148: moving a vertex must not reverse incoming edges ----
 
   /** Regression test for issue #7148. */
@@ -830,5 +1165,403 @@ class MoveVertexStatementExecutionTest extends TestHelper {
       assertThat(result.hasNext()).isFalse();
       return moved;
     }
+  }
+
+  /**
+   * Issue #14810: a source record that is not a vertex (an edge, a document) is refused with a client error before the SET,
+   * MERGE, CONTENT or REMOVE of the statement is applied to it. It used to be passed through unmoved, and the update steps
+   * then wrote to it: the statement answered success, moved nothing and changed the edge or wiped the document.
+   */
+  @Test
+  void moveVertexRefusesAnEdgeOrADocumentAndLeavesItUnchanged() {
+    final String vertexType = "testMoveNonVertexV";
+    final String targetType = "testMoveNonVertexW";
+    final String edgeType = "testMoveNonVertexE";
+    final String documentType = "testMoveNonVertexD";
+    database.getSchema().createVertexType(vertexType);
+    database.getSchema().createVertexType(targetType);
+    database.getSchema().createEdgeType(edgeType);
+    database.getSchema().createDocumentType(documentType);
+    database.setAutoTransaction(true);
+
+    final String v1 = database.command("sql", "CREATE VERTEX " + vertexType + " SET k = 1").next().getIdentity().get().toString();
+    final String v2 = database.command("sql", "CREATE VERTEX " + vertexType + " SET k = 2").next().getIdentity().get().toString();
+    final String edge = database.command("sql", "CREATE EDGE " + edgeType + " FROM " + v1 + " TO " + v2 + " SET w = 1").next()
+        .getIdentity().get().toString();
+    final String document = database.command("sql", "INSERT INTO " + documentType + " SET k = 3").next().getIdentity().get()
+        .toString();
+
+    assertThatThrownBy(() -> database.command("sql", "MOVE VERTEX (SELECT FROM " + edgeType + ") TO TYPE:" + targetType + " SET w = 99")
+        .close()).isInstanceOf(TypeMismatchException.class).hasMessageContaining(edge).hasMessageContaining("is not a vertex");
+    assertThatThrownBy(() -> database.command("sql", "MOVE VERTEX " + edge + " TO TYPE:" + targetType + " MERGE {\"w\": 98}").close())
+        .isInstanceOf(TypeMismatchException.class);
+    assertThatThrownBy(
+        () -> database.command("sql", "MOVE VERTEX (SELECT FROM " + documentType + ") TO TYPE:" + targetType + " CONTENT {\"gone\": true}")
+            .close()).isInstanceOf(TypeMismatchException.class).hasMessageContaining(document).hasMessageContaining("is not a vertex");
+    assertThatThrownBy(() -> database.command("sql", "MOVE VERTEX " + document + " TO BUCKET:" + database.getSchema().getType(targetType)
+        .getBuckets(false).getFirst().getName() + " REMOVE k").close()).isInstanceOf(TypeMismatchException.class);
+
+    try (final ResultSet rs = database.query("sql", "SELECT FROM " + edge)) {
+      final Result read = rs.next();
+      assertThat(read.getElement().get().getTypeName()).isEqualTo(edgeType);
+      assertThat(read.<Integer>getProperty("w")).as("the edge kept its w").isEqualTo(1);
+    }
+    try (final ResultSet rs = database.query("sql", "SELECT FROM " + document)) {
+      final Result read = rs.next();
+      assertThat(read.<Integer>getProperty("k")).as("the document kept its k").isEqualTo(3);
+      assertThat(read.hasProperty("gone")).isFalse();
+    }
+    assertThat(countRecords(targetType)).isEqualTo(0);
+    assertThat(countRecords(vertexType)).isEqualTo(2);
+  }
+
+  /**
+   * Issue #14810: a source that mixes vertices and a record that is not a vertex fails as a whole. The vertex moved ahead of the
+   * edge is rolled back with the statement's auto-transaction, so nothing is moved.
+   */
+  @Test
+  void moveVertexOfAMixedSourceMovesNothing() {
+    final String vertexType = "testMoveMixedV";
+    final String targetType = "testMoveMixedW";
+    final String edgeType = "testMoveMixedE";
+    database.getSchema().createVertexType(vertexType);
+    database.getSchema().createVertexType(targetType);
+    database.getSchema().createEdgeType(edgeType);
+    database.setAutoTransaction(true);
+
+    // The edge does not touch the vertex moved ahead of it: moving a vertex re-creates its own edges under new RIDs
+    final String v1 = database.command("sql", "CREATE VERTEX " + vertexType + " SET k = 1").next().getIdentity().get().toString();
+    final String v2 = database.command("sql", "CREATE VERTEX " + vertexType + " SET k = 2").next().getIdentity().get().toString();
+    final String v3 = database.command("sql", "CREATE VERTEX " + vertexType + " SET k = 3").next().getIdentity().get().toString();
+    final String edge = database.command("sql", "CREATE EDGE " + edgeType + " FROM " + v2 + " TO " + v3).next().getIdentity().get()
+        .toString();
+
+    assertThatThrownBy(() -> database.command("sql", "MOVE VERTEX (SELECT FROM [" + v1 + ", " + edge + "]) TO TYPE:" + targetType + " SET moved = true")
+        .close()).isInstanceOf(TypeMismatchException.class);
+    assertThat(database.isTransactionActive()).isFalse();
+
+    assertThat(countRecords(vertexType)).as("the vertex ahead of the edge was not moved").isEqualTo(3);
+    assertThat(countRecords(targetType)).isEqualTo(0);
+    try (final ResultSet rs = database.query("sql", "SELECT FROM " + v1)) {
+      assertThat(rs.next().hasProperty("moved")).isFalse();
+    }
+  }
+
+  /**
+   * Issue #14810: the refusal comes before the statement's operations run, so none of them reaches the record. A MERGE whose
+   * payload is not a map would raise its own error if it ran first; inside a transaction the caller opened, the document is
+   * read back unchanged in that same transaction, before any rollback could hide a write.
+   */
+  @Test
+  void moveVertexRefusesANonVertexBeforeAnyOperationRuns() {
+    final String targetType = "testMoveBeforeOpsW";
+    final String documentType = "testMoveBeforeOpsD";
+    database.getSchema().createVertexType(targetType);
+    database.getSchema().createDocumentType(documentType);
+    database.setAutoTransaction(true);
+
+    final String document = database.command("sql", "INSERT INTO " + documentType + " SET k = 3").next().getIdentity().get()
+        .toString();
+
+    assertThatThrownBy(() -> database.command("sql", "MOVE VERTEX " + document + " TO TYPE:" + targetType + " MERGE :payload",
+        Map.of("payload", "x")).close()).isInstanceOf(TypeMismatchException.class).hasMessageContaining(document)
+        .hasMessageContaining("is not a vertex");
+
+    database.begin();
+    try {
+      assertThatThrownBy(() -> database.command("sql", "MOVE VERTEX " + document + " TO TYPE:" + targetType + " CONTENT {\"gone\": true}")
+          .close()).isInstanceOf(TypeMismatchException.class).hasMessageContaining("is not a vertex");
+      try (final ResultSet rs = database.query("sql", "SELECT FROM " + document)) {
+        final Result read = rs.next();
+        assertThat(read.<Integer>getProperty("k")).as("the document kept its k in the caller's transaction").isEqualTo(3);
+        assertThat(read.hasProperty("gone")).isFalse();
+      }
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+    assertThat(countRecords(targetType)).isEqualTo(0);
+  }
+
+  // ---- #15537: every vertex the source names when the statement starts is moved exactly once (the Halloween problem) ----
+
+  /** The names of the vertices the action creates and deletes, in the order it does: a vertex moved once is in each list once. */
+  private record Moves(List<Object> created, List<Object> deleted) {
+  }
+
+  private Moves movesOf(final Runnable action) {
+    final Moves moves = new Moves(new ArrayList<>(), new ArrayList<>());
+    final BeforeRecordCreateListener onCreate = record -> {
+      if (record instanceof Vertex vertex)
+        moves.created.add(vertex.get("name"));
+      return true;
+    };
+    final BeforeRecordDeleteListener onDelete = record -> {
+      if (record instanceof Vertex vertex)
+        moves.deleted.add(vertex.get("name"));
+      return true;
+    };
+    database.getEvents().registerListener(onCreate).registerListener(onDelete);
+    try {
+      action.run();
+    } finally {
+      database.getEvents().unregisterListener(onCreate).unregisterListener(onDelete);
+    }
+    return moves;
+  }
+
+  /** Runs the statement and returns how many rows it answered. */
+  private int run(final String statement, final Object... args) {
+    int rows = 0;
+    try (final ResultSet rs = database.command("sql", statement, args)) {
+      for (; rs.hasNext(); rs.next())
+        ++rows;
+    }
+    return rows;
+  }
+
+  private List<Object> namesOf(final String query) {
+    try (final ResultSet rs = database.query("sql", query)) {
+      return rs.stream().map(r -> (Object) r.getProperty("name")).toList();
+    }
+  }
+
+  /** A type of 3 buckets with {@code count} vertices named 0, 1, 2..., each with an edge to the next one, the last one to the first. */
+  private void createRing(final String type, final int count) {
+    run("CREATE VERTEX TYPE " + type + " BUCKETS 3");
+    run("CREATE PROPERTY " + type + ".name INTEGER");
+    run("CREATE EDGE TYPE " + type + "Edge");
+    database.transaction(() -> {
+      final List<MutableVertex> vertices = new ArrayList<>();
+      for (int i = 0; i < count; i++)
+        vertices.add(database.newVertex(type).set("name", i).save());
+      for (int i = 0; i < count; i++)
+        vertices.get(i).newEdge(type + "Edge", vertices.get((i + 1) % count), "seq", i);
+    });
+    database.setAutoTransaction(true);
+  }
+
+  /** Every vertex of the ring is there once and still has its edge to the next one. */
+  private void assertRing(final String type, final int count) {
+    final List<Object> names = IntStream.range(0, count).<Object>mapToObj(i -> i).toList();
+    assertThat(namesOf("SELECT name FROM " + type + " ORDER BY name")).isEqualTo(names);
+    try (final ResultSet rs = database.query("sql", "SELECT FROM " + type)) {
+      while (rs.hasNext()) {
+        final Vertex vertex = rs.next().getVertex().orElseThrow();
+        final int name = vertex.getInteger("name");
+        assertThat(vertex.countEdges(Vertex.DIRECTION.OUT, null)).as("out edges of " + name).isEqualTo(1);
+        assertThat(vertex.countEdges(Vertex.DIRECTION.IN, null)).as("in edges of " + name).isEqualTo(1);
+        assertThat(vertex.getVertices(Vertex.DIRECTION.OUT).iterator().next().getInteger("name")).isEqualTo((name + 1) % count);
+        assertThat(vertex.getEdges(Vertex.DIRECTION.OUT).iterator().next().getInteger("seq")).isEqualTo(name);
+      }
+    }
+    assertThat(countRecords(type + "Edge")).isEqualTo(count);
+  }
+
+  /** The reproduction of the issue: moving 'a' re-creates its edge to 'b', which brings the page 'a' lands on into the transaction. */
+  @Test
+  void aVertexMovedIntoABucketTheScanHasNotReachedIsMovedOnce() {
+    run("CREATE VERTEX TYPE MoveOnce BUCKETS 3");
+    run("CREATE EDGE TYPE MoveOnceEdge");
+    final List<Bucket> buckets = database.getSchema().getType("MoveOnce").getBuckets(false);
+    database.transaction(() -> {
+      run("INSERT INTO BUCKET:" + buckets.get(0).getName() + " SET name = 'a'");
+      run("INSERT INTO BUCKET:" + buckets.get(1).getName() + " SET name = 'b'");
+      run("CREATE EDGE MoveOnceEdge FROM (SELECT FROM MoveOnce WHERE name = 'a') TO (SELECT FROM MoveOnce WHERE name = 'b')");
+    });
+    database.setAutoTransaction(true);
+
+    final Moves moves = movesOf(() -> assertThat(
+        run("MOVE VERTEX (SELECT FROM MoveOnce WHERE name = 'a') TO BUCKET:" + buckets.get(1).getName())).isEqualTo(1));
+
+    assertThat(moves.created).containsExactly("a");
+    assertThat(moves.deleted).containsExactly("a");
+    assertThat(namesOf("SELECT out().name[0] AS name FROM MoveOnce WHERE name = 'a'")).containsExactly("b");
+    assertThat(countRecords("MoveOnce")).isEqualTo(2);
+    assertThat(countRecords("MoveOnceEdge")).isEqualTo(1);
+  }
+
+  /** Every vertex of a type moved inside it, each connected to others the statement moves too: by a scan, an index, an OR and in batches. */
+  @Test
+  void connectedVerticesMovedInsideTheirOwnTypeAreMovedOnce() {
+    final int count = 250;
+    createRing("MoveRing", count);
+    run("CREATE INDEX ON MoveRing (name) NOTUNIQUE");
+    final String bucket = database.getSchema().getType("MoveRing").getBuckets(false).get(1).getName();
+
+    for (final String statement : new String[] { //
+        "MOVE VERTEX (SELECT FROM MoveRing) TO TYPE:MoveRing", //
+        "MOVE VERTEX (SELECT FROM MoveRing) TO TYPE:MoveRing BATCH 7", //
+        "MOVE VERTEX (SELECT FROM MoveRing WHERE name >= 0) TO TYPE:MoveRing", //
+        "MOVE VERTEX (SELECT FROM MoveRing WHERE name < 200 OR name > 100) TO TYPE:MoveRing BATCH 10", //
+        "MOVE VERTEX (SELECT @rid FROM MoveRing) TO TYPE:MoveRing", //
+        "MOVE VERTEX (SELECT FROM MoveRing) TO BUCKET:" + bucket }) {
+      final Moves moves = movesOf(() -> assertThat(run(statement)).as(statement).isEqualTo(count));
+      assertThat(moves.created).as(statement).hasSize(count).doesNotHaveDuplicates();
+      assertThat(moves.deleted).as(statement).hasSize(count).doesNotHaveDuplicates();
+      assertRing("MoveRing", count);
+    }
+  }
+
+  /** A source that reads the target type through its super type. */
+  @Test
+  void aMoveFromASuperTypeToItsSubTypeMovesEachVertexOnce() {
+    final int count = 100;
+    createRing("MoveSuper", count);
+    run("CREATE VERTEX TYPE MoveSub EXTENDS MoveSuper");
+
+    final Moves moves = movesOf(() -> assertThat(run("MOVE VERTEX (SELECT FROM MoveSuper) TO TYPE:MoveSub")).isEqualTo(count));
+
+    assertThat(moves.created).hasSize(count).doesNotHaveDuplicates();
+    assertThat(countRecords("MoveSub")).isEqualTo(count);
+    assertRing("MoveSuper", count);
+  }
+
+  /** The source walks the edge list the moves rewrite: no scan and no index reads the target, and every neighbour is still moved once. */
+  @Test
+  void theNeighboursOfAVertexAreMovedOnce() {
+    final int count = 300;
+    for (final String type : new String[] { "MoveHub", "MoveLeaf", "MoveLeafTarget" })
+      run("CREATE VERTEX TYPE " + type);
+    run("CREATE EDGE TYPE MoveHubEdge");
+    database.transaction(() -> {
+      final MutableVertex hub = database.newVertex("MoveHub").save();
+      for (int i = 0; i < count; i++)
+        hub.newEdge("MoveHubEdge", database.newVertex("MoveLeaf").set("name", i).save());
+    });
+    database.setAutoTransaction(true);
+
+    for (final String statement : new String[] { //
+        "MOVE VERTEX (SELECT expand(out('MoveHubEdge')) FROM MoveHub) TO TYPE:MoveLeafTarget", //
+        "MOVE VERTEX (SELECT expand(out('MoveHubEdge')) FROM MoveHub) TO TYPE:MoveLeaf BATCH 10", //
+        "MOVE VERTEX (SELECT FROM (TRAVERSE out('MoveHubEdge') FROM MoveHub)) TO TYPE:MoveLeafTarget" }) {
+      final int expected = statement.contains("TRAVERSE") ? count + 1 : count;
+      final Moves moves = movesOf(() -> assertThat(run(statement)).as(statement).isEqualTo(expected));
+      assertThat(moves.created).as(statement).hasSize(expected).doesNotHaveDuplicates();
+    }
+    assertThat(countRecords("MoveHub") + countRecords("MoveLeaf")).isZero();
+    assertThat(countRecords("MoveHubEdge")).isEqualTo(count);
+  }
+
+  /** The vertices are moved in the order of the source, which a CONTENT array gives its items by. */
+  @Test
+  void theOrderOfTheSourceIsKept() {
+    createRing("MoveOrdered", 6);
+
+    final Moves moves = movesOf(() -> run("MOVE VERTEX (SELECT FROM MoveOrdered ORDER BY name DESC LIMIT 3) TO TYPE:MoveOrdered CONTENT ?",
+        List.of(Map.of("name", 15), Map.of("name", 14), Map.of("name", 13))));
+
+    assertThat(moves.deleted).containsExactly(5, 4, 3);
+    assertThat(moves.created).containsExactly(15, 14, 13);
+  }
+
+  /** A vertex the source returns more than once is moved once. */
+  @Test
+  void aVertexTheSourceReturnsTwiceIsMovedOnce() {
+    createRing("MoveTwice", 4);
+
+    final Moves moves = movesOf(() -> run("MOVE VERTEX (SELECT expand(both()) FROM MoveTwice) TO TYPE:MoveTwice BATCH 1"));
+
+    assertThat(moves.created).hasSize(4).doesNotHaveDuplicates();
+    assertRing("MoveTwice", 4);
+  }
+
+  /** A row that is not a record and names none is refused, and nothing is moved. */
+  @Test
+  void aRowThatNamesNoRecordIsRefused() {
+    createRing("MoveNoRecord", 4);
+
+    final Moves moves = movesOf(
+        () -> assertThatThrownBy(() -> run("MOVE VERTEX (SELECT name FROM MoveNoRecord) TO TYPE:MoveNoRecord")).isInstanceOf(
+            InvalidArgumentException.class).hasMessageContaining("is not a record"));
+
+    assertThat(moves.deleted).isEmpty();
+    assertRing("MoveNoRecord", 4);
+  }
+
+  /** The addresses the statement holds are charged to the heap budget of the queries, and given back when it ends, also when it fails. */
+  @Test
+  void theBarrierGivesItsHeapBack() {
+    createRing("MoveHeap", 3_000);
+    final long baseline = QueryHeapBudget.getReservedBytes();
+
+    assertThat(run("MOVE VERTEX (SELECT FROM MoveHeap) TO TYPE:MoveHeap")).isEqualTo(3_000);
+    assertThat(QueryHeapBudget.getReservedBytes()).isEqualTo(baseline);
+
+    assertThatThrownBy(() -> run("MOVE VERTEX (SELECT FROM MoveHeapEdge) TO TYPE:MoveHeap")).isInstanceOf(TypeMismatchException.class);
+    assertThat(QueryHeapBudget.getReservedBytes()).isEqualTo(baseline);
+    assertRing("MoveHeap", 3_000);
+  }
+
+  /** The SET reads the variables a LET of the source bound for the vertex being moved, not the ones of the last vertex of the source. */
+  @Test
+  void aSetReadsTheLetVariablesOfItsOwnVertex() {
+    createRing("MoveLet", 5);
+    run("CREATE VERTEX TYPE MoveLetTarget");
+    // NULL FOR THE VERTEX 2: IT MUST NOT READ THE VALUE OF ANOTHER ONE
+    database.transaction(() -> run("UPDATE MoveLet SET label = 'l' + name WHERE name <> 2"));
+
+    for (final String source : new String[] { //
+        "SELECT FROM MoveLet LET $x = label", //
+        "SELECT FROM MoveLet LET $x = label ORDER BY name DESC", //
+        "SELECT FROM (SELECT FROM MoveLet LET $x = label)", //
+        "SELECT @rid FROM MoveLet LET $x = label" }) {
+      database.begin();
+      try {
+        assertThat(run("MOVE VERTEX (" + source + ") TO TYPE:MoveLetTarget SET copied = $x, twice = $x")).as(source).isEqualTo(5);
+        try (final ResultSet rs = database.query("sql", "SELECT FROM MoveLetTarget")) {
+          while (rs.hasNext()) {
+            final Result moved = rs.next();
+            assertThat(moved.<String>getProperty("copied")).as(source).isEqualTo(moved.getProperty("label"));
+          }
+        }
+      } finally {
+        database.rollback();
+      }
+    }
+    run("MOVE VERTEX (SELECT FROM MoveLet LET $n = (SELECT name FROM MoveLet WHERE name = $parent.$current.name)) "
+        + "TO TYPE:MoveLetTarget SET copied = $n[0].name");
+    try (final ResultSet rs = database.query("sql", "SELECT FROM MoveLetTarget")) {
+      int rows = 0;
+      for (; rs.hasNext(); ++rows) {
+        final Result moved = rs.next();
+        assertThat(moved.<Integer>getProperty("copied")).isEqualTo(moved.<Integer>getProperty("name"));
+      }
+      assertThat(rows).isEqualTo(5);
+    }
+  }
+
+  /** An edge of a vertex ahead of it in the source is gone once that vertex is moved: it is refused all the same, not skipped. */
+  @Test
+  void anEdgeOfAVertexAheadOfItInTheSourceIsRefused() {
+    createRing("MoveEdgeAhead", 3);
+    final Vertex vertex;
+    try (final ResultSet rs = database.query("sql", "SELECT FROM MoveEdgeAhead WHERE name = 0")) {
+      vertex = rs.next().getVertex().orElseThrow();
+    }
+    final RID edge = vertex.getEdges(Vertex.DIRECTION.OUT).iterator().next().getIdentity();
+
+    for (final String source : new String[] { "SELECT FROM [" + vertex.getIdentity() + "," + edge + "]",
+        "SELECT @rid FROM [" + vertex.getIdentity() + "," + edge + "]" }) {
+      final Moves moves = movesOf(
+          () -> assertThatThrownBy(() -> run("MOVE VERTEX (" + source + ") TO TYPE:MoveEdgeAhead")).as(source)
+              .isInstanceOf(TypeMismatchException.class).hasMessageContaining("edge " + edge));
+      assertThat(moves.deleted).as("refused before the first move").isEmpty();
+    }
+    assertRing("MoveEdgeAhead", 3);
+  }
+
+  /** A projected {@code @rid} that names no stored record fails the statement before the first move, it is not skipped. */
+  @Test
+  void aProjectedRidOfAMissingRecordIsRefused() {
+    createRing("MoveMissing", 3);
+    final int bucketId = database.getSchema().getType("MoveMissing").getBuckets(false).getFirst().getFileId();
+
+    final Moves moves = movesOf(() -> assertThatThrownBy(
+        () -> run("MOVE VERTEX (SELECT ? AS `@rid`) TO TYPE:MoveMissing", database.newRID(bucketId, 1_000))).isInstanceOf(
+        RecordNotFoundException.class));
+
+    assertThat(moves.deleted).isEmpty();
+    assertRing("MoveMissing", 3);
   }
 }

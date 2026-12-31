@@ -20,13 +20,17 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
+import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.schema.Type;
 
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
@@ -262,6 +266,159 @@ public class InsertOnDuplicateKeySkipTest extends TestHelper {
     result.close();
 
     assertThat(database.countType("Ticket", true)).isEqualTo(2);
+  }
+
+  @Test
+  void skipsARecordWhoseKeyComesFromADefault() {
+    createCouponTypeWithDefaultCode();
+    database.command("sql", "INSERT INTO Coupon SET n = 1");
+    database.commit();
+    database.begin();
+
+    final Result skipped = database.command("sql", "INSERT INTO Coupon SET n = 2 ON DUPLICATE KEY SKIP").next();
+    assertThat(skipped.<Boolean>getProperty("@skipped")).isTrue();
+    assertThat(skipped.<String>getProperty("code")).isEqualTo("none");
+    assertThat(skipped.<List<Object>>getProperty("@duplicateKeys")).containsExactly("none");
+    assertThat(skipped.<Integer>getProperty("n")).isEqualTo(2);
+
+    // a value that the statement sets, and a NULL it sets on purpose, are not replaced by the default
+    assertThat(database.command("sql", "INSERT INTO Coupon SET code = 'other' ON DUPLICATE KEY SKIP").next().<Boolean>getProperty("@skipped")).isNull();
+    assertThat(database.command("sql", "INSERT INTO Coupon SET code = null ON DUPLICATE KEY SKIP").next().<Boolean>getProperty("@skipped")).isNull();
+    database.commit();
+    database.begin();
+    assertThat(database.countType("Coupon", true)).isEqualTo(3);
+    assertThat(database.query("sql", "SELECT FROM Coupon WHERE code = 'none'").next().<Integer>getProperty("n")).isEqualTo(1);
+  }
+
+  @Test
+  void skipsARecordThatGetsTheDefaultKeyOfAnEarlierRecordInTheSameBatch() {
+    createCouponTypeWithDefaultCode();
+
+    final ResultSet result = database.command("sql",
+        "INSERT INTO Coupon CONTENT [ {\"n\":1}, {\"n\":2}, {\"code\":\"other\",\"n\":3} ] ON DUPLICATE KEY SKIP");
+    assertThat(result.next().<Boolean>getProperty("@skipped")).isNull();
+    assertThat(result.next().<Boolean>getProperty("@skipped")).isTrue();
+    assertThat(result.next().<Boolean>getProperty("@skipped")).isNull();
+    result.close();
+
+    database.commit();
+    database.begin();
+    final ResultSet rows = database.query("sql", "SELECT n FROM Coupon ORDER BY n");
+    assertThat(rows.stream().map(row -> row.<Integer>getProperty("n")).toList()).containsExactly(1, 3);
+  }
+
+  @Test
+  void aDefaultIsEvaluatedOnceForARecord() {
+    try (final Counter counter = new Counter()) {
+      database.getSchema().createDocumentType("Ordered").createProperty("position", Type.LONG).setDefaultValue("numbers_of_a_test()");
+      database.command("sql", "CREATE INDEX ON Ordered (position) UNIQUE");
+      counter.calls.set(0);
+
+      final ResultSet result = database.command("sql",
+          "INSERT INTO Ordered CONTENT [ {\"n\":1}, {\"n\":2}, {\"n\":3} ] ON DUPLICATE KEY SKIP");
+      assertThat(result.stream().map(row -> row.<Long>getProperty("position")).toList()).containsExactly(1L, 2L, 3L);
+      result.close();
+      assertThat(counter.calls.get()).isEqualTo(3);
+    }
+  }
+
+  @Test
+  void aSkippedRecordThatSetsItsKeyEvaluatesNoDefault() {
+    createProductTypeWithUniqueSku();
+    try (final Counter counter = new Counter()) {
+      database.getSchema().getType("Product").createProperty("position", Type.LONG).setDefaultValue("numbers_of_a_test()");
+      database.command("sql", "INSERT INTO Product SET sku = 'A1', position = 0");
+      counter.calls.set(0);
+
+      final ResultSet result = database.command("sql",
+          "INSERT INTO Product CONTENT [ {\"sku\":\"A1\"}, {\"sku\":\"A1\"}, {\"sku\":\"A2\"} ] ON DUPLICATE KEY SKIP");
+      assertThat(result.stream().map(row -> row.<Long>getProperty("position")).toList()).containsExactly(null, null, 1L);
+      result.close();
+      assertThat(counter.calls.get()).isEqualTo(1);
+    }
+  }
+
+  /** A composite key with one part set and the other from a default: asked about before the default, it is the key (a, null). */
+  @Test
+  void aCompositeKeyIsAskedAboutWithThePartThatComesFromADefault() {
+    database.command("sql", "CREATE DOCUMENT TYPE Seat");
+    database.command("sql", "CREATE PROPERTY Seat.room STRING");
+    database.command("sql", "CREATE PROPERTY Seat.row STRING (default 'A')");
+    database.command("sql", "CREATE INDEX ON Seat (room, row) UNIQUE");
+    database.command("sql", "INSERT INTO Seat SET room = 'r1', n = 1");
+    database.command("sql", "INSERT INTO Seat SET room = 'r2', row = null, n = 2");
+    database.commit();
+    database.begin();
+
+    final ResultSet result = database.command("sql",
+        "INSERT INTO Seat CONTENT [ {\"room\":\"r1\",\"n\":3}, {\"room\":\"r2\",\"n\":4}, {\"room\":\"r1\",\"row\":\"B\",\"n\":5} ] ON DUPLICATE KEY SKIP");
+    // (r1, 'A') is taken
+    final Result skipped = result.next();
+    assertThat(skipped.<Boolean>getProperty("@skipped")).isTrue();
+    assertThat(skipped.<List<Object>>getProperty("@duplicateKeys")).containsExactly("r1", "A");
+    // (r2, null) is taken, and this record is (r2, 'A'): it is not a duplicate
+    assertThat(result.next().<Boolean>getProperty("@skipped")).isNull();
+    assertThat(result.next().<Boolean>getProperty("@skipped")).isNull();
+    result.close();
+
+    database.commit();
+    database.begin();
+    final ResultSet rows = database.query("sql", "SELECT n FROM Seat ORDER BY n");
+    assertThat(rows.stream().map(row -> row.<Integer>getProperty("n")).toList()).containsExactly(1, 2, 4, 5);
+  }
+
+  /** With two unique indexes, a duplicate on the key the record sets is found before the default of the other key is evaluated. */
+  @Test
+  void aRecordSkippedForTheKeyItSetsEvaluatesNoDefaultOfAnotherKey() {
+    createProductTypeWithUniqueSku();
+    try (final Counter counter = new Counter()) {
+      database.getSchema().getType("Product").createProperty("position", Type.LONG).setDefaultValue("numbers_of_a_test()");
+      database.command("sql", "CREATE INDEX ON Product (position) UNIQUE");
+      database.command("sql", "INSERT INTO Product SET sku = 'A1', position = 2");
+      counter.calls.set(0);
+
+      final ResultSet result = database.command("sql",
+          "INSERT INTO Product CONTENT [ {\"sku\":\"A1\"}, {\"sku\":\"A2\"}, {\"sku\":\"A3\"}, {\"sku\":\"A4\"} ] ON DUPLICATE KEY SKIP");
+      // A1: a duplicate by its sku, no default. A2: position 1. A3: position 2, a duplicate by its default. A4: position 3
+      final List<Result> rows = result.stream().toList();
+      result.close();
+      assertThat(rows.stream().map(row -> row.<Boolean>getProperty("@skipped")).toList()).containsExactly(true, null, true, null);
+      assertThat(rows.stream().map(row -> row.<Long>getProperty("position")).toList()).containsExactly(null, 1L, 2L, 3L);
+      assertThat(rows.get(0).<String>getProperty("@duplicateIndex")).isEqualTo("Product[sku]");
+      assertThat(rows.get(2).<String>getProperty("@duplicateIndex")).isEqualTo("Product[position]");
+      assertThat(counter.calls.get()).isEqualTo(3);
+    }
+  }
+
+  /** A function for a default that has a side effect: the numbers from 1, one for each evaluation. */
+  private static final class Counter extends SQLFunctionAbstract implements AutoCloseable {
+    private final AtomicLong calls = new AtomicLong();
+
+    private Counter() {
+      super("numbers_of_a_test");
+      DefaultSQLFunctionFactory.getInstance().register(this);
+    }
+
+    @Override
+    public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
+        final CommandContext context) {
+      return calls.incrementAndGet();
+    }
+
+    @Override
+    public String getSyntax() {
+      return "numbers_of_a_test()";
+    }
+
+    @Override
+    public void close() {
+      DefaultSQLFunctionFactory.getInstance().unregister(getName());
+    }
+  }
+
+  private void createCouponTypeWithDefaultCode() {
+    database.getSchema().createDocumentType("Coupon").createProperty("code", Type.STRING).setDefaultValue("'none'");
+    database.command("sql", "CREATE INDEX ON Coupon (code) UNIQUE");
   }
 
   @Test

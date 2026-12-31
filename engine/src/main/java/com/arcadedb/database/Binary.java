@@ -835,11 +835,9 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
    * @return the binary copy
    */
   public Binary slice() {
-    // Use duplicate() to create independent ByteBuffer with own position/limit
-    // This fixes issue #1509: prevents concurrent threads from interfering with each other
-    final ByteBuffer duplicate = buffer.duplicate();
-    duplicate.rewind();
-    return new Binary(duplicate.slice());
+    // The absolute slice allocates one buffer and never touches the position of the shared one, so concurrent readers do not
+    // interfere with each other (#1509, #14033)
+    return new Binary(buffer.slice(0, buffer.limit()));
   }
 
   /**
@@ -850,11 +848,9 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
    * @return the binary copy
    */
   public Binary slice(final int position) {
-    // Use duplicate() to create independent ByteBuffer with own position/limit
-    // This fixes issue #1509: prevents concurrent threads from interfering with each other
-    final ByteBuffer duplicate = buffer.duplicate();
-    duplicate.position(position);
-    return new Binary(duplicate.slice());
+    if (position < 0 || position > buffer.limit())
+      throw new IllegalArgumentException("Invalid slice: position=" + position + " limit=" + buffer.limit());
+    return new Binary(buffer.slice(position, buffer.limit() - position));
   }
 
   /**
@@ -866,14 +862,11 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
    * @return the binary copy
    */
   public Binary slice(final int position, final int length) {
-    // Use duplicate() to create independent ByteBuffer with own position/limit
-    // This fixes issue #1509: prevents concurrent threads from interfering with each other
-    final ByteBuffer duplicate = buffer.duplicate();
-    duplicate.position(position);
-    final ByteBuffer result = duplicate.slice();
-    result.position(length);
-    result.flip();
-    return new Binary(result);
+    // Written as a subtraction because position + length can overflow
+    if (position < 0 || length < 0 || length > buffer.limit() - position)
+      throw new IllegalArgumentException(
+          "Invalid slice: position=" + position + " length=" + length + " limit=" + buffer.limit());
+    return new Binary(buffer.slice(position, length));
   }
 
   @Override

@@ -40,6 +40,9 @@ ARCADEDB_DOCKER_IMAGE=arcadedata/arcadedb:latest npm test
 The `ARCADEDB_DOCKER_IMAGE` env var selects the image under test (CI passes the
 branch-built image); it defaults to `arcadedata/arcadedb:latest`.
 
+The server imports the OpenBeer dataset from GitHub when it starts. To use a local
+copy instead, as CI does, set `ARCADEDB_E2E_DATASET` to the path of `OpenBeer.gz`.
+
 ### Local (macOS) note
 
 CONN-003 (`neo4j://` routing) exercises the driver's routing-discovery path:

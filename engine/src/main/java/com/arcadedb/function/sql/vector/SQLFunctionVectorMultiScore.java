@@ -129,21 +129,20 @@ public class SQLFunctionVectorMultiScore extends SQLFunctionVectorAbstract {
     };
   }
 
+  // Math.max/Math.min, not a > / < seeded with scores[0]: a NaN never compares as larger or smaller, so a NaN in the first slot
+  // stayed the answer and a NaN anywhere else was skipped (#14475). A NaN now propagates wherever it is, as AVG and the
+  // vector.max / vector.min aggregates do
   private float max(final float[] scores) {
     float result = scores[0];
-    for (final float score : scores) {
-      if (score > result)
-        result = score;
-    }
+    for (final float score : scores)
+      result = Math.max(result, score);
     return result;
   }
 
   private float min(final float[] scores) {
     float result = scores[0];
-    for (final float score : scores) {
-      if (score < result)
-        result = score;
-    }
+    for (final float score : scores)
+      result = Math.min(result, score);
     return result;
   }
 

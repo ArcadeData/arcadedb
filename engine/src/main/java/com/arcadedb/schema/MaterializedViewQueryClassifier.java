@@ -20,6 +20,7 @@ package com.arcadedb.schema;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.grammar.SQLParser;
@@ -41,7 +42,7 @@ public class MaterializedViewQueryClassifier {
 
   public static boolean isSimple(final String sql, final Database database) {
     try {
-      final Statement parsed = ((DatabaseInternal) database).getStatementCache().get(sql);
+      final Statement parsed = StatementLengthLimit.allowing(sql, () -> ((DatabaseInternal) database).getStatementCache().get(sql));
       if (!(parsed instanceof SelectStatement select))
         return false;
 
@@ -90,7 +91,8 @@ public class MaterializedViewQueryClassifier {
       if (!isSimple(sql, database))
         return false;
 
-      final SelectStatement select = (SelectStatement) ((DatabaseInternal) database).getStatementCache().get(sql);
+      final SelectStatement select = (SelectStatement) StatementLengthLimit.allowing(sql,
+          () -> ((DatabaseInternal) database).getStatementCache().get(sql));
       if (select.getOrderBy() != null || select.getLimit() != null || select.getSkip() != null || select.getLetClause() != null
           || select.getUnwind() != null || select.getFacets() != null)
         return false;
@@ -125,7 +127,7 @@ public class MaterializedViewQueryClassifier {
         return false;
 
       // a subquery over the same type passes the type count, so count the select statements of the whole tree
-      return countSelects(new SQLAntlrParser(database).parseWithTree(sql).tree()) <= 1;
+      return countSelects(StatementLengthLimit.allowing(sql, () -> new SQLAntlrParser(database).parseWithTree(sql)).tree()) <= 1;
     } catch (final Exception e) {
       return false;
     }

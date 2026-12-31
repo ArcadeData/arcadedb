@@ -20,6 +20,7 @@ package com.arcadedb.database.async;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.log.LogManager;
 
 import java.util.logging.Level;
@@ -51,6 +52,8 @@ public class DatabaseAsyncUpdateRecord extends DatabaseAsyncAbstractTask {
     try {
       // The preconditions, the validation, the before/after-update listeners and the statistic are the database's,
       // shared with the synchronous update; a veto skips the success callback, as for the delete (issue #9987)
+      if (database.getTransactionIfExists() instanceof TransactionContext tx)
+        tx.validatesOutsideTheLock();
       if (!database.updateRecordWithEventsNoLock(record, onOkCallback == null))
         return;
 
