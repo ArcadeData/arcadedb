@@ -2,7 +2,7 @@
   <div class="d-flex align-items-center px-3 py-2" style="border-bottom: 1px solid var(--border-light);">
     <div class="flex-grow-1 d-flex align-items-center gap-3">
       <span style="font-size: 0.95rem; font-weight: 600; color: var(--text-primary);">
-        <i class="fa fa-tachometer-alt" style="color: var(--color-brand); margin-right: 6px;"></i>
+        <i class="fa fa-tachometer-alt" style="color: var(--color-brand-text); margin-right: 6px;"></i>
         Query Profiler
       </span>
       <span id="profilerRecordingBadge" style="display: none;" class="badge bg-danger">
@@ -65,7 +65,7 @@
 
     <!-- Per-database breakdown (collapsible) -->
     <div id="profilerDbBreakdown" style="display: none;">
-      <a class="text-decoration-none" style="font-size: 0.85rem; cursor: pointer; color: var(--color-brand);" data-bs-toggle="collapse" href="#profilerDbDetails">
+      <a class="text-decoration-none" style="font-size: 0.85rem; cursor: pointer; color: var(--color-brand-text);" data-bs-toggle="collapse" href="#profilerDbDetails">
         <i class="fa fa-database"></i> Per-database breakdown <i class="fa fa-chevron-down" style="font-size: 0.6rem;"></i>
       </a>
       <div class="collapse mt-1" id="profilerDbDetails">
@@ -150,7 +150,7 @@
       <div class="card" style="background: var(--bg-card); border: 1px solid var(--border-ddd);">
         <div class="card-header d-flex align-items-center justify-content-between" style="background: var(--bg-sidebar); border-bottom: 1px solid var(--border-ddd); padding: 8px 12px;">
           <span style="font-weight: 600; color: var(--text-primary); font-size: 0.9rem;">
-            <i class="fa fa-robot" style="color: var(--color-brand); margin-right: 6px;"></i>AI Analysis
+            <i class="fa fa-robot" style="color: var(--color-brand-text); margin-right: 6px;"></i>AI Analysis
           </span>
           <button class="btn btn-sm btn-link p-0" style="color: var(--text-muted);" data-on-click="studioHideById" data-args='["profilerAiPanel"]'>
             <i class="fa fa-times"></i>

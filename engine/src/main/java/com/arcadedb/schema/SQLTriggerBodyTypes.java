@@ -20,6 +20,7 @@ package com.arcadedb.schema;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.grammar.SQLParser;
 import com.arcadedb.query.sql.parser.Identifier;
@@ -138,7 +139,7 @@ final class SQLTriggerBodyTypes {
 
   private static ParseTree parse(final Database database, final String body) {
     try {
-      return new SQLAntlrParser(database).parseWithTree(body).tree();
+      return StatementLengthLimit.allowing(body, () -> new SQLAntlrParser(database).parseWithTree(body)).tree();
     } catch (final CommandSQLParsingException e) {
       return null;
     }

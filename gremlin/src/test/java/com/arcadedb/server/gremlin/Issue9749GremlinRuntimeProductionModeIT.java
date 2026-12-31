@@ -23,7 +23,6 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.server.ServerControlPlane;
-import org.apache.tinkerpop.gremlin.server.channel.WsAndHttpChannelizer;
 import org.junit.jupiter.api.Test;
 
 import java.net.URI;
@@ -36,7 +35,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Issue #9749, end to end: a server started in development mode whose Gremlin Server runs with {@code WsAndHttpChannelizer}
+ * Issue #9749, end to end: a server started in development mode whose Gremlin Server runs with a custom WebSocket channelizer
  * (which answers with the engine's own text) refuses {@code set server setting arcadedb.server.mode production}, and stays
  * in development mode, instead of reporting production mode while its Gremlin port keeps leaking.
  */
@@ -47,7 +46,7 @@ class Issue9749GremlinRuntimeProductionModeIT extends AbstractGremlinServerIT {
   protected void onServerConfiguration(final ContextConfiguration config) {
     super.onServerConfiguration(config);
     config.setValue(GlobalConfiguration.SERVER_MODE, "development");
-    config.setValue("gremlin.channelizer", WsAndHttpChannelizer.class.getName());
+    config.setValue("gremlin.channelizer", CustomWebSocketChannelizer.class.getName());
   }
 
   @Test
@@ -55,7 +54,7 @@ class Issue9749GremlinRuntimeProductionModeIT extends AbstractGremlinServerIT {
     final HttpResponse<String> response = executeServerCommand("set server setting arcadedb.server.mode production");
 
     assertThat(response.statusCode()).isEqualTo(400);
-    assertThat(response.body()).contains(WsAndHttpChannelizer.class.getName());
+    assertThat(response.body()).contains(CustomWebSocketChannelizer.class.getName());
     assertThat(getServer(0).isProductionMode()).isFalse();
     assertThat(getServer(0).getMode()).isEqualTo("development");
   }
@@ -65,7 +64,7 @@ class Issue9749GremlinRuntimeProductionModeIT extends AbstractGremlinServerIT {
     // The path gRPC's SetServerSetting takes
     assertThatThrownBy(() -> new ServerControlPlane(getServer(0)).setServerSetting("arcadedb.server.mode", "production"))
         .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining(WsAndHttpChannelizer.class.getName());
+        .hasMessageContaining(CustomWebSocketChannelizer.class.getName());
     assertThat(getServer(0).isProductionMode()).isFalse();
   }
 

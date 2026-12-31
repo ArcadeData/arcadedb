@@ -18,7 +18,6 @@
  */
 package com.arcadedb.query.opencypher.query;
 
-import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.TypeIndex;
@@ -30,16 +29,14 @@ import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.UnavailableIndex;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
-import java.util.WeakHashMap;
 import java.util.logging.Level;
 
 /**
@@ -73,9 +70,10 @@ final class CypherConstraintRegistry {
   /** The custom value of a type that records the properties an index declared for itself: {@code <prefix><index name>} (#13725). */
   static final String INDEX_DECLARED_PREFIX = "cypher.index.declared.";
   // One monitor per open database, held only by the constraint statements themselves: never the schema's own monitor, which
-  // the schema takes internally while it changes files. Weakly keyed by the database instance, so a database closed or
-  // dropped takes its monitor with it
-  private static final Map<Database, Object> LOCKS = Collections.synchronizedMap(new WeakHashMap<>());
+  // the schema takes internally while it changes files. Kept on the database instance, so a database closed or dropped takes its
+  // monitor with it. Not in a static map keyed by the database: two instances on one path are equal, so a weak map kept the key
+  // of the instance opened first and dropped the monitor of the open one when that first instance was collected (#15848)
+  private static final String LOCK_NAME = "cypher.constraint.lock";
 
   /** Changes the declared type of a property, keeping the rest of its declaration: the engine's retype. */
   @FunctionalInterface
@@ -112,9 +110,12 @@ final class CypherConstraintRegistry {
    * The monitor that serializes the constraint statements of a database, so checking a name and recording it are one step.
    * It is local to this JVM, which is enough: a constraint statement changes the schema, so in an HA cluster a replica forwards
    * it to the leader and only the leader runs it, and the replicas receive the recorded entries with the schema.
+   * <p>
+   * Every wrapper delegates {@link DatabaseInternal#getWrappers()} down to the embedded instance, so the monitor does not depend on
+   * which layer the caller holds.
    */
-  static Object lockFor(final Database database) {
-    return LOCKS.computeIfAbsent(database instanceof DatabaseInternal internal ? internal.getEmbedded() : database, k -> new Object());
+  static Object lockFor(final DatabaseInternal database) {
+    return database.getWrappers().computeIfAbsent(LOCK_NAME, k -> new Object());
   }
 
   /**
@@ -338,7 +339,11 @@ final class CypherConstraintRegistry {
 
   /** The name of the type the index is on, read before the index is dropped; {@code null} for an unknown index. */
   static String indexTypeName(final Schema schema, final String indexName) {
-    return schema.existsIndex(indexName) ? schema.getIndexByName(indexName).getTypeName() : null;
+    if (schema.existsIndex(indexName))
+      return schema.getIndexByName(indexName).getTypeName();
+    // an index whose first page is lost is only a definition (issue #16253)
+    final UnavailableIndex unavailable = schema.getEmbedded().getUnavailableIndex(indexName);
+    return unavailable != null ? unavailable.typeName() : null;
   }
 
   /**
@@ -494,7 +499,7 @@ final class CypherConstraintRegistry {
         final JSONObject heirEntry = entry(type, heir);
         heirEntry.put("index", index);
         type.setCustomValue(heir, heirEntry.toString());
-      } else if (schema.existsIndex(index))
+      } else if (schema.existsIndex(index) || schema.getEmbedded().getUnavailableIndex(index) != null)
         schema.dropIndex(index);
     }
 

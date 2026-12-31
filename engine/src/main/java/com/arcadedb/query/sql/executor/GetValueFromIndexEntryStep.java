@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DatabaseRID;
+import com.arcadedb.database.DeferredReadEvents;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
@@ -35,7 +36,6 @@ import com.arcadedb.query.sql.parser.BetweenCondition;
 import com.arcadedb.query.sql.parser.BinaryCondition;
 import com.arcadedb.query.sql.parser.BooleanExpression;
 import com.arcadedb.query.sql.parser.WhereClause;
-import com.arcadedb.utility.RidHashSet;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -45,6 +45,9 @@ import java.util.Set;
 import java.util.function.BiPredicate;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
+
+import static com.arcadedb.query.sql.executor.IndexEntryStream.isRepeatableRead;
+import static com.arcadedb.query.sql.executor.IndexEntryStream.noCommitSince;
 
 /**
  * Loads the records the index entries of the previous step point to.
@@ -70,6 +73,10 @@ import java.util.stream.Collectors;
  * load each, through their bucket, every page read once. An aggregation downstream runs in those workers too, with
  * the conditions the index does not answer, see {@link ParallelAggregationSource}. The threshold falls with the
  * workers the scan would run on, since the index entries are read by one thread whatever the parallelism.
+ * <p>
+ * A lookup of a hash index with a DECIMAL or DOUBLE key has a {@link ScanFallback} of another kind ({@code looseLookup}): the type is scanned
+ * when, and only when, the value looked up is one that equals several keys (a DOUBLE or a FLOAT on a DECIMAL key, a FLOAT on a DOUBLE
+ * one), which such an index cannot find (issues #15853 and #15884).
  *
  * Created by luigidellaquila on 16/03/17.
  */
@@ -80,36 +87,17 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    * @param typeName    the type the planner targets (scanned polymorphically, like the index buckets are)
    * @param bucketNames the buckets the planner narrowed the target to, or null for all the type's buckets
    * @param keyFilter   the conditions the index search answers, to evaluate on every scanned record instead
+   * @param looseLookup whether the scan is for the values the index cannot answer ({@link FetchFromIndexStep#missesEqualKeys}),
+   *                    rather than for a range that holds a large share of the type
    */
-  public record ScanFallback(String typeName, Set<String> bucketNames, WhereClause keyFilter) {
+  public record ScanFallback(String typeName, Set<String> bucketNames, WhereClause keyFilter, boolean looseLookup) {
     ScanFallback copy() {
-      return new ScanFallback(typeName, bucketNames, keyFilter.copy());
+      return new ScanFallback(typeName, bucketNames, keyFilter.copy(), looseLookup);
     }
   }
 
   enum Strategy {INDEX_ORDER, PHYSICAL_ORDER, PHYSICAL_ORDER_CHUNKED, SCAN}
 
-  // The key of a point lookup's streaming path before the first entry: no key, not even null
-  private static final Object NO_KEY              = new Object();
-  /**
-   * How many times the streaming path reads one key again for the entries commits took from it (#9902). Each read is one more
-   * pass over the key's entries, owed only to commits that deleted or moved records of THIS key while it was being read, so the
-   * bound only matters for a key rewritten faster than it can be read: past it, the entries lost last are not looked for again.
-   * A record that holds the key the whole time is never one of them: it is in the entries the lookup read, and passes its check.
-   */
-  private static final int    MAX_REREADS_PER_KEY = 8;
-  /**
-   * How many records the streaming path of a point lookup remembers it served of one key (#9902), about 6 MB at most: enough
-   * for any key a consumer pulls whole in practice, and a bound on what a statement holds for a key of millions of entries.
-   * What it served is what a read of the key again must not serve twice, so past the bound the key is not read again: entries
-   * a commit takes from it are counted as unsettled instead (PROFILE shows them, a WARNING says so once per execution). No record
-   * is served for a key it does not hold, and a record that holds the key the whole time is still served; the record that
-   * replaced a deleted one may be missed, and an {@code IN} that lists the key twice serves the records past the bound twice, as
-   * an {@code IN} with a repeated value did before #9902.
-   */
-  static final int            MAX_TRACKED_RIDS_PER_KEY = 1 << 18;
-  // The served set of the previous key is cleared for the next one up to this size, and replaced past it
-  private static final int    MAX_REUSED_SERVED_SET    = 64;
   // The entries a SKIP asks the index step for at once, see skipUnloaded()
   private static final int    SKIP_BATCH               = 1_000;
 
@@ -117,44 +105,30 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   private final ScanFallback      scanFallback;
   // The record ids other indexes name for the same AND block, which an entry must be among to have its record loaded (#13289)
   private final IndexIntersection intersection;
+  // The statement has an ORDER BY and no sort step: the rows are served in the order of the entries, or not at all (#16020)
+  private final boolean           indexSuppliesOrder;
 
   // runtime: plain fields, unlike the per-thread state of Cypher's NodeIndexRangeScan, because a cached SQL plan is
   // copied for every execution (ExecutionPlanCache.get()) while a cached Cypher operator is shared by all of them
   private ResultSet                   prevResult = null;
   // The rows of a point lookup, loaded against one committed state (#9369), and the entries read past what that takes
   private ArrayDeque<Result>          consistentRows;
+  private DeferredReadEvents          deferredReadEvents;
   private boolean                     consistentTried;
   private final ArrayDeque<Result>    pendingEntries = new ArrayDeque<>();
   private boolean                     prevExhausted;
   // Rows a range scan recovered for an entry whose record could not be loaded (#9369), served before the next entry
   private final ArrayDeque<Result>    recovered      = new ArrayDeque<>();
-  // The streaming path of a point lookup (#9902). Kept on the step, not on the page of rows syncPull() returns: a page ends
-  // where the consumer stops pulling, not where a key does, and what was served of a key must outlive it
-  private Object                      streamKey      = NO_KEY;
-  // The records served for the key: so a read of the key again serves only what was not served yet
-  private RidHashSet                  servedOfKey;
-  // Past MAX_TRACKED_RIDS_PER_KEY: servedOfKey no longer holds every record served of the key
-  private boolean                     servedOverflow;
-  // MAX_TRACKED_RIDS_PER_KEY, lowered by tests to reach the bound without a key of 256K entries
-  int                                 trackedRidsPerKey = MAX_TRACKED_RIDS_PER_KEY;
-  // Entries the key lost since it was last read again
-  private int                         pendingLosses;
-  // An entry of the key lost its record to a commit: the key is read again once its entries run out
-  private boolean                     keyLostEntries;
-  private int                         rereadsOfKey;
-  // The entries the key holds now that were not served yet, and the publication sequence they were read at
-  private ArrayDeque<RID>             rereadCandidates;
-  private long                        rereadSequence;
-  // What reconciling cost, for PROFILE and the tests
+  // The rows of the streaming path of a point lookup (#9902) and of an ordered read (#16020), created by stream(). Kept on the step, not
+  // on the page of rows syncPull() returns: a page ends where the consumer stops pulling, not where a key does
+  private IndexEntryStream<Result>    stream;
+  // An ordered read that can be resumed (#16020), decided at its first entry
+  private Boolean                     orderedRead;
+  // The bounds of the stream, lowered by tests
+  int                                 trackedRidsPerKey = IndexEntryStream.MAX_TRACKED_RIDS_PER_KEY;
+  int                                 maxResumes        = IndexEntryStream.MAX_RESUMES;
+  // The rows of a range checked because a commit published since its entries were read (#11790)
   private long                        verifiedRows;
-  private long                        lostEntries;
-  private long                        keyRereads;
-  private long                        rereadEntries;
-  private long                        unsettledEntries;
-  // The entries a point lookup lost: their record is not there (or no longer holds the key), so the page it was looked for in is
-  // released under REPEATABLE_READ before the lookup is read again. Only these pages: the others hold what earlier statements of the
-  // transaction read (#14558). Allocated by the first loss
-  private RidHashSet                  staleRids;
   private Strategy                    strategy;
   private PhysicalOrderRidFetcher     fetcher;
   private FetchFromTypeWithFilterStep scanStep;
@@ -172,8 +146,15 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   // publication sequence the entries were read from
   private FetchFromIndexStep.SeekCheck loadSeekCheck;
   private long                        loadEntriesSequence;
+  // The records are checked even when no commit was published since, see FetchFromIndexStep.readsOlderPins()
+  private boolean                     loadOlderPins;
   // Whether the last readAndLoad() met an entry whose record it could not load
   private boolean                     pointLookupDangling;
+  // Whether the last readAndLoad() left out an entry whose record holds another key: its slot was reused (#15998)
+  private boolean                     pointLookupReplaced;
+  // Whether a streamed read has served or skipped a row: until then it can start over on the current pages of the index (#15998)
+  private boolean                     streamStarted;
+  private boolean                     streamRestarted;
   // Whether readAndLoad() logs an entry whose record it could not load as dangling
   private boolean                     warnDangling   = true;
 
@@ -201,10 +182,31 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    */
   public GetValueFromIndexEntryStep(final CommandContext context, final List<Integer> filterBucketIds,
       final ScanFallback scanFallback, final IndexIntersection intersection) {
+    this(context, filterBucketIds, scanFallback, intersection, false);
+  }
+
+  /**
+   * @param indexSuppliesOrder whether the statement relies on the order of the index for its ORDER BY, no sort step following. Such a read
+   *                           serves a record at the position of the key it holds only (issue #16020, see
+   *                           {@link IndexEntryStream#orderedRow})
+   */
+  public GetValueFromIndexEntryStep(final CommandContext context, final List<Integer> filterBucketIds,
+      final ScanFallback scanFallback, final IndexIntersection intersection, final boolean indexSuppliesOrder) {
     super(context);
     this.filterBucketIds = filterBucketIds;
     this.scanFallback = scanFallback;
     this.intersection = intersection;
+    this.indexSuppliesOrder = indexSuppliesOrder;
+  }
+
+  /** Whether the plan relies on the order this step serves the rows in. Surfaced for tests. */
+  boolean isIndexSuppliesOrder() {
+    return indexSuppliesOrder;
+  }
+
+  /** How many times an ordered read reopened the index after the last key it served (issue #16020). Surfaced for tests. */
+  int getResumes() {
+    return stream == null ? 0 : stream.getResumes();
   }
 
   /** The intersection that filters the entries, or null. Surfaced for tests. */
@@ -234,27 +236,27 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
 
   /** Rows of a point lookup checked against their key because a commit overlapped the lookup (#9902). Surfaced for tests. */
   long getVerifiedRows() {
-    return verifiedRows;
+    return verifiedRows + (stream == null ? 0 : stream.getVerifiedRows());
   }
 
   /** Entries of a point lookup whose record was gone or no longer held the key. Surfaced for tests. */
   long getLostEntries() {
-    return lostEntries;
+    return stream == null ? 0 : stream.getLostEntries();
   }
 
   /** How many times a key of a point lookup was read again for the entries it lost. Surfaced for tests. */
   long getKeyRereads() {
-    return keyRereads;
+    return stream == null ? 0 : stream.getKeyRereads();
   }
 
-  /** Entries lost to a commit whose key was not read again for them, see {@link #startReread}. Surfaced for tests. */
+  /** Entries lost to a commit whose key was not read again for them, see {@link IndexEntryStream#startReread}. Surfaced for tests. */
   long getUnsettledEntries() {
-    return unsettledEntries;
+    return stream == null ? 0 : stream.getUnsettledEntries();
   }
 
   /** The index entries those reads returned. Surfaced for tests. */
   long getRereadEntries() {
-    return rereadEntries;
+    return stream == null ? 0 : stream.getRereadEntries();
   }
 
   @Override
@@ -443,7 +445,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
 
         if (!consistentTried && prevStep instanceof FetchFromIndexStep indexStep && indexStep.isPointLookup()) {
           consistentTried = true;
-          consistentRows = loadPointLookup(context, indexStep, nRecords, guard);
+          consistentRows = fireReadEvents(loadPointLookup(context, indexStep, nRecords, guard), guard);
         }
         if (consistentRows != null) {
           nextItem = consistentRows.pollFirst();
@@ -458,22 +460,20 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
           guard.check();
           final long begin = context.isProfiling() ? System.nanoTime() : 0;
           try {
-            if (rereadCandidates != null) {
-              // The entries the key holds now, after its own ran out with some lost to a commit (#9902). Only a point lookup loses
-              // entries, so the previous step is a FetchFromIndexStep here and in the re-reads below
-              nextItem = nextRereadRow(context, (FetchFromIndexStep) prevStep, guard);
-              if (nextItem != null)
+            if (stream != null && stream.isRereading()) {
+              // The entries the key holds now, after its own ran out with some lost to a commit (#9902). Only a point lookup
+              // and an ordered read lose entries, so the previous step is a FetchFromIndexStep here and in the re-reads below
+              nextItem = stream.nextRereadRow(guard);
+              if (nextItem != null) {
+                streamStarted = true;
                 return;
-              rereadCandidates = null;
-              if (keyLostEntries)
-                // a commit took more entries while they were served: settle those too, from the key as it is now
-                startReread(context, (FetchFromIndexStep) prevStep, guard);
+              }
               continue;
             }
 
             final Result val = nextEntry(context, prevStep, nRecords);
             if (val == null) {
-              if (!keyLostEntries || !startReread(context, (FetchFromIndexStep) prevStep, guard))
+              if (stream == null || !stream.hasLostEntries() || !stream.startReread(guard))
                 finished = true;
               continue;
             }
@@ -484,28 +484,38 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
 
             if (prevStep instanceof FetchFromIndexStep indexStep && finalVal instanceof RID rid) {
               final Object key = val.getProperty("key");
-              if (indexStep.isPointLookup()) {
-                if (!FetchFromIndexStep.isEntryOf(key, streamKey)) {
-                  if (keyLostEntries) {
+              if (isOrderedRead(indexStep, key)) {
+                if (stream.hasLostEntriesBefore(key)) {
+                  // The entries of the key ran out with some lost to a commit: what replaced them comes before the next key
+                  pendingEntries.addFirst(val);
+                  stream.startReread(guard);
+                  continue;
+                }
+                nextItem = stream.orderedRow(rid, (Object[]) key, guard);
+              } else if (restartOnStaleIndex(context, indexStep, rid, key))
+                continue;
+              else if (indexStep.isPointLookup()) {
+                if (!FetchFromIndexStep.isEntryOf(key, stream.currentKey())) {
+                  if (stream.hasLostEntries()) {
                     // The entries of the key ran out with some lost to a commit: settle them before moving to the next key
                     pendingEntries.addFirst(val);
-                    if (!startReread(context, indexStep, guard))
-                      startKey(indexStep.lookupKeyOf(key));
+                    if (!stream.startReread(guard))
+                      stream.startKey(indexStep.lookupKeyOf(key));
                     continue;
                   }
-                  startKey(indexStep.lookupKeyOf(key));
+                  stream.startKey(indexStep.lookupKeyOf(key));
                 }
-                nextItem = pointLookupRow(context, indexStep, rid);
+                nextItem = stream.pointLookupRow(rid);
               } else {
                 nextItem = toResult(finalVal, context);
                 if (nextItem == null) {
                   // A range scan reads its entries as it goes, so only an entry whose record is gone is reconciled (#9369). A row
                   // found again is held to the range too: its RID may now name a record a commit wrote outside it (issue #11790)
-                  for (final Result row : reconcile(indexStep, key, rid, context, guard))
+                  for (final Result row : fireReadEvents(new ArrayDeque<>(reconcile(indexStep, key, rid, context, guard)), guard))
                     if (rangeRowStillMatches(indexStep, row, key))
                       recovered.add(row);
                   nextItem = recovered.pollFirst();
-                } else if (!noCommitSince((DatabaseInternal) context.getDatabase(), indexStep.entriesSequence())
+                } else if (!isOneState((DatabaseInternal) context.getDatabase(), indexStep)
                     && !rangeRowStillMatches(indexStep, nextItem, key)) {
                   // A commit since the scan began moved the record out of the range (issue #11790): the entry is stale
                   nextItem = null;
@@ -513,8 +523,10 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
               }
             } else
               nextItem = toResult(finalVal, context);
-            if (nextItem != null)
+            if (nextItem != null) {
+              streamStarted = true;
               return;
+            }
           } finally {
             if (context.isProfiling())
               cost += System.nanoTime() - begin;
@@ -540,7 +552,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     if (strategy == null)
       chooseStrategy(context, prevStep);
     if (strategy != Strategy.INDEX_ORDER || !(prevStep instanceof FetchFromIndexStep indexStep) || indexStep.isPointLookup()
-        || !recovered.isEmpty() || rereadCandidates != null)
+        || !recovered.isEmpty() || stream != null && stream.isRereading())
       return 0;
 
     final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -558,20 +570,27 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
         final Object value = entry.getProperty("rid");
         if (!passesFilters(value))
           continue;
+        final Object key = entry.getProperty("key");
+        final boolean ordered = isOrderedRead(indexStep, key);
         IndexEntrySkip.Verdict verdict = value instanceof RID rid ? judge.verdict(rid) : IndexEntrySkip.Verdict.LOAD;
         // Once a commit published since the scan began, an entry may name a record that commit moved out of the range (issue
         // #11790): only its record can tell, so it is loaded and held to the range as the rows are. Asked AFTER the slot was read,
         // as the load path asks it after the record was loaded: a commit that lands between the two leaves the record there, and
         // asked before, the entry would be counted as a row
-        if (verdict != IndexEntrySkip.Verdict.LOAD && !noCommitSince((DatabaseInternal) context.getDatabase(), indexStep.entriesSequence()))
+        if (verdict != IndexEntrySkip.Verdict.LOAD && !isOneState((DatabaseInternal) context.getDatabase(), indexStep))
           verdict = IndexEntrySkip.Verdict.LOAD;
         if (verdict == IndexEntrySkip.Verdict.LOAD) {
           pendingEntries.addFirst(entry);
           break;
         }
-        if (verdict == IndexEntrySkip.Verdict.ROW)
+        if (verdict == IndexEntrySkip.Verdict.ROW) {
           ++skipped;
+          if (ordered)
+            // a row passed over is one served: it must not count again if a commit moves it ahead
+            stream.servedInOrder(null, (RID) value, (Object[]) key);
+        }
       }
+      streamStarted |= skipped > 0;
       return skipped;
     } finally {
       if (context.isProfiling())
@@ -602,70 +621,35 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     return prevResult.next();
   }
 
-  /** Starts serving the entries of another key of a point lookup. */
-  private void startKey(final Object key) {
-    streamKey = key;
-    // A set grown for a large key is dropped rather than cleared: clearing costs its whole capacity, once per key
-    if (servedOfKey == null || servedOfKey.size() > MAX_REUSED_SERVED_SET)
-      servedOfKey = new RidHashSet(16);
-    else
-      servedOfKey.clear();
-    servedOverflow = false;
-    keyLostEntries = false;
-    pendingLosses = 0;
-    if (staleRids != null)
-      staleRids.clear();
-    rereadsOfKey = 0;
-  }
-
   /**
-   * The row of an entry of a point lookup that holds too many entries to be loaded against one committed state (#9369), or null
-   * when there is none to serve now (#9902). The row is served as loaded when no commit published since the lookup read its
-   * entries, which is the common case and costs one volatile read. When one did, the commit may have deleted the record, moved it
-   * to another key or given its slot to another record, and the row is served only if its record holds the key: a check of the
-   * record alone, whatever the commit touched elsewhere. An entry that fails it is set aside, and the key is read again once,
-   * when its entries run out, to serve what the key holds then and was not served yet: the record that replaced a deleted one,
-   * say. Nothing is materialised up front and no lock is taken, so the work follows the rows the consumer pulls, not the size of
-   * the key.
+   * Whether the rows are served in the order of the ORDER BY from entries whose key can be checked on the record (issue #16020). Decided
+   * once: the entries of one search all have the same shape.
    */
-  private Result pointLookupRow(final CommandContext context, final FetchFromIndexStep indexStep, final RID rid) {
-    // Several entries of a key can name one record only when a lookup repeats the key (an IN listing it twice)
-    if (servedOfKey.contains(rid))
-      return null;
-    final Result row = toResult(rid, context, false);
-    final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
-    if (noCommitSince(database, indexStep.entriesSequence())) {
-      if (row != null)
-        return served(row, rid);
-      if (!isRepeatableRead(database)) {
-        // The entry and the records are one committed state: the index names a record that does not exist
-        LogManager.instance().log(this, Level.WARNING, "Record %s not found. Skip it from the result set", null, rid);
-        return null;
-      }
-      // Under REPEATABLE_READ the page the record was looked for in may be one this transaction pinned before the record existed
-    } else if (row != null && holdsKey(indexStep, row, streamKey))
-      return served(row, rid);
-    loseEntry(database, rid);
-    return null;
-  }
-
-  /**
-   * Notes a served record of the key, unique index or not: a lookup of a prefix of a composite unique key is one key with many
-   * entries, and a read of it again must not serve them twice.
-   */
-  private Result served(final Result row, final RID rid) {
-    if (!servedOverflow) {
-      if (servedOfKey.size() >= trackedRidsPerKey)
-        servedOverflow = true;
-      else
-        servedOfKey.add(rid);
+  private boolean isOrderedRead(final FetchFromIndexStep indexStep, final Object key) {
+    if (orderedRead == null) {
+      orderedRead = indexSuppliesOrder && indexStep.canResumeAfter(key);
+      stream(indexStep).setOrdered(orderedRead);
     }
-    return row;
+    return orderedRead;
   }
 
-  private boolean holdsKey(final FetchFromIndexStep indexStep, final Result row, final Object key) {
-    ++verifiedRows;
-    return row.getElement().map(record -> indexStep.isKeyOf(record, key)).orElse(false);
+  /**
+   * Starts a streamed read over when the first record it would serve holds another key than its entry (issue #15998): the transaction
+   * pinned the page of the index before the record of the entry was deleted and its slot given to a new one. The pages of the index are
+   * released and the entries read again, so the row at the head of an ordered read is the first one, not the record that took the slot.
+   * Once, and only while no row was served: a row handed out cannot be taken back, and past the first the entries are judged one by one.
+   */
+  private boolean restartOnStaleIndex(final CommandContext context, final FetchFromIndexStep indexStep, final RID rid, final Object key) {
+    if (streamStarted || streamRestarted || !indexStep.readsOlderPins())
+      return false;
+    final Result row = toResult(rid, context, false);
+    if (row == null || stream.mayHoldKey(row, key))
+      return false;
+    streamRestarted = true;
+    stream.unpinIndex();
+    restartLookup(indexStep);
+    stream.forgetKey();
+    return true;
   }
 
   private boolean rangeRowStillMatches(final FetchFromIndexStep indexStep, final Result row, final Object entryKey) {
@@ -673,81 +657,9 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     return row.getElement().map(record -> indexStep.isStillInRange(record, entryKey)).orElse(true);
   }
 
-  private void loseEntry(final DatabaseInternal database, final RID rid) {
-    keyLostEntries = true;
-    ++lostEntries;
-    ++pendingLosses;
-    // Its page is released under REPEATABLE_READ before the key is read again, which is never once the key is too large to track
-    // (see startReread): up to the bound the served records are, then no more are remembered and the key is flagged the same way
-    if (!servedOverflow) {
-      markStale(database, rid);
-      if (staleRids != null && staleRids.size() >= trackedRidsPerKey)
-        servedOverflow = true;
-    }
-  }
-
   /** Records of the lost entries of the key whose page a REPEATABLE_READ transaction releases when the key is read again. Surfaced for tests. */
   int getTrackedStaleRids() {
-    return staleRids == null ? 0 : staleRids.size();
-  }
-
-  /** Notes the record whose page a REPEATABLE_READ transaction releases before the lookup is read again. Nothing at any other level. */
-  private void markStale(final DatabaseInternal database, final RID rid) {
-    if (!isRepeatableRead(database))
-      return;
-    if (staleRids == null)
-      staleRids = new RidHashSet(16);
-    staleRids.add(rid);
-  }
-
-  /**
-   * Reads the key of the stream again, for the entries a commit took from it (#9902): the candidates are the entries the key holds
-   * now that were not served yet. Waits for a commit that is publishing to finish first, so the replacement of a record found
-   * deleted - published by the same commit, maybe on a page not put in the cache yet - is among them. Index entries only: the
-   * records are loaded one at a time as the consumer pulls them, see {@link #nextRereadRow}.
-   *
-   * @return false when the key is not read again: it was read again too many times already ({@link #MAX_REREADS_PER_KEY}), or
-   * served too many records to tell which ones a read again must skip ({@link #MAX_TRACKED_RIDS_PER_KEY}). The entries lost are
-   * then counted as unsettled
-   */
-  private boolean startReread(final CommandContext context, final FetchFromIndexStep indexStep, final WorkGuard guard) {
-    keyLostEntries = false;
-    if (rereadsOfKey >= MAX_REREADS_PER_KEY || servedOverflow) {
-      LogManager.instance().log(this, Level.FINE, "Key %s of index '%s' lost %d entries to commits while it was read and is not read "
-              + "again (read again %d times, %d records served): the records that replaced them are not looked for", null, streamKey,
-          indexStep.indexName, pendingLosses, rereadsOfKey, servedOfKey.size());
-      // unsettledEntries is still 0 only the first time: one WARNING per execution, however many keys give up
-      if (unsettledEntries == 0 && pendingLosses > 0)
-        LogManager.instance().log(this, Level.WARNING, "Point lookup on index '%s' lost entries of key %s to concurrent commits and "
-                + "did not look for the records that replaced them (key read again %d times, %d records served): the answer may "
-                + "miss records written during the query (logged once per execution, PROFILE counts every such entry)", null,
-            indexStep.indexName, streamKey, rereadsOfKey, servedOfKey.size());
-      unsettledEntries += pendingLosses;
-      pendingLosses = 0;
-      if (staleRids != null)
-        staleRids.clear();
-      return false;
-    }
-    pendingLosses = 0;
-    ++rereadsOfKey;
-    ++keyRereads;
-
-    final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
-    final PageManager pageManager = database.getPageManager();
-    guard.check();
-    awaitPublicationBeforeReread(pageManager, guard);
-    unpinStale(database, indexStep);
-    rereadSequence = pageManager.getPublicationSequence();
-
-    final List<RID> fresh = indexStep.lookupKeyAgain(streamKey, guard);
-    rereadCandidates = new ArrayDeque<>(fresh == null ? 0 : fresh.size());
-    if (fresh != null) {
-      rereadEntries += fresh.size();
-      for (final RID rid : fresh)
-        if (!servedOfKey.contains(rid) && passesFilters(rid))
-          rereadCandidates.add(rid);
-    }
-    return true;
+    return stream == null ? 0 : stream.getTrackedStaleRids();
   }
 
   /**
@@ -758,7 +670,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    * commit holds for its whole publication however long it lasts (a synchronous flush writes its pages inside it), as it was before
    * #11755. The lock cannot deadlock a reader that holds file locks in its transaction: a committer takes it last and acquires
    * nothing under it, and nothing is run under it here. A replicated apply that outlasts the waits leaves the sequence odd, and every
-   * row of the re-read is then checked against the key ({@link #nextRereadRow}).
+   * row of the re-read is then checked against the key ({@link IndexEntryStream#nextRereadRow}).
    */
   static void awaitPublicationBeforeReread(final PageManager pageManager, final WorkGuard guard) {
     long sequence = pageManager.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS);
@@ -770,33 +682,104 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       pageManager.executeInLock(() -> null);
   }
 
-  /**
-   * The next row of the entries a key was read again for, or null once they ran out. As for the entries of the lookup, a row is
-   * served as loaded when no commit published since the key was read again, and otherwise only if its record holds the key.
-   */
-  private Result nextRereadRow(final CommandContext context, final FetchFromIndexStep indexStep, final WorkGuard guard) {
-    final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
-    RID rid;
-    while ((rid = rereadCandidates.pollFirst()) != null) {
-      // a record load each, I/O: checked on every one (#9893)
-      guard.check();
-      final Result row = toResult(rid, context, false);
-      if (noCommitSince(database, rereadSequence)) {
-        if (row != null)
-          return served(row, rid);
-        // the key and the record were read in one state: a dangling entry, not one a commit took
-        LogManager.instance().log(this, Level.WARNING, "Record %s not found. Skip it from the result set", null, rid);
-      } else if (row != null && holdsKey(indexStep, row, streamKey))
-        return served(row, rid);
-      else
-        loseEntry(database, rid);
-    }
-    return null;
+  /** The stream that judges the entries of the step, one per execution. */
+  private IndexEntryStream<Result> stream(final FetchFromIndexStep indexStep) {
+    if (stream == null)
+      stream = new IndexEntryStream<>(context.getDatabase(), new StepSearch(indexStep));
+    return stream;
   }
 
-  /** True when no commit published since {@code sequence} was sampled, nor was publishing then. */
-  private static boolean noCommitSince(final DatabaseInternal database, final long sequence) {
-    return (sequence & 1) == 0 && database.getPageManager().getPublicationSequence() == sequence;
+  /** The search of the previous step, as {@link IndexEntryStream} reads it. */
+  private final class StepSearch implements IndexEntryStream.Search<Result> {
+    private final FetchFromIndexStep indexStep;
+
+    private StepSearch(final FetchFromIndexStep indexStep) {
+      this.indexStep = indexStep;
+    }
+
+    @Override
+    public String indexName() {
+      return indexStep.indexName;
+    }
+
+    @Override
+    public List<Integer> indexFileIds() {
+      return indexStep.indexFileIds();
+    }
+
+    @Override
+    public long entriesSequence() {
+      return indexStep.entriesSequence();
+    }
+
+    @Override
+    public boolean readsOlderPins() {
+      return indexStep.readsOlderPins();
+    }
+
+    @Override
+    public boolean accepts(final RID rid) {
+      return passesFilters(rid);
+    }
+
+    @Override
+    public Result load(final RID rid) {
+      return toResult(rid, context, false);
+    }
+
+    @Override
+    public Document recordOf(final Result row) {
+      return row.getElement().orElse(null);
+    }
+
+    @Override
+    public List<RID> lookupKeyAgain(final Object key, final WorkGuard guard) {
+      return indexStep.lookupKeyAgain(key, guard);
+    }
+
+    @Override
+    public boolean mayHoldEntryKey(final Document record, final Object[] entryKey) {
+      return indexStep.mayHoldEntryKey(record, entryKey);
+    }
+
+    @Override
+    public boolean isFoundBySearch(final Document record, final Object[] entryKey) {
+      return indexStep.isFoundBySearch(record, entryKey);
+    }
+
+    @Override
+    public void resumeFrom(final Object[] entryKey) {
+      restartLookup(indexStep);
+      indexStep.resumeFrom(entryKey);
+    }
+
+    @Override
+    public int trackedRidsPerKey() {
+      return trackedRidsPerKey;
+    }
+
+    @Override
+    public int maxResumes() {
+      return maxResumes;
+    }
+
+    @Override
+    public boolean isKeyOf(final Document record, final Object key) {
+      return indexStep.isKeyOf(record, key);
+    }
+
+    @Override
+    public boolean mayBeKeyOf(final Document record, final Object key) {
+      return indexStep.mayBeKeyOf(record, key);
+    }
+  }
+
+  /**
+   * Whether the entries of the step and the records loaded now are of one committed state: no commit was published since the step
+   * started, and the transaction held no older page then (#15998).
+   */
+  private static boolean isOneState(final DatabaseInternal database, final FetchFromIndexStep indexStep) {
+    return !indexStep.readsOlderPins() && noCommitSince(database, indexStep.entriesSequence());
   }
 
   /**
@@ -804,7 +787,8 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    * first record was loaded, so a commit published since then may have moved the record out of the range. Checked only then.
    */
   private boolean keepsLoaded(final Record record, final CommandContext context) {
-    if (loadSeekCheck == null || !(record instanceof Document document) || noCommitSince(context.getDatabase(), loadEntriesSequence))
+    if (loadSeekCheck == null || !(record instanceof Document document)
+        || !loadOlderPins && noCommitSince(context.getDatabase(), loadEntriesSequence))
       return true;
     ++verifiedRows;
     return loadSeekCheck.matches(document, context);
@@ -816,17 +800,10 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       return null;
     final FetchFromIndexStep.SeekCheck check = loadSeekCheck.copy();
     final long sequence = loadEntriesSequence;
-    return (record, workerContext) -> !(record instanceof Document document) || noCommitSince(workerContext.getDatabase(), sequence)
+    final boolean olderPins = loadOlderPins;
+    return (record, workerContext) -> !(record instanceof Document document)
+        || !olderPins && noCommitSince(workerContext.getDatabase(), sequence)
         || check.matches(document, workerContext);
-  }
-
-  /**
-   * Whether the running transaction reads at REPEATABLE_READ: the level it began with, not the database's default (#13159), since
-   * {@code begin(REPEATABLE_READ)} on a READ_COMMITTED default database pins pages all the same.
-   */
-  private static boolean isRepeatableRead(final DatabaseInternal database) {
-    final TransactionContext tx = database.getTransactionIfExists();
-    return tx != null && tx.isRepeatableRead();
   }
 
   private ResultSet physicalOrderResultSet(final CommandContext context, final int nRecords) {
@@ -882,6 +859,12 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    * the scan threshold. See the class comment.
    */
   private void chooseStrategy(final CommandContext context, final ExecutionStepInternal prevStep) {
+    if (scanFallback != null && scanFallback.looseLookup() && prevStep instanceof FetchFromIndexStep indexStep
+        && indexStep.missesEqualKeys(context)) {
+      startScan(context);
+      return;
+    }
+
     // The other indexes of an intersection are read before any entry of the search is, so that every path below drops the entries
     // they do not name: the physical-order load and the share of the type it counts included
     if (intersection != null && prevStep instanceof FetchFromIndexStep indexStep) {
@@ -896,7 +879,8 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
 
     // The threshold is a share of the records the target buckets hold, so it needs them named: the planner always does
     // when it builds a fallback, and a step without buckets keeps the index order
-    if (scanFallback == null || !(prevStep instanceof FetchFromIndexStep indexStep) || filterBucketIds == null) {
+    if (scanFallback == null || scanFallback.looseLookup() || !(prevStep instanceof FetchFromIndexStep indexStep)
+        || filterBucketIds == null) {
       strategy = Strategy.INDEX_ORDER;
       return;
     }
@@ -928,9 +912,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       case SCAN -> {
         this.scanThreshold = scanThreshold;
         fetcher = null;
-        scanStep = new FetchFromTypeWithFilterStep(scanFallback.typeName(), scanFallback.bucketNames(),
-            scanFallback.keyFilter(), context, null);
-        strategy = Strategy.SCAN;
+        startScan(context);
       }
       case PHYSICAL_ORDER -> strategy = Strategy.PHYSICAL_ORDER;
       case PHYSICAL_ORDER_CHUNKED -> strategy = Strategy.PHYSICAL_ORDER_CHUNKED;
@@ -940,6 +922,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
         // record a commit between the passes changed, never skips one a commit since its own pass changed
         loadSeekCheck = indexStep.seekCheck();
         loadEntriesSequence = indexStep.entriesSequence();
+        loadOlderPins = indexStep.readsOlderPins();
       }
       // Kept on the step: PROFILE is rendered after close() released the fetcher
       matchedEntries = fetcher != null ? fetcher.getMatched() : 0;
@@ -947,6 +930,13 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       if (context.isProfiling())
         cost += System.nanoTime() - begin;
     }
+  }
+
+  /** Serves the rows from a scan of the type, filtered by the conditions of the index search. */
+  private void startScan(final CommandContext context) {
+    scanStep = new FetchFromTypeWithFilterStep(scanFallback.typeName(), scanFallback.bucketNames(), scanFallback.keyFilter(), context,
+        null);
+    strategy = Strategy.SCAN;
   }
 
   /**
@@ -1023,6 +1013,37 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   private static final int MAX_POINT_LOOKUP_ENTRIES = 256;
 
   /**
+   * The rows to serve of what a read against one committed state loaded. The read events run code of the application, which may commit:
+   * they fire here, once, and not while the read compares commits or holds them off.
+   */
+  private ArrayDeque<Result> fireReadEvents(final ArrayDeque<Result> loaded, final WorkGuard guard) {
+    final DeferredReadEvents events = deferredReadEvents;
+    deferredReadEvents = null;
+    if (loaded == null || events == null || events.isEmpty())
+      return loaded;
+    final ArrayDeque<Result> rows = new ArrayDeque<>(loaded.size());
+    for (final Result row : loaded) {
+      // a statement cancelled or past its deadline starts no other listener (#9893)
+      guard.check();
+      final Document read = row.getElement().orElse(null);
+      final Document served = (Document) events.fire(read);
+      if (served == read)
+        rows.add(row);
+      else if (served != null)
+        rows.add(new ResultInternal(served));
+    }
+    return rows;
+  }
+
+  /** Keeps back the read events of the records loaded until {@link DeferredReadEvents#end()}, see {@link #fireReadEvents}. */
+  private DeferredReadEvents deferReadEvents(final CommandContext context) {
+    if (deferredReadEvents == null)
+      deferredReadEvents = new DeferredReadEvents((DatabaseInternal) context.getDatabase());
+    deferredReadEvents.begin();
+    return deferredReadEvents;
+  }
+
+  /**
    * Loads the rows of a point lookup - an equality or an {@code IN} - against ONE committed state (#9369). A commit puts its
    * pages in the read cache one at a time and gives a freed record slot to the next record it creates, so entries read
    * before a commit and records loaded after it do not belong together: a row is lost when its record is gone, or served as
@@ -1035,7 +1056,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    * <p>
    * The rows are held until all are loaded, so a lookup of more than {@link #MAX_POINT_LOOKUP_ENTRIES} entries is not
    * held: it returns null, leaving the entries read in {@link #pendingEntries} for the streaming path, which settles them
-   * one by one (#9902, see {@link #pointLookupRow}): an answer that large is not one state, but every row of it is a record
+   * one by one (#9902, see {@link IndexEntryStream#pointLookupRow}): an answer that large is not one state, but every row of it is a record
    * that holds its key when it is loaded, none is served twice, and a record that holds its key the whole time is served.
    * <p>
    * A publication is waited out with {@link PageManager#awaitPublicationEnd}, not through the page-manager lock, which the
@@ -1050,16 +1071,19 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
     final PageManager pageManager = database.getPageManager();
     final TransactionContext tx = database.getTransactionIfExists();
+    final IndexEntryStream<Result> stream = stream(indexStep);
     final long begin = context.isProfiling() ? System.nanoTime() : 0;
     try {
       boolean unpinnedForDangling = false;
+      boolean unpinnedForReplaced = false;
       for (int attempt = 0; attempt < MAX_RECONCILE_ATTEMPTS; attempt++) {
         // a statement cancelled or past its deadline stops between attempts (#9893)
         guard.check();
         // a commit or a replicated apply is publishing: wait for it to end instead of spending an attempt inside its window
         pageManager.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS);
         pointLookupDangling = false;
-        clearStale();
+        pointLookupReplaced = false;
+        stream.clearStale();
         // under REPEATABLE_READ the first entry without a record is read again before it is judged dangling
         warnDangling = unpinnedForDangling || !isRepeatableRead(database);
         // What a commit that overlaps the attempt can tear is the pages the attempt pinned: the pages the transaction pinned before
@@ -1071,22 +1095,31 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
             return null;
           final long baseline = indexStep.entriesSequence();
           final boolean stale;
+          final boolean staleIndex;
           if ((baseline & 1) == 0 && pageManager.getPublicationSequence() == baseline) {
             // an entry without a record, in a REPEATABLE_READ transaction, may be a bucket page this transaction pinned before the
             // record was created: that page is released and the lookup read once more on the committed state, as the streaming path
-            // (pointLookupRow) and ConsistentKeyLookup do (#13159)
-            if (!pointLookupDangling || unpinnedForDangling || !isRepeatableRead(database))
+            // (IndexEntryStream.pointLookupRow) and ConsistentKeyLookup do (#13159)
+            stale = pointLookupDangling && !unpinnedForDangling && isRepeatableRead(database);
+            // and one whose record holds another key names a slot that was reused since the transaction pinned the page of the index:
+            // the index alone is read again (#15998)
+            staleIndex = pointLookupReplaced && !unpinnedForReplaced;
+            if (!stale && !staleIndex)
               return rows;
-            unpinnedForDangling = true;
-            stale = true;
-          } else
+            unpinnedForDangling |= stale;
+            unpinnedForReplaced |= staleIndex;
+          } else {
             stale = false;
+            staleIndex = false;
+          }
           // the attempt is discarded either way: the pages it pinned are not the state the next one reads against, or a record read
           // before the stale page was refreshed would be served with one that was read after it
           if (tx != null)
             tx.releasePinsSince(mark);
           if (stale)
-            unpinStale(database, indexStep);
+            stream.unpinStale();
+          if (staleIndex)
+            stream.unpinIndex();
           restartLookup(indexStep);
         } finally {
           if (tx != null)
@@ -1098,7 +1131,8 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
           indexStep.indexName, MAX_RECONCILE_ATTEMPTS);
       // and not once they are held off: every commit would wait for a statement that is going to fail anyway
       guard.check();
-      return readHeldOffAgainstOneCommit(context, database, tx, indexStep, nRecords, guard, unpinnedForDangling);
+      return readHeldOffAgainstOneCommit(context, database, tx, indexStep, nRecords, guard, unpinnedForDangling,
+          unpinnedForReplaced);
     } finally {
       if (context.isProfiling())
         cost += System.nanoTime() - begin;
@@ -1108,8 +1142,8 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   /** The last attempt of {@link #loadPointLookup}: with the publications held off, so the state read is one commit's. */
   private ArrayDeque<Result> readHeldOffAgainstOneCommit(final CommandContext context, final DatabaseInternal database,
       final TransactionContext tx, final FetchFromIndexStep indexStep, final int nRecords, final WorkGuard guard,
-      final boolean alreadyUnpinned) {
-    final boolean[] unpinned = { alreadyUnpinned };
+      final boolean unpinnedForDangling, final boolean unpinnedForReplaced) {
+    final boolean[] unpinned = { unpinnedForDangling, unpinnedForReplaced };
     final int mark = tx != null ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
     try {
       return ConsistentKeyLookup.readAgainstOneCommit(database, () -> {
@@ -1118,17 +1152,29 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
           tx.releasePinsSince(mark);
         restartLookup(indexStep);
         pointLookupDangling = false;
-        clearStale();
+        pointLookupReplaced = false;
+        stream.clearStale();
         warnDangling = unpinned[0] || !isRepeatableRead(database);
         ArrayDeque<Result> rows = readAndLoad(context, indexStep, nRecords, guard);
-        if (rows != null && pointLookupDangling && !unpinned[0] && isRepeatableRead(database)) {
+        while (rows != null && isRepeatableRead(database)) {
           // a record created after this transaction pinned the page that should hold it (#13159)
-          unpinned[0] = true;
-          if (tx != null)
-            tx.releasePinsSince(mark);
-          unpinStale(database, indexStep);
+          final boolean stale = pointLookupDangling && !unpinned[0];
+          // a record that took the slot of the one the entry was written for (#15998)
+          final boolean staleIndex = pointLookupReplaced && !unpinned[1];
+          if (!stale && !staleIndex)
+            break;
+          unpinned[0] |= stale;
+          unpinned[1] |= staleIndex;
+          tx.releasePinsSince(mark);
+          if (stale)
+            stream.unpinStale();
+          if (staleIndex)
+            stream.unpinIndex();
           restartLookup(indexStep);
-          warnDangling = true;
+          pointLookupDangling = false;
+          pointLookupReplaced = false;
+          stream.clearStale();
+          warnDangling = unpinned[0];
           rows = readAndLoad(context, indexStep, nRecords, guard);
         }
         return rows;
@@ -1162,22 +1208,30 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
         break;
     }
     final ArrayDeque<Result> rows = new ArrayDeque<>(entries.size());
-    for (final Result entry : entries) {
-      final Object value = entry.getProperty("rid");
-      if (!passesFilters(value))
-        continue;
-      // a record load each, I/O: checked on every one, or a termination waits for the whole chunk (#9893)
-      guard.check();
-      final Result row = toResult(value, context, false);
-      if (row != null)
-        rows.add(row);
-      else if (value instanceof RID rid) {
-        pointLookupDangling = true;
-        markStale((DatabaseInternal) context.getDatabase(), rid);
-        if (warnDangling)
-          LogManager.instance()
-              .log(GetValueFromIndexEntryStep.class, Level.WARNING, "Record %s not found. Skip it from the result set", null, rid);
+    final DeferredReadEvents events = deferReadEvents(context);
+    try {
+      for (final Result entry : entries) {
+        final Object value = entry.getProperty("rid");
+        if (!passesFilters(value))
+          continue;
+        // a record load each, I/O: checked on every one, or a termination waits for the whole chunk (#9893)
+        guard.check();
+        final Result row = toResult(value, context, false);
+        if (row != null) {
+          if (indexStep.readsOlderPins() && !stream.mayHoldKey(row, entry.getProperty("key")))
+            pointLookupReplaced = true;
+          else
+            rows.add(row);
+        } else if (value instanceof RID rid) {
+          pointLookupDangling = true;
+          stream.markStale(rid);
+          if (warnDangling)
+            LogManager.instance()
+                .log(GetValueFromIndexEntryStep.class, Level.WARNING, "Record %s not found. Skip it from the result set", null, rid);
+        }
       }
+    } finally {
+      events.end();
     }
     return rows;
   }
@@ -1191,32 +1245,9 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   }
 
   /**
-   * Under REPEATABLE_READ an entry whose record is not there may name a page this transaction pinned before the record was created
-   * (#13159), or an index page pinned before the record was deleted and created again (#9369). The page that lacked each lost record
-   * is released, and so are the pages of the index, so the lookup is read again on the committed state. The pages of the bucket that
-   * hold the other records, and every other page the transaction pinned, stay: what an earlier statement read there is the snapshot a
-   * later read must repeat, and a lookup that releases it makes a second read of one record answer another value and a
-   * read-modify-write that read the old one commit over the newer (#14558).
-   */
-  private void unpinStale(final DatabaseInternal database, final FetchFromIndexStep indexStep) {
-    final RidHashSet stale = staleRids;
-    if (stale != null && !stale.isEmpty() && isRepeatableRead(database)) {
-      final TransactionContext tx = database.getTransaction();
-      stale.forEach(tx::unpinPageOf);
-      tx.unpinIndexFiles(indexStep.indexFileIds());
-    }
-    clearStale();
-  }
-
-  private void clearStale() {
-    if (staleRids != null)
-      staleRids.clear();
-  }
-
-  /**
    * Looks an index key up again and loads its records against one committed state, for an entry of a range scan whose record
    * could not be loaded (#9369): a range scan reads its entries as it goes, so only the entries whose record is gone are judged,
-   * see {@link #pointLookupRow} for a point lookup. A unique key holds one entry and is looked up again, which finds the record
+   * see {@link IndexEntryStream#pointLookupRow} for a point lookup. A unique key holds one entry and is looked up again, which finds the record
    * that replaced a deleted one; a non-unique key would have to be read whole, so only the entry itself is retried. The lookup
    * and the load are repeated until no commit published in between, and as a last resort run with the publications held off
    * ({@link ConsistentKeyLookup#readAgainstOneCommit}), which keeps any commit and replicated apply out for the time of that one
@@ -1271,22 +1302,27 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   private List<Result> loadEntryAgain(final DatabaseInternal database, final FetchFromIndexStep indexStep, final Object key,
       final RID missing, final CommandContext context, final WorkGuard guard) {
     // The record of the entry is not there: the page it was looked for in is released with the index (see unpinStale)
-    markStale(database, missing);
-    unpinStale(database, indexStep);
+    stream.markStale(missing);
+    stream.unpinStale();
     final List<Result> found = new ArrayList<>(1);
-    final List<RID> fresh = indexStep.isIndexUnique() ? indexStep.lookupKeyAgain(key, guard) : null;
-    for (final RID rid : fresh != null ? fresh : List.of(missing)) {
-      if (!passesFilters(rid))
-        continue;
-      Result row = toResult(rid, context, false);
-      if (row == null && fresh != null && !rid.equals(missing) && isRepeatableRead(database)) {
-        // The key now names another record than the one that was missing, created after this transaction pinned the page it is on
-        // (#13159): that page is read again as the page of the missing one was, and no other
-        database.getTransaction().unpinPageOf(rid.getBucketId(), rid.getPosition());
-        row = toResult(rid, context, false);
+    final DeferredReadEvents events = deferReadEvents(context);
+    try {
+      final List<RID> fresh = indexStep.isIndexUnique() ? indexStep.lookupKeyAgain(key, guard) : null;
+      for (final RID rid : fresh != null ? fresh : List.of(missing)) {
+        if (!passesFilters(rid))
+          continue;
+        Result row = toResult(rid, context, false);
+        if (row == null && fresh != null && !rid.equals(missing) && isRepeatableRead(database)) {
+          // The key now names another record than the one that was missing, created after this transaction pinned the page it is on
+          // (#13159): that page is read again as the page of the missing one was, and no other
+          database.getTransaction().unpinPageOf(rid.getBucketId(), rid.getPosition());
+          row = toResult(rid, context, false);
+        }
+        if (row != null)
+          found.add(row);
       }
-      if (row != null)
-        found.add(row);
+    } finally {
+      events.end();
     }
     return found;
   }
@@ -1324,29 +1360,23 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   public void reset() {
     prevResult = null;
     consistentRows = null;
+    deferredReadEvents = null;
     consistentTried = false;
     pendingEntries.clear();
     prevExhausted = false;
     recovered.clear();
-    streamKey = NO_KEY;
-    servedOfKey = null;
-    keyLostEntries = false;
-    rereadsOfKey = 0;
-    rereadCandidates = null;
+    stream = null;
     verifiedRows = 0;
-    lostEntries = 0;
-    keyRereads = 0;
-    rereadEntries = 0;
-    unsettledEntries = 0;
-    servedOverflow = false;
-    pendingLosses = 0;
-    clearStale();
     strategy = null;
     matchedEntries = 0;
     parallelDecided = false;
     skipRanOut = false;
     parallelRounds = 0;
     loadSeekCheck = null;
+    loadOlderPins = false;
+    streamStarted = false;
+    streamRestarted = false;
+    orderedRead = null;
     if (intersection != null)
       intersection.reset();
     releaseRuntimeSteps();
@@ -1389,11 +1419,19 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       result.append("]");
     }
 
-    if (context.isProfiling() && (verifiedRows > 0 || keyRereads > 0 || unsettledEntries > 0)) {
+    final long verifiedRows = getVerifiedRows();
+    final long lostEntries = getLostEntries();
+    final long keyRereads = getKeyRereads();
+    final long rereadEntries = getRereadEntries();
+    final long unsettledEntries = getUnsettledEntries();
+    final int resumes = getResumes();
+    if (context.isProfiling() && (verifiedRows > 0 || keyRereads > 0 || resumes > 0 || unsettledEntries > 0)) {
       result.append("\n").append(spaces).append("  ").append(verifiedRows).append(" rows checked against their key after a commit, ")
           .append(lostEntries).append(" entries lost");
       if (keyRereads > 0)
         result.append(", key read again ").append(keyRereads).append(" times (").append(rereadEntries).append(" entries)");
+      if (resumes > 0)
+        result.append(", index reopened ").append(resumes).append(" times after the last key served");
       if (unsettledEntries > 0)
         result.append(", ").append(unsettledEntries).append(" lost entries not looked for again");
     }
@@ -1401,7 +1439,14 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     if (intersection != null)
       intersection.prettyPrint(result, spaces, context.isProfiling());
 
-    if (scanFallback != null) {
+    if (scanFallback != null && scanFallback.looseLookup()) {
+      result.append("\n").append(spaces).append("  or by a full scan of ").append(scanFallback.typeName())
+          .append(" when a DOUBLE or FLOAT is looked up: a hash index cannot find every key it equals");
+      if (strategy != null)
+        result.append("\n").append(spaces).append("  served by ").append(strategy == Strategy.SCAN ? "full scan" : "the index");
+      if (scanStep != null)
+        result.append("\n").append(scanStep.prettyPrint(depth + 1, indent));
+    } else if (scanFallback != null) {
       result.append("\n").append(spaces).append("  in physical order, or by a full scan of ").append(scanFallback.typeName())
           .append(" when the range holds a large share of it");
       if (strategy != null) {
@@ -1431,6 +1476,6 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   @Override
   public ExecutionStep copy(final CommandContext context) {
     return new GetValueFromIndexEntryStep(context, this.filterBucketIds, scanFallback == null ? null : scanFallback.copy(),
-        intersection == null ? null : intersection.copy(context));
+        intersection == null ? null : intersection.copy(context), indexSuppliesOrder);
   }
 }

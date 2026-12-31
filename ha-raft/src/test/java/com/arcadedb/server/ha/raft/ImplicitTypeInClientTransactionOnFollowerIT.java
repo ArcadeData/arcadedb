@@ -32,6 +32,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.security.ServerSecurity;
+import com.arcadedb.utility.RetryBackoff;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -48,6 +49,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.assertj.core.api.Assertions.fail;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -232,33 +234,18 @@ class ImplicitTypeInClientTransactionOnFollowerIT extends BaseRaftHATest {
     final CyclicBarrier together = new CyclicBarrier(2);
     final ExecutorService pool = Executors.newFixedThreadPool(2);
     try {
-      final List<Future<Boolean>> results = new ArrayList<>();
+      final List<Future<?>> clients = new ArrayList<>();
       for (int f = 0; f < 2; f++) {
-        final int server = followers[f];
-        final int name = f;
-        results.add(pool.submit(() -> {
-          final Database db = getServerDatabase(server, getDatabaseName());
+        final Database db = getServerDatabase(followers[f], getDatabaseName());
+        final String name = "client" + f;
+        clients.add(pool.submit(() -> {
           together.await(30, TimeUnit.SECONDS);
-          for (int attempt = 1; attempt <= 5; attempt++) {
-            db.begin();
-            try {
-              markClientManaged(db);
-              db.command("opencypher", statement, Map.of("name", "client" + name)).close();
-              db.commit();
-              return true;
-            } catch (final RuntimeException e) {
-              assertThat(CauseChain.find(e, NeedRetryException.class)).as("a refusal here must be the retryable one, got %s", messageChainOf(e))
-                  .isNotNull();
-            } finally {
-              if (db.isTransactionActive())
-                db.rollback();
-            }
-          }
-          return false;
+          commitWithRetries(db, statement, name);
+          return null;
         }));
       }
-      for (final Future<Boolean> result : results)
-        assertThat(result.get(180, TimeUnit.SECONDS)).as("each client's transaction commits, within its retries").isTrue();
+      for (final Future<?> client : clients)
+        client.get(180, TimeUnit.SECONDS);
     } finally {
       pool.shutdownNow();
     }
@@ -533,6 +520,37 @@ class ImplicitTypeInClientTransactionOnFollowerIT extends BaseRaftHATest {
       assertThat(CauseChain.find(inTx, ServerIsNotTheLeaderException.class)).as("got %s", inTx).isNotNull();
     } finally {
       followerDb.rollback();
+    }
+  }
+
+  /**
+   * Runs the statement in a client transaction until it commits, as a client told to retry does: every refusal must be the retryable
+   * one, and the next attempt waits a little. A fixed number of attempts with no wait between them can be used up in a few milliseconds,
+   * all of them while the leader is still running the schema change of the other client (issue #16314).
+   */
+  private static void commitWithRetries(final Database db, final String statement, final String name) throws InterruptedException {
+    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+    for (int attempt = 0; ; attempt++) {
+      final RuntimeException refusal;
+      db.begin();
+      try {
+        markClientManaged(db);
+        db.command("opencypher", statement, Map.of("name", name)).close();
+        db.commit();
+        return;
+      } catch (final RuntimeException e) {
+        refusal = e;
+      } finally {
+        if (db.isTransactionActive())
+          db.rollback();
+      }
+
+      assertThat(CauseChain.find(refusal, NeedRetryException.class)).as("a refusal here must be the retryable one, got %s",
+          messageChainOf(refusal)).isNotNull();
+      if (System.nanoTime() - deadline >= 0)
+        fail("the transaction of " + name + " was still refused after " + (attempt + 1) + " attempts in 60 seconds", refusal);
+      // After the rollback, so that no transaction is open while waiting
+      Thread.sleep(RetryBackoff.delayMs(attempt, 10, 500));
     }
   }
 

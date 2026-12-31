@@ -26,6 +26,9 @@ import org.junit.jupiter.api.TestMethodOrder;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
 import java.time.Duration;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -69,22 +72,26 @@ class UnstartedHttpServersTest {
   @Test
   @Order(3)
   void everyServerIsStoppedEvenWhenOneWasAlreadyStopped() {
-    final long before = liveCleanupTimers();
+    final Set<Thread> before = liveCleanupTimers();
     final UnstartedHttpServers servers = new UnstartedHttpServers();
     final HttpServer first = servers.of(TestServerHelper.unstartedServer());
     servers.of(TestServerHelper.unstartedServer());
-    assertThat(liveCleanupTimers()).as("each server starts its own auth-session cleanup timer").isEqualTo(before + 2);
+    // By identity, not by count: a timer an earlier test cancelled can still be exiting when `before` is taken (#15790)
+    final Set<Thread> started = new HashSet<>(liveCleanupTimers());
+    started.removeAll(before);
+    assertThat(started).as("each server starts its own auth-session cleanup timer").hasSize(2);
     first.stopService();
 
     servers.afterEach(null);
 
     assertThat(servers.pending()).isZero();
     // Timer.cancel() lets the thread exit on its own: wait for it rather than for a fixed time
-    await().atMost(Duration.ofSeconds(30)).until(() -> liveCleanupTimers() == before);
+    await().atMost(Duration.ofSeconds(30)).until(() -> started.stream().noneMatch(Thread::isAlive));
   }
 
-  private static long liveCleanupTimers() {
+  private static Set<Thread> liveCleanupTimers() {
     return Thread.getAllStackTraces().keySet().stream()
-        .filter(t -> t.isAlive() && t.getName().equals("HttpAuthSessionManager-Cleanup")).count();
+        .filter(t -> t.isAlive() && t.getName().equals("HttpAuthSessionManager-Cleanup"))
+        .collect(Collectors.toSet());
   }
 }

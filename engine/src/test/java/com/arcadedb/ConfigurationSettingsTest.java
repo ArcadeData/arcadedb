@@ -502,7 +502,7 @@ class ConfigurationSettingsTest {
   @Nested
   class GrpcSettingsDeclared {
     private static final List<String> KEYS = List.of("enabled", "port", "host", "mode", "xds.port", "tls.enabled", "tls.cert",
-        "tls.key", "tls.clientAuth", "tls.trustCertificate", "maxMessageSize", "maxMetadataSize", "maxConcurrentTransactions", "maxConcurrentTransactionsPerPrincipal",
+        "tls.key", "tls.clientAuth", "tls.trustCertificate", "maxMessageSize", "maxMetadataSize", "maxConcurrentCallsPerConnection", "maxConcurrentTransactions", "maxConcurrentTransactionsPerPrincipal",
         "reflection.enabled", "health.enabled", "compression.enabled", "compression.force", "compression.type", "tx.maxIdleMs",
         "tx.maxAgeMs", "tx.reaperPeriodMs");
 
@@ -538,6 +538,7 @@ class ConfigurationSettingsTest {
       assertThat(GlobalConfiguration.GRPC_XDS_PORT.getDefValue()).isEqualTo(50052);
       assertThat(GlobalConfiguration.GRPC_MAX_MESSAGE_SIZE.getDefValue()).isEqualTo(100);
       assertThat(GlobalConfiguration.GRPC_MAX_METADATA_SIZE.getDefValue()).isEqualTo(16);
+      assertThat(GlobalConfiguration.GRPC_MAX_CONCURRENT_CALLS_PER_CONNECTION.getDefValue()).isEqualTo(1000);
       assertThat(GlobalConfiguration.GRPC_MAX_CONCURRENT_TRANSACTIONS.getDefValue()).isEqualTo(1000);
       assertThat(GlobalConfiguration.GRPC_MAX_CONCURRENT_TRANSACTIONS_PER_PRINCIPAL.getDefValue()).isEqualTo(100);
       assertThat(GlobalConfiguration.GRPC_COMPRESSION_TYPE.getDefValue()).isEqualTo("gzip");

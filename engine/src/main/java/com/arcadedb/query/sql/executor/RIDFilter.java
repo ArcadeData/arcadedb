@@ -150,6 +150,16 @@ public final class RIDFilter {
     return false;
   }
 
+  /** The lower bound of the {@code @rid} range the conditions fold into, or null when they set none. */
+  public RID lowerBound() {
+    return lower;
+  }
+
+  /** The upper bound of the {@code @rid} range the conditions fold into, or null when they set none. */
+  public RID upperBound() {
+    return upper;
+  }
+
   /** Whether no RID at all passes, so the search behind the filter does not have to run. */
   public boolean acceptsNothing() {
     return acceptsNothing;

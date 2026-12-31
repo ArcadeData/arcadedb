@@ -23,6 +23,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.json.JSONArray;
@@ -73,7 +74,7 @@ class CorruptDatabaseFilesIT {
     }
   }
 
-  /** The boot: one unreadable database is reported and skipped, any other failure to open still aborts the start. */
+  /** The boot: a database that cannot be opened is reported and skipped, except one another process holds. */
   @Nested
   class AtBoot extends StaticBaseServerTest {
     private static final String ROOT = "./target/corrupt-database-files";
@@ -122,6 +123,8 @@ class CorruptDatabaseFilesIT {
       // still a database of the server, and a request for it is answered with the reason it cannot be opened
       assertThat(server.isDatabaseOfServer("bad")).isTrue();
       assertThatThrownBy(() -> server.getDatabaseForClient("bad")).matches(ArcadeDBServer::isUnreadableFilesFailure);
+      assertThat(server.getEventLog().getCurrentEvents().toString())
+          .contains("Database 'bad' was NOT opened: its files cannot be read (").contains("'drop database bad'");
 
       final ServerControlPlane controlPlane = new ServerControlPlane(server);
       controlPlane.dropDatabase("bad");
@@ -191,8 +194,32 @@ class CorruptDatabaseFilesIT {
       assertThat(server.isDatabaseOfServer("bad")).isFalse();
     }
 
+    /** Any other reason to fail the open is isolated too: here a database that needs recovery, on a read-only server. */
+    @Test
+    void aDatabaseThatFailsToOpenDoesNotStopTheBoot() throws Exception {
+      final File marker = new File(ROOT + "/databases/bad/database.lck");
+      write(marker, "");
+
+      newServer().getConfiguration().setValue(GlobalConfiguration.SERVER_DEFAULT_DATABASE_MODE, "READ_ONLY");
+      server.getConfiguration().setValue(GlobalConfiguration.SERVER_DEFAULT_DATABASES, "bad[]");
+      server.start();
+
+      assertThat(server.isStarted()).isTrue();
+      assertThat(server.existsDatabase("bad")).as("not registered").isFalse();
+      assertThat(server.isDatabaseOfServer("bad")).as("still a database of the server").isTrue();
+      assertThat(server.getDatabaseForOperator("good").getSchema().existsType("V")).isTrue();
+      // the reason is not hidden: the server event log names the database and the cause, and a request is answered with it
+      assertThat(server.getEventLog().getCurrentEvents().toString())
+          .contains("Database 'bad' was NOT opened: ").contains("'open database bad'").doesNotContain("%s");
+      assertThatThrownBy(() -> server.getDatabaseForClient("bad")).hasStackTraceContaining("recovery");
+      // and the drop does not delete the files of a database whose files are readable
+      assertThatThrownBy(() -> new ServerControlPlane(server).dropDatabase("bad")).hasStackTraceContaining("recovery");
+      assertThat(marker).exists();
+      assertThat(new File(ROOT + "/databases/bad/" + LocalSchema.SCHEMA_FILE_NAME)).exists();
+    }
+
     /**
-     * The isolation is narrow on purpose: a database another process holds is not "unreadable", and skipping it would start a
+     * The one exception: a database another process holds is not "unreadable", and skipping it would start a
      * server that silently does not serve it. The start fails as it did before.
      */
     @Test
@@ -359,6 +386,48 @@ class CorruptDatabaseFilesIT {
       controlPlane.dropDatabase(TARGET);
       assertThat(targetDirectory()).doesNotExist();
       assertThat(getServer(0).isDatabaseOfServer(TARGET)).isFalse();
+    }
+
+    /**
+     * Issue #14365: the same retry for a database that was healthy and open. Its failed drop deletes the schema with the rest and
+     * leaves the name registered, closed, over a directory that holds no database anymore. The retry must delete what is left
+     * instead of answering that the database does not exist, which left a name that could be neither dropped nor created again
+     * until the server restarted.
+     */
+    @Test
+    void aDropOfAnOpenDatabaseThatLeavesFilesBehindCanBeRetried() {
+      final ArcadeDBServer server = getServer(0);
+      final ServerControlPlane controlPlane = new ServerControlPlane(server);
+      controlPlane.createDatabase(TARGET);
+      assertThat(server.getDatabaseForOperator(TARGET).isOpen()).isTrue();
+
+      final File stuck = new File(targetDirectory(), "stuck");
+      assertThat(stuck.mkdirs()).isTrue();
+      write(new File(stuck, "file"), "x");
+      assumeTrue(stuck.setWritable(false) && !Files.isWritable(stuck.toPath()), "this process deletes from a read-only directory");
+
+      try {
+        assertThatThrownBy(() -> controlPlane.dropDatabase(TARGET)).isInstanceOf(DatabaseOperationException.class);
+
+        assertThat(new File(stuck, "file")).as("what the drop could not delete").exists();
+        assertThat(new File(targetDirectory(), LocalSchema.SCHEMA_FILE_NAME)).as("the schema went with the rest").doesNotExist();
+        assertThat(server.isDatabaseOfServer(TARGET)).as("still a database of the server").isTrue();
+        // no database is created in what is left, by an operator or by a client
+        assertThatThrownBy(() -> server.getDatabaseForOperator(TARGET)).isInstanceOf(DatabaseNotFoundException.class);
+        assertThat(new File(targetDirectory(), LocalSchema.SCHEMA_FILE_NAME)).doesNotExist();
+      } finally {
+        stuck.setWritable(true);
+      }
+
+      controlPlane.dropDatabase(TARGET);
+      assertThat(targetDirectory()).doesNotExist();
+      assertThat(server.isDatabaseOfServer(TARGET)).isFalse();
+
+      // and the name is free again
+      controlPlane.createDatabase(TARGET);
+      assertThat(server.getDatabaseForOperator(TARGET).isOpen()).isTrue();
+      controlPlane.dropDatabase(TARGET);
+      assertThat(targetDirectory()).doesNotExist();
     }
 
     @Test

@@ -25,6 +25,7 @@ import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.ResultRowCapScope;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.*;
 import com.arcadedb.query.sql.parser.*;
@@ -221,9 +222,13 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
   }
 
   public static List<Statement> parseScript(final String script, final DatabaseInternal database) {
+    // Outside the try: a refusal for the length does not carry the text along
+    StatementLengthLimit.checkSql(database, script);
     try {
       return new SQLAntlrParser(database).parseScript(script);
     } catch (final CommandSQLParsingException e) {
+      // The refusal of the text the caller sent, which a surface that conceals the engine's text may answer in full (issue #15765)
+      e.setCompiledStatement(script);
       throw e.setCommand(script);
     }
   }

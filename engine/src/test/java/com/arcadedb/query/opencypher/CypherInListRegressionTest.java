@@ -33,6 +33,7 @@ import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -1115,24 +1116,24 @@ class CypherInListRegressionTest {
     // Regression: #13966
     @Test
     void theLegacyNodeSeekReadsTheLabelForAComputedListLongerThanIt() {
-      for (final String query : new String[] { "OPTIONAL MATCH (p:P) WHERE p.id IN range(-10, 1000000) RETURN count(p) AS c",
-          "WITH range(-10, 1000000) AS ids OPTIONAL MATCH (p:P) WHERE p.id IN ids RETURN count(p) AS c",
-          "OPTIONAL MATCH (p:P) WHERE p.id IN range(1000000, 290, -1) RETURN count(p) AS c" }) {
+      for (final String query : new String[] { "OPTIONAL MATCH /*steps*/ (p:P) WHERE p.id IN range(-10, 1000000) RETURN count(p) AS c",
+          "WITH range(-10, 1000000) AS ids OPTIONAL MATCH /*steps*/ (p:P) WHERE p.id IN ids RETURN count(p) AS c",
+          "OPTIONAL MATCH /*steps*/ (p:P) WHERE p.id IN range(1000000, 290, -1) RETURN count(p) AS c" }) {
         final String plan = plan(query);
         assertThat(plan).as(query).contains("MATCH NODE").doesNotContain("[index: P[id]]");
         assertThat(count(query)).as(query).isEqualTo(count(query.replace("(p:P)", "(p:Plain)")));
       }
-      assertThat(count("OPTIONAL MATCH (p:P) WHERE p.id IN range(-10, 1000000) RETURN count(p) AS c")).isEqualTo(NODES);
-      assertThat(count("OPTIONAL MATCH (p:P) WHERE p.id IN range(1000000, 290, -1) RETURN count(p) AS c")).isEqualTo(10L);
+      assertThat(count("OPTIONAL MATCH /*steps*/ (p:P) WHERE p.id IN range(-10, 1000000) RETURN count(p) AS c")).isEqualTo(NODES);
+      assertThat(count("OPTIONAL MATCH /*steps*/ (p:P) WHERE p.id IN range(1000000, 290, -1) RETURN count(p) AS c")).isEqualTo(10L);
 
       // A short computed list, and a list the caller passed, are still sought on the index
-      final String shortList = "OPTIONAL MATCH (p:P) WHERE p.id IN range(5, 7) RETURN count(p) AS c";
+      final String shortList = "OPTIONAL MATCH /*steps*/ (p:P) WHERE p.id IN range(5, 7) RETURN count(p) AS c";
       assertThat(plan(shortList)).contains("[index: P[id]]");
       assertThat(count(shortList)).isEqualTo(3L);
       final List<Long> longParameter = new ArrayList<>();
       for (long i = 0; i < NODES * 2; i++)
         longParameter.add(i);
-      final String parameter = "OPTIONAL MATCH (p:P) WHERE p.id IN $ids RETURN count(p) AS c";
+      final String parameter = "OPTIONAL MATCH /*steps*/ (p:P) WHERE p.id IN $ids RETURN count(p) AS c";
       assertThat(plan(parameter, Map.of("ids", longParameter))).contains("[index: P[id]]");
       assertThat(count(parameter, Map.of("ids", longParameter))).isEqualTo(NODES);
     }
@@ -1140,11 +1141,11 @@ class CypherInListRegressionTest {
     // Regression: #13966
     @Test
     void theLegacySeekAcrossTypesReadsTheTypesForAComputedListLongerThanThem() {
-      final String query = "OPTIONAL MATCH (p:P|Q) WHERE p.id IN range(-10, 1000000) RETURN count(p) AS c";
+      final String query = "OPTIONAL MATCH /*steps*/ (p:P|Q) WHERE p.id IN range(-10, 1000000) RETURN count(p) AS c";
       assertThat(plan(query)).contains("MATCH NODE").doesNotContain("[index:");
       assertThat(count(query)).isEqualTo(2L * NODES);
 
-      final String shortList = "OPTIONAL MATCH (p:P|Q) WHERE p.id IN range(" + (NODES - 2) + ", " + (NODES + 1) + ") RETURN count(p) AS c";
+      final String shortList = "OPTIONAL MATCH /*steps*/ (p:P|Q) WHERE p.id IN range(" + (NODES - 2) + ", " + (NODES + 1) + ") RETURN count(p) AS c";
       assertThat(plan(shortList)).contains("[index:");
       assertThat(count(shortList)).isEqualTo(4L);
     }
@@ -1213,7 +1214,7 @@ class CypherInListRegressionTest {
     void aComputedListTheFilterCannotHashIsStillSought() {
       final String nullable = "[x IN range(0, 999) | CASE WHEN x % 100 = 0 THEN null ELSE x END]";
 
-      final String node = "OPTIONAL MATCH (p:P) WHERE p.id IN " + nullable + " RETURN count(p) AS c";
+      final String node = "OPTIONAL MATCH /*steps*/ (p:P) WHERE p.id IN " + nullable + " RETURN count(p) AS c";
       assertThat(plan(node)).contains("[index: P[id]]");
       assertThat(count(node)).isEqualTo(NODES - 3L).isEqualTo(count(node.replace("(p:P)", "(p:Plain)")));
 
@@ -1241,10 +1242,10 @@ class CypherInListRegressionTest {
      */
     @Test
     void aComputedListOfAnotherKindThanThePropertyIsStillSought() {
-      final String texts = "OPTIONAL MATCH (p:P) WHERE p.id IN [x IN range(0, 999) | toString(x)] RETURN count(p) AS c";
+      final String texts = "OPTIONAL MATCH /*steps*/ (p:P) WHERE p.id IN [x IN range(0, 999) | toString(x)] RETURN count(p) AS c";
       assertThat(plan(texts)).contains("[index: P[id]]");
 
-      final String numbers = "OPTIONAL MATCH (p:P) WHERE p.id IN [x IN range(0, 999) | x * 1] RETURN count(p) AS c";
+      final String numbers = "OPTIONAL MATCH /*steps*/ (p:P) WHERE p.id IN [x IN range(0, 999) | x * 1] RETURN count(p) AS c";
       assertThat(plan(numbers)).contains("MATCH NODE").doesNotContain("[index: P[id]]");
       assertThat(count(numbers)).isEqualTo((long) NODES).isEqualTo(count(numbers.replace("(p:P)", "(p:Plain)")));
 
@@ -1259,7 +1260,7 @@ class CypherInListRegressionTest {
      */
     @Test
     void aComputedListThatReadsTheRowIsStillSought() {
-      final String query = "UNWIND [0, 1] AS offset OPTIONAL MATCH (p:P) WHERE p.id IN [x IN range(0, 999) | x + offset] RETURN count(p) AS c";
+      final String query = "UNWIND [0, 1] AS offset OPTIONAL MATCH /*steps*/ (p:P) WHERE p.id IN [x IN range(0, 999) | x + offset] RETURN count(p) AS c";
       assertThat(plan(query)).contains("[index: P[id]]");
       assertThat(count(query)).isEqualTo(2L * NODES - 1L).isEqualTo(count(query.replace("(p:P)", "(p:Plain)")));
     }
@@ -1329,7 +1330,7 @@ class CypherInListRegressionTest {
       final String costBasedCount = "MATCH (d:D) WHERE d.id IN range(-10, 1000000) RETURN count(d) AS c";
       assertThat(count(costBasedCount)).isEqualTo((long) NODES).isEqualTo(count(costBasedCount.replace("(d:D)", "(d:DPlain)")));
 
-      final String legacy = "OPTIONAL MATCH (d:D) WHERE d.id IN range(-10, 1000000) RETURN count(d) AS c";
+      final String legacy = "OPTIONAL MATCH /*steps*/ (d:D) WHERE d.id IN range(-10, 1000000) RETURN count(d) AS c";
       assertThat(plan(legacy)).contains("[index: D[id]]");
       assertThat(count(legacy)).isEqualTo((long) NODES).isEqualTo(count(legacy.replace("(d:D)", "(d:DPlain)")));
     }
@@ -1359,7 +1360,7 @@ class CypherInListRegressionTest {
     }
 
     private long count(final String query, final Map<String, Object> parameters) {
-      try (final ResultSet rs = database.query("opencypher", query, new HashMap<>(parameters))) {
+      try (final ResultSet rs = LegacySteps.queryAsMarked(database, query, new HashMap<>(parameters))) {
         return ((Number) rs.next().getProperty("c")).longValue();
       }
     }
@@ -1369,7 +1370,7 @@ class CypherInListRegressionTest {
     }
 
     private String plan(final String query, final Map<String, Object> parameters) {
-      try (final ResultSet rs = database.query("opencypher", "PROFILE " + query, new HashMap<>(parameters))) {
+      try (final ResultSet rs = LegacySteps.queryAsMarked(database, "PROFILE " + query, new HashMap<>(parameters))) {
         while (rs.hasNext())
           rs.next();
         return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);

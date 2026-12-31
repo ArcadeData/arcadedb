@@ -36,6 +36,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * A DECIMAL property declared (or given a MIN / MAX) after records were written holds those records' values as DOUBLE, FLOAT or
  * integers. Saving such a record has to compare the value with the bound, not fail with a ClassCastException (issue #14469).
+ * CREATE PROPERTY refuses the declaration over a DOUBLE or a FLOAT since #15826, so those are declared through the Java API, which does
+ * not read the stored records: the state a database written before can hold.
  */
 class DecimalBoundOnNonDecimalValueTest extends TestHelper {
 
@@ -43,7 +45,7 @@ class DecimalBoundOnNonDecimalValueTest extends TestHelper {
   void updateOfAnotherPropertyOverADoubleHeldByADecimalWithMax() {
     database.command("sql", "CREATE DOCUMENT TYPE T").close();
     database.transaction(() -> database.command("sql", "INSERT INTO T SET a = 1, h = 1.25").close());
-    database.command("sql", "CREATE PROPERTY T.h DECIMAL (max 4, min 1)").close();
+    database.getSchema().getType("T").createProperty("h", Type.DECIMAL).setMax("4").setMin("1");
 
     database.transaction(() -> database.command("sql", "UPDATE T SET a = 2").close());
 
@@ -65,7 +67,7 @@ class DecimalBoundOnNonDecimalValueTest extends TestHelper {
   void floatHeldByADecimalWithOnlyAMinStillSaves() {
     database.command("sql", "CREATE DOCUMENT TYPE T").close();
     database.transaction(() -> database.newDocument("T").set("a", 1).set("f", 1.5f).save());
-    database.command("sql", "CREATE PROPERTY T.f DECIMAL (min 1)").close();
+    database.getSchema().getType("T").createProperty("f", Type.DECIMAL).setMin("1");
 
     database.transaction(() -> database.command("sql", "UPDATE T SET a = 2").close());
 
@@ -75,7 +77,7 @@ class DecimalBoundOnNonDecimalValueTest extends TestHelper {
   @Test
   void openCypherSetOfAnotherPropertyOverADoubleHeldByADecimalWithMax() {
     database.transaction(() -> database.command("opencypher", "CREATE (:C {a: 1, h: 1.25})").close());
-    database.command("sql", "CREATE PROPERTY C.h DECIMAL (max 4)").close();
+    database.getSchema().getType("C").createProperty("h", Type.DECIMAL).setMax("4");
 
     database.transaction(() -> database.command("opencypher", "MATCH (c:C) SET c.a = 3").close());
 
@@ -96,7 +98,7 @@ class DecimalBoundOnNonDecimalValueTest extends TestHelper {
       database.command("sql", "INSERT INTO Under SET a = 1, h = 0.5").close();
     });
     database.command("sql", "CREATE PROPERTY Over.n DECIMAL").close();
-    database.command("sql", "CREATE PROPERTY Under.h DECIMAL").close();
+    database.getSchema().getType("Under").createProperty("h", Type.DECIMAL);
 
     // a bound the schema file declares is not held to the records it finds
     reopenWithTheSchemaFileEdited("Over", "n", property -> property.put("max", "10"));

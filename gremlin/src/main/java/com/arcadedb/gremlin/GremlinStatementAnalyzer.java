@@ -18,6 +18,7 @@
  */
 package com.arcadedb.gremlin;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
 import org.antlr.v4.runtime.tree.ParseTree;
@@ -173,6 +174,9 @@ final class GremlinStatementAnalyzer {
    */
   static List<Traversal.Admin<?, ?>> traversalsOf(final GraphTraversalSource source, final String query,
       final Map<String, Object> parameters) {
+    GremlinTailLimit.check(source.getGraph() instanceof ArcadeGraph graph && graph.getDatabase() instanceof Database database ? database : null,
+        query, parameters);
+
     RuntimeException failure = null;
     int[] choices = new int[0];
     for (int build = 0; build < MAX_BUILDS; build++) {
@@ -228,11 +232,12 @@ final class GremlinStatementAnalyzer {
     boolean writing = false;
     for (final Step<?, ?> step : TraversalHelper.getStepsOfAssignableClassRecursively(traversal, Mutating.class, IoStep.class)) {
       if (step instanceof IoStep<?> ioStep) {
-        // io().read() LOADS A FILE INTO THE GRAPH WITHOUT BEING A Mutating STEP; io().write() ONLY READS THE GRAPH
-        if (ioStep.getMode() != ReadWriting.Mode.WRITING) {
-          writing = true;
+        // io() IS NOT A Mutating STEP. IN BOTH MODES IT WORKS ON A FILE OF THE HOST, WHICH IS RESERVED TO THE SERVER ADMINISTRATOR (SEE
+        // GremlinHostAccessGuard): io().write() LEAVES THE GRAPH AS IT IS BUT WRITES THE FILE, io().read() LOADS THE FILE INTO THE GRAPH
+        writing = true;
+        writes.add(OperationType.ADMIN);
+        if (ioStep.getMode() != ReadWriting.Mode.WRITING)
           writes.add(OperationType.CREATE);
-        }
         continue;
       }
 

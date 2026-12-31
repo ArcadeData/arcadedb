@@ -35,6 +35,12 @@ public interface ScanPressureReporter {
    */
   void releaseReadAhead();
 
+  /** {@link #releaseReadAhead()} of {@code scan}, when it is one that reads ahead; anything else, or null, is left alone. */
+  static void release(final Object scan) {
+    if (scan instanceof ScanPressureReporter reporter)
+      reporter.releaseReadAhead();
+  }
+
   /** The text a profiled plan shows for a scan that read batches under pressure, or an empty string when none. */
   static String describe(final Object scan) {
     return scan instanceof ScanPressureReporter reporter ? describe(reporter.getBudgetShrunkBatches()) : "";

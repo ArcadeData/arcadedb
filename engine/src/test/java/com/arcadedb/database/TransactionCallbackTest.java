@@ -302,6 +302,41 @@ class TransactionCallbackTest extends TestHelper {
     assertThat(ranOn).as("on the sweeping thread, which has no business running them").isEmpty();
   }
 
+  // Regression: #13430
+  /**
+   * The one that ends a transaction no thread carries any more (the timer that expires a session, the thread of another request)
+   * must not run what the transaction owes, and must not drop it either: the rollback hands it back, to be run somewhere else.
+   */
+  @Test
+  void aRollbackTakingTheOwedCallbacksHandsThemBackInsteadOfRunningOrDroppingThem() throws Exception {
+    final List<String> ranOn = new CopyOnWriteArrayList<>();
+    final TransactionContext tx = beginOnWorker();
+    onWorker("issue13430-register", () -> bound(tx, () -> registerCallback(tx, ranOn)));
+
+    final AtomicReference<Runnable> owed = new AtomicReference<>();
+    onWorker("issue13430-rollback", () -> owed.set(tx.rollbackTakingOwedCallbacks()));
+
+    assertThat(tx.isActive()).isFalse();
+    assertThat(tx.isDeferringCallbacks()).as("the deferral ends with the rollback").isFalse();
+    assertThat(ranOn).as("not run by the thread that rolled back").isEmpty();
+    assertThat(owed.get()).as("handed back, not dropped").isNotNull();
+
+    onWorker("issue13430-background", owed.get());
+    assertThat(ranOn).containsExactly("issue13430-background");
+  }
+
+  // Regression: #13430
+  @Test
+  void aRollbackTakingTheOwedCallbacksOfATransactionThatOwesNoneHandsBackNothing() throws Exception {
+    final TransactionContext tx = beginOnWorker();
+    final AtomicReference<Runnable> owed = new AtomicReference<>(() -> {
+    });
+    onWorker("issue13430-rollback", () -> owed.set(tx.rollbackTakingOwedCallbacks()));
+
+    assertThat(tx.isActive()).isFalse();
+    assertThat(owed.get()).isNull();
+  }
+
   private static void registerCallback(final TransactionContext tx, final List<String> ranOn) {
     assertThat(tx.addAfterCompletionCallbackIfAbsent(KEY, () -> ranOn.add(Thread.currentThread().getName()))).isTrue();
   }

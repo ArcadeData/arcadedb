@@ -103,7 +103,11 @@ class SoleVoterOperatorOverrideIT extends SharedClusterRaftHATest {
 
     assertThat(status("POST", PostAcceptDivergedHandler.ROUTE + getDatabaseName(), "root"))
         .as("nothing is left to accept").isEqualTo(404);
-    assertThat(status("POST", PostAcceptDivergedHandler.ROUTE + "bad%20name", "root")).isEqualTo(400);
+    assertThat(status("POST", PostAcceptDivergedHandler.ROUTE + "bad%2Aname", "root"))
+        .as("a name no database can have is refused").isEqualTo(400);
+    // Issue #15643: the HA endpoints accept every name the server accepts, a space included
+    assertThat(status("POST", PostAcceptDivergedHandler.ROUTE + "no%20such%20database", "root"))
+        .as("a valid name with nothing to accept").isEqualTo(404);
   }
 
   /** Issue #9449, from {@code Issue9449AcceptDivergedDatabaseIT}. */

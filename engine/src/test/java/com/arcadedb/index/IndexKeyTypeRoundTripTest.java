@@ -1251,5 +1251,37 @@ class IndexKeyTypeRoundTripTest {
       }
       assertThat(database.countType("D", false)).isEqualTo(3);
     }
+
+    // Regression: #15439 the refusal is the client's mistake, so it reaches the caller as the refusal it is (HTTP 400), not as the
+    // plain IndexException of a failed build (HTTP 500), from SQL, openCypher and the API, for LSM_TREE and HASH alike
+    @Test
+    void anUnsupportedKeyTypeIsARefusedBuild() {
+      embeddedOwner();
+      database.getSchema().getType("D").createProperty("tags", Type.LIST);
+
+      for (final String statement : new String[] { "CREATE INDEX ON D (p) NOTUNIQUE", "CREATE INDEX ON D (p) UNIQUE",
+          "CREATE INDEX ON D (p) NOTUNIQUE_HASH", "CREATE INDEX ON D (p) UNIQUE_HASH", "CREATE INDEX ON D (tags) NOTUNIQUE_HASH" })
+        assertThatThrownBy(() -> database.command("sql", statement)).as(statement).isInstanceOf(IndexBuildRefusedException.class)
+            .hasMessageContaining(statement.contains("tags") ? "LIST" : "EMBEDDED")
+            .hasMessageContaining(statement.contains("HASH") ? "HASH" : "LSM_TREE");
+
+      assertThatThrownBy(() -> database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "D", "p")).isInstanceOf(
+          IndexBuildRefusedException.class).hasMessageContaining("type 'D', properties [p]").hasMessageContaining("EMBEDDED");
+      assertThatThrownBy(() -> database.getSchema().createTypeIndex(Schema.INDEX_TYPE.HASH, true, "D", "p")).isInstanceOf(
+          IndexBuildRefusedException.class).hasMessageContaining("type 'D', properties [p]").hasMessageContaining("EMBEDDED");
+
+      // openCypher builds through the same builder, and wraps what it throws as it wraps every refusal of a Cypher command
+      database.getSchema().createVertexType("V").createProperty("p", Type.EMBEDDED, "Emb");
+      assertThatThrownBy(() -> database.command("opencypher", "CREATE INDEX FOR (n:V) ON (n.p)")).hasCauseInstanceOf(
+          IndexBuildRefusedException.class).hasRootCauseInstanceOf(IndexBuildRefusedException.class).hasStackTraceContaining(
+          "the key type EMBEDDED cannot be used as an LSM_TREE index key");
+
+      // nothing of the refused indexes is left, and the type still takes an index the kind can hold
+      assertThat(database.getSchema().getType("D").getAllIndexes(true)).isEmpty();
+      assertThat(database.getSchema().getType("V").getAllIndexes(true)).isEmpty();
+      assertThat(database.getSchema().getIndexes()).isEmpty();
+      database.command("sql", "CREATE INDEX ON D (tags) NOTUNIQUE");
+      assertThat(database.getSchema().getType("D").getAllIndexes(true)).hasSize(1);
+    }
   }
 }

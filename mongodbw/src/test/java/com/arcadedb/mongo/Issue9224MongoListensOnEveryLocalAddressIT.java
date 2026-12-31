@@ -42,6 +42,9 @@ public class Issue9224MongoListensOnEveryLocalAddressIT extends BaseMongoServerT
     super.setTestConfiguration();
     GlobalConfiguration.SERVER_PLUGINS.setValue("MongoDB:com.arcadedb.mongo.MongoDBProtocolPlugin");
     GlobalConfiguration.MONGO_HOST.setValue("localhost");
+    // Port 0 on purpose: one port has to be found free on every address of the name. Safe from issue #16324, because the
+    // listener is bound to the very addresses this test dials.
+    GlobalConfiguration.MONGO_PORT.setValue(0);
   }
 
   @AfterEach

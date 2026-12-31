@@ -80,6 +80,7 @@ public class CreateStep extends AbstractExecutionStep {
   // The statement's record of the nodes and relationships it created whose type has a READONLY property (issue #14551), resolved on
   // the first creation
   private       CreatedReadonlyRecords               createdRecords;
+  private       boolean                              oneRowAtATime;
   // The deadline and the termination of the statement, asked for a row that is dropped; resolved on the first one
   private       WorkGuard                            droppedRowGuard;
 
@@ -139,6 +140,14 @@ public class CreateStep extends AbstractExecutionStep {
     return true;
   }
 
+  /**
+   * Called when a write clause before this one runs the rows in their order and one after it writes too: the rows are handed out
+   * one at a time, without asking the input for the next row, which would run the write before it for that row (issue #16131).
+   */
+  public void streamRowsOneAtATime() {
+    oneRowAtATime = true;
+  }
+
   @Override
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
     final boolean hasInput = prev != null;
@@ -161,7 +170,7 @@ public class CreateStep extends AbstractExecutionStep {
         }
 
         // Fetch more results
-        fetchMore(nRecords);
+        fetchMore(oneRowAtATime ? 1 : nRecords);
         return bufferIndex < buffer.size();
       }
 
@@ -195,7 +204,7 @@ public class CreateStep extends AbstractExecutionStep {
               batchInputs.add(prevResults.next());
 
               // Flush batch when full or no more records
-              if (batchInputs.size() >= batchSize || !prevResults.hasNext()) {
+              if (oneRowAtATime || batchInputs.size() >= batchSize || !prevResults.hasNext()) {
                 final long begin = context.isProfiling() ? System.nanoTime() : 0;
                 try {
                   if (context.isProfiling()) {
@@ -242,7 +251,8 @@ public class CreateStep extends AbstractExecutionStep {
             }
           }
 
-          if (!prevResults.hasNext()) {
+          // One row at a time does not look ahead: the next call finds out when there is no other row
+          if ((!oneRowAtATime || buffer.isEmpty()) && !prevResults.hasNext()) {
             finished = true;
           }
         } else {

@@ -25,20 +25,25 @@ import com.arcadedb.database.Record;
 import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.LockTimeoutException;
+import com.arcadedb.exception.PartialResultTimeoutException;
 import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.polyglot.GraalPolyglotEngine;
 import com.arcadedb.query.polyglot.HostClassLookupFilter;
 import com.arcadedb.query.polyglot.PolyglotEngineManager;
+import com.arcadedb.query.sql.executor.StatementDeadlineScope;
+import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.schema.CreatorScope;
+import com.arcadedb.schema.Trigger;
 import org.graalvm.polyglot.PolyglotException;
 import org.graalvm.polyglot.Value;
 
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 
@@ -80,6 +85,8 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
 
   private final     String              triggerName;
   private final     String              script;
+  /** The trigger the script is the body of, null when it runs on its own: its creator is read at every run. */
+  private final     Trigger             trigger;
   /**
    * Serializes the runs of the script: the context is shared by every firing of the trigger, on any thread, so the
    * bindings of a run have to be set, used and removed before another run can touch them. Reentrant, because a script
@@ -90,9 +97,19 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
   private final     Object              engineLock = new Object();
   private volatile  GraalPolyglotEngine scriptEngine;
 
+  public ScriptTriggerExecutor(final Trigger trigger) {
+    this(trigger.getName(), trigger.getActionCode(), trigger);
+  }
+
+  /** A script that is the body of no trigger of a schema, so it has no creator. */
   public ScriptTriggerExecutor(final String triggerName, final String script) {
+    this(triggerName, script, null);
+  }
+
+  private ScriptTriggerExecutor(final String triggerName, final String script, final Trigger trigger) {
     this.triggerName = triggerName;
     this.script = script;
+    this.trigger = trigger;
   }
 
   /**
@@ -150,7 +167,7 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
           Map.of("record", scriptRecord, "$record", scriptRecord) :
           Map.of("record", scriptRecord, "$record", scriptRecord, "oldRecord", scriptOldRecord, "$oldRecord", scriptOldRecord);
 
-      final Value result = run(database, bindings);
+      final Value result = runAsCreator(database, bindings, record, oldRecord);
 
       // If script returns a boolean false, abort the operation
       if (result != null && result.isBoolean() && !result.asBoolean()) {
@@ -158,8 +175,11 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
       }
 
       return true;
-    } catch (final QueryTerminatedException | UserCodeNesting.UserCodeNestingException e) {
-      // Stopped on request, or nested too deep: not a fault of the trigger
+    } catch (final PartialResultTimeoutException e) {
+      // The rows produced so far can be answered without the rest, a trigger cannot be left half run: the statement fails
+      throw new TimeoutException(e.getMessage(), e);
+    } catch (final QueryTerminatedException | TimeoutException | UserCodeNesting.UserCodeNestingException e) {
+      // Stopped on request or by the deadline of the statement, or nested too deep: not a fault of the trigger
       throw e;
     } catch (final PolyglotException e) {
       rethrowNestingRefusal(e);
@@ -229,11 +249,14 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
 
   private boolean executeBeforeReadNested(final Database database, final RID rid) {
     try {
-      final Value result = run(database, Map.of("rid", rid, "$rid", rid));
+      final Value result = runAsCreator(database, Map.of("rid", rid, "$rid", rid), null, null);
 
       return result == null || !result.isBoolean() || result.asBoolean();
-    } catch (final QueryTerminatedException | UserCodeNesting.UserCodeNestingException e) {
-      // Stopped on request, or nested too deep: not a fault of the trigger
+    } catch (final PartialResultTimeoutException e) {
+      // The rows produced so far can be answered without the rest, a trigger cannot be left half run: the statement fails
+      throw new TimeoutException(e.getMessage(), e);
+    } catch (final QueryTerminatedException | TimeoutException | UserCodeNesting.UserCodeNestingException e) {
+      // Stopped on request or by the deadline of the statement, or nested too deep: not a fault of the trigger
       throw e;
     } catch (final PolyglotException e) {
       rethrowNestingRefusal(e);
@@ -242,6 +265,17 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
       LogManager.instance().log(this, TriggerFailures.logLevel(e), "Error executing JavaScript trigger '%s': %s", e,
           triggerName, e.getMessage());
       throw new TriggerExecutionException("JavaScript trigger '" + triggerName + "' failed: " + e.getMessage(), e);
+    }
+  }
+
+  /** Runs the script as the creator of the trigger, whoever fired it, see {@link CreatorScope}. */
+  private Value runAsCreator(final Database database, final Map<String, Object> bindings, final Record record, final Record oldRecord)
+      throws IOException {
+    try (final CreatorScope scope = CreatorScope.openForTrigger(database, trigger != null ? trigger.getCreator() : null, triggerName,
+        true)) {
+      scope.checkMayReceive(record);
+      scope.checkMayReceive(oldRecord);
+      return run(database, bindings);
     }
   }
 
@@ -258,8 +292,8 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
       final GraalPolyglotEngine engine = engine(database);
       final Map<String, Value> displaced = engine.setAttributes(bindings);
       try {
-        // Interrupted if the statement firing the trigger is terminated (issue #9689)
-        return engine.runTerminable(RunningQuery.current(), "the trigger", () -> engine.eval(script));
+        // Interrupted if the statement firing the trigger is terminated (issue #9689) or its deadline passes
+        return engine.runTerminable(RunningQuery.current(), "the trigger", StatementDeadlineScope.current(), () -> engine.eval(script));
       } finally {
         try {
           engine.restoreAttributes(displaced);
@@ -275,7 +309,8 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
   }
 
   /**
-   * Takes {@link #runLock}. A thread that is running no trigger script waits for as long as it takes. One that is already
+   * Takes {@link #runLock}, never waiting past the deadline or the termination of the statement firing the trigger. A thread that is
+   * running no trigger script otherwise waits for as long as it takes. One that is already
    * inside a script holds the lock of that one, which the holder of this lock may be waiting for in turn (two triggers
    * writing to each other's types): it waits no longer than a commit waits for its locks
    * ({@link GlobalConfiguration#COMMIT_LOCK_TIMEOUT}, 0 or less for no limit), then fails and lets go.
@@ -286,13 +321,14 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
       return;
 
     final long timeout = nested ? database.getConfiguration().getValueAsLong(GlobalConfiguration.COMMIT_LOCK_TIMEOUT) : 0;
+    final WorkGuard guard = WorkGuard.forCommandDeadline(StatementDeadlineScope.current());
     if (timeout <= 0) {
-      runLock.lock();
+      guard.lock(runLock);
       return;
     }
 
     try {
-      if (!runLock.tryLock(timeout, TimeUnit.MILLISECONDS))
+      if (!guard.tryLock(runLock, timeout))
         throw new LockTimeoutException(
             "Timeout of " + timeout + "ms waiting for the script of trigger '" + triggerName + "', busy with another firing");
     } catch (final InterruptedException e) {

@@ -111,6 +111,21 @@ class Issue14894GraphSONEmbeddedDocumentImportTest {
     }
   }
 
+  /**
+   * The id-mapping path reads one line at a time (issue #14830) and creates a type for each label it meets: a label that carries
+   * the name of the missing document type, on a line read earlier, does not make the maps that follow documents of it.
+   */
+  @Test
+  void aLabelReadEarlierIsNotTheMissingDocumentType() throws Exception {
+    Files.writeString(HAND_WRITTEN.toPath(), "{\"id\":\"z\",\"label\":\"Emb\"}\n" + STRING_IDS, StandardCharsets.UTF_8);
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      target.command("sql", "IMPORT DATABASE file://" + HAND_WRITTEN.getAbsolutePath());
+      final Vertex a = vertex(target, "a");
+      assertThat(a.get("e")).isEqualTo(Map.of("x", 1, "n", Map.of("y", 2)));
+      assertThat(a.getEdges(Vertex.DIRECTION.OUT, "E1").iterator().next().get("w")).isEqualTo(Map.of("x", 5));
+    }
+  }
+
   @Test
   void stringIdsIntoDatabaseWithTheOuterTypeOnly() throws Exception {
     Files.writeString(HAND_WRITTEN.toPath(), STRING_IDS, StandardCharsets.UTF_8);

@@ -25,8 +25,8 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.ExternalBucketNotFoundException;
 import com.arcadedb.exception.SchemaException;
-import com.arcadedb.exception.SerializationException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.Index;
@@ -132,7 +132,7 @@ class TypeBucketTest {
       final DatabaseInternal db = (DatabaseInternal) database;
 
       assertThatThrownBy(() -> db.getSerializer().readExternalValue(db, UNLOADED_BUCKET_ID, 0, null))
-          .isInstanceOf(SerializationException.class)
+          .isInstanceOf(ExternalBucketNotFoundException.class)
           .hasMessageContaining("Cannot read EXTERNAL property")
           .hasMessageContaining("external bucket id=" + UNLOADED_BUCKET_ID)
           .hasMessageContaining("arcadedb.externalPropertyBucketPath");
@@ -148,7 +148,7 @@ class TypeBucketTest {
 
       database.transaction(() -> assertThatThrownBy(
           () -> BinarySerializerTestHelper.injectOrphanExternalRecord(db.getSerializer(), db, UNLOADED_BUCKET_ID,
-              BinaryTypes.TYPE_STRING, "payload", null)).isInstanceOf(SerializationException.class)
+              BinaryTypes.TYPE_STRING, "payload", null)).isInstanceOf(ExternalBucketNotFoundException.class)
           .hasMessageContaining("Cannot write EXTERNAL property")
           .hasMessageContaining("external bucket id=" + UNLOADED_BUCKET_ID)
           .hasMessageContaining("arcadedb.externalPropertyBucketPath"));

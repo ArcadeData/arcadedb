@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -94,11 +95,13 @@ class CypherMergeDeleteVisibilityTest {
       assertThat(single("MATCH (n) RETURN count(n) AS c")).as("only the B node is left").isEqualTo(1L);
     }
 
-    @Test
-    void twoRowsBindingTheSameNodeMergeBeforeTheNodeIsDeleted() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+    void twoRowsBindingTheSameNodeMergeBeforeTheNodeIsDeleted(final String clauseBefore) {
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       drain("CREATE (:A {id: 1}), (:A {id: 2})");
 
-      drain("UNWIND [2, 2] AS i MATCH (x {id: i}) MERGE (x)-[:S]->(c:C) DETACH DELETE x");
+      drain(clauseBefore + "UNWIND [2, 2] AS i MATCH (x {id: i}) MERGE (x)-[:S]->(c:C) DETACH DELETE x");
 
       assertThat(single("MATCH (n) RETURN count(n) AS c")).as("A {id: 1} and the one C").isEqualTo(2L);
       assertThat(single("MATCH ()-[r]->() RETURN count(r) AS c")).isZero();

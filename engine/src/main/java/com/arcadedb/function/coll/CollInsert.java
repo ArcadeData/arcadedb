@@ -21,6 +21,7 @@ package com.arcadedb.function.coll;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -63,6 +64,7 @@ public class CollInsert extends AbstractCollFunction {
     final long index = CypherFunctionHelper.requireWholeNumberArgument(args[1], getName(), "index");
     if (index < 0 || index > list.size())
       return indexOutOfRange(list, index);
+    ExpressionHeapLimit.checkElements(context, getName() + "()", list.size() + 1L);
     final List<Object> result = new ArrayList<>(list);
     result.add((int) index, args[2]);
     return result;

@@ -20,6 +20,7 @@ package com.arcadedb.graph.olap;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.CallerUser;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
@@ -153,6 +154,23 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
       }
     }
     return exec;
+  }
+
+  /**
+   * Runs {@code task} on the build executor. The scan of a build reads every record of the view's types, as the view is shared by
+   * all the users, while the triggers its reads fire run as the user of the calling thread, who asked for the build or committed
+   * what made it necessary (see {@link CallerUser#bindTriggers}).
+   */
+  private void executeOnWorker(final Runnable task) {
+    getExecutor().execute(CallerUser.bindTriggers((DatabaseInternal) database, task));
+  }
+
+  /** As {@link #executeOnWorker(Runnable)}, for who committed {@code cause}: the calling thread can be merging the change of another. */
+  private void executeOnWorker(final TxDelta cause, final Runnable task) {
+    if (cause.committer == null)
+      executeOnWorker(task);
+    else
+      getExecutor().execute(CallerUser.bindTriggers((DatabaseInternal) database, cause.committer, task));
   }
 
   /**
@@ -974,7 +992,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
     // even before the virtual thread has had a chance to mount.
     inFlightTasks.incrementAndGet();
     try {
-      getExecutor().execute(() -> {
+      executeOnWorker(() -> {
         BUILD_PERMITS.acquireUninterruptibly();
         try {
           final long asOfTransactionId = currentLastTransactionId();
@@ -1022,6 +1040,8 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
           }
           logBuildFailure("Async build", e);
         } finally {
+          // Taken before the context goes, which is where the user this build runs its triggers as is kept
+          final Runnable followUpRebuild = CallerUser.bindTriggers((DatabaseInternal) database, this::rebuildAfterPublication);
           // #4956: this virtual thread dies right after the task, but its DatabaseContext entry (pinning Binary
           // temp buffers) would otherwise linger until the next periodic sweep. Remove it before the latch is
           // released so callers observing readiness see a clean state.
@@ -1033,7 +1053,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
           // A bulk load ended while this build was scanning, or its lightweight edges disagreed with the graph: it
           // published STALE, and the next build reads the graph as it is now
           if (followUpRebuildPending)
-            rebuildAfterPublication();
+            followUpRebuild.run();
         }
       });
     } catch (final RejectedExecutionException e) {
@@ -1533,7 +1553,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
   private void dispatchTypeChangeRebuild(final String change, final BooleanSupplier stillNeeded) {
     inFlightTasks.incrementAndGet();
     try {
-      getExecutor().execute(() -> {
+      executeOnWorker(() -> {
         try {
           if (!shutDown)
             onTypeChange(change, stillNeeded);
@@ -3520,7 +3540,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
       return false;
     inFlightTasks.incrementAndGet();
     try {
-      getExecutor().execute(() -> {
+      executeOnWorker(() -> {
         BUILD_PERMITS.acquireUninterruptibly();
         try {
           task.run();
@@ -3808,7 +3828,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
     ++replicatedRebuildsInARow;
     inFlightTasks.incrementAndGet();
     try {
-      getExecutor().execute(() -> {
+      executeOnWorker(() -> {
         try {
           rebuildAfterPublication();
         } finally {
@@ -4763,7 +4783,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
     status = Status.BUILDING;
     inFlightTasks.incrementAndGet();
     try {
-      getExecutor().execute(() -> {
+      executeOnWorker(() -> {
         try {
           BUILD_PERMITS.acquireUninterruptibly();
           final boolean restored;
@@ -5073,7 +5093,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
   private void checkLightEdgesAgainstGraphLater(final Set<BuildWatch.RacedLightPair> raced) {
     inFlightTasks.incrementAndGet();
     try {
-      getExecutor().execute(() -> {
+      executeOnWorker(() -> {
         boolean rebuild = false;
         try {
           synchronized (GraphAnalyticalView.this) {
@@ -5267,7 +5287,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
       return;
     inFlightTasks.incrementAndGet();
     try {
-      getExecutor().execute(() -> {
+      executeOnWorker(() -> {
         try {
           // One batch per hold of the monitor, until the queue is empty
           while (!shutDown && mergeQueuedAsyncDeltas(ASYNC_MERGE_BATCH))
@@ -5275,10 +5295,11 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
         } finally {
           asyncMergeQueued.set(false);
           taskCompleted();
-          DatabaseContext.INSTANCE.removeCurrentThreadContexts();
           // A delta queued, or an overflow raised, after the last poll found the merge still queued: the next task takes it
           if ((!asyncDeltas.isEmpty() || asyncQueueOverflowed.get()) && !shutDown)
             scheduleAsyncMerge();
+          // Last: the next task takes the user its triggers run as from the context
+          DatabaseContext.INSTANCE.removeCurrentThreadContexts();
         }
       });
     } catch (final RejectedExecutionException e) {
@@ -5429,7 +5450,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
 
       inFlightTasks.incrementAndGet();
       try {
-        getExecutor().execute(() -> {
+        executeOnWorker(delta, () -> {
           BUILD_PERMITS.acquireUninterruptibly();
           try {
             final long asOfTransactionId = currentLastTransactionId();

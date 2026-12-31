@@ -65,6 +65,43 @@ class ResponseHeapTest {
   }
 
   @Test
+  void whatWasAddedSinceAPointCanBeGivenBack() {
+    final long baseline = QueryHeapBudget.getReservedBytes();
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(baseline / MB + 64);
+
+    try (final ResponseHeap heap = new ResponseHeap("test response")) {
+      heap.add(row(1_000));
+      heap.add(row(1));
+      final long held = heap.heldBytes();
+      heap.add(row(2_000));
+      heap.add(row(2));
+      heap.giveBackTo(held);
+      assertThat(heap.heldBytes()).isEqualTo(held);
+      heap.giveBackTo(held);
+      assertThat(heap.heldBytes()).isEqualTo(held);
+      heap.giveBackTo(0L);
+      assertThat(heap.heldBytes()).isZero();
+    }
+    assertThat(QueryHeapBudget.getReservedBytes()).isEqualTo(baseline);
+  }
+
+  @Test
+  void aRefusedChargeLeavesWhatWasAddedBeforeStillCounted() {
+    final long baseline = QueryHeapBudget.getReservedBytes();
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(baseline / MB + 4);
+
+    try (final ResponseHeap heap = new ResponseHeap("test response")) {
+      // below a batch: not handed to the tracker yet
+      heap.add(row(10));
+      final long held = heap.heldBytes();
+      assertThatThrownBy(() -> heap.add(row(4_096))).isInstanceOf(HeapLimitExceededException.class);
+      heap.giveBackTo(held);
+      assertThat(heap.heldBytes()).isEqualTo(held);
+    }
+    assertThat(QueryHeapBudget.getReservedBytes()).isEqualTo(baseline);
+  }
+
+  @Test
   void aSmallResponseNeverReachesTheBudget() {
     final long baseline = QueryHeapBudget.getReservedBytes();
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(baseline / MB + 64);

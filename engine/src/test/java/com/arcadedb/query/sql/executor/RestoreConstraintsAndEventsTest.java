@@ -323,8 +323,9 @@ class RestoreConstraintsAndEventsTest extends TestHelper {
       final DocumentType type = database.getSchema().createDocumentType("LateConstraint");
       type.createProperty("name", Type.STRING);
       rid[0] = database.newDocument("LateConstraint").set("other", "x").save().getIdentity();
-      type.getProperty("name").setMandatory(true);
     });
+    // Once it is committed, through the Java API, which checks no stored record: a pending one is refused by its commit (issue #14770)
+    database.getSchema().getType("LateConstraint").getProperty("name").setMandatory(true);
 
     try (final ResultSet rs = database.command("sql", "CHECK DATABASE")) {
       final Result row = rs.next();

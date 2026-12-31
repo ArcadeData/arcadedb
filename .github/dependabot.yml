@@ -186,9 +186,6 @@ updates:
           - "copy-webpack-plugin"
           - "css-loader"
           - "style-loader"
-          - "file-loader"
-          - "url-loader"
-          - "html-webpack-plugin"
         update-types:
           - "patch"
           - "minor"

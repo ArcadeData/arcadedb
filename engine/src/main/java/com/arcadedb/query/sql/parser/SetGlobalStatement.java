@@ -32,6 +32,8 @@ import java.util.Objects;
  * Variables set with this statement are stored in the database and accessible
  * via $varname in SQL and Cypher queries. They persist until the database is
  * closed or the variable is set to NULL.
+ * Writing asks for createRecord or updateRecord on at least one type, and the variables of a database hold a bounded
+ * share of the heap: see {@link com.arcadedb.database.GlobalVariableStore}.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -45,6 +47,8 @@ public class SetGlobalStatement extends SimpleExecStatement {
   @Override
   public ResultSet executeSimple(final CommandContext context) {
     final String varName = SQLQueryEngine.validateVariableName(variableName.getStringValue());
+    // Before the expression: a user who may not write the variable is refused without it being evaluated
+    context.getDatabase().getGlobalVariableStore().checkMayWrite();
     final Object value = expression != null ? expression.execute((Result) null, context) : null;
     context.getDatabase().setGlobalVariable(varName, value);
     return new InternalResultSet();

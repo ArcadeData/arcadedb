@@ -122,8 +122,8 @@ public class CypherSemanticValidator {
 
     for (final CypherStatement query : unionStmt.getQueries())
       // A branch with no RETURN carries no columns to compare and is not a query this validates on its own, but it still has to
-      // conclude as a query does (issue #12354)
-      if (query.getReturnClause() != null)
+      // conclude as a query does (issue #12354). A braced UNION has no clauses to check: its own branches are walked (issue #16026)
+      if (query.getReturnClause() != null || query instanceof UnionStatement)
         validate(query);
       else {
         validateConclusion(query);
@@ -178,9 +178,10 @@ public class CypherSemanticValidator {
 
     // Check that all queries have the same return columns: the columns each one answers, with a star expanded to the variables
     // in scope at its RETURN (issue #11775), not the texts of its items, which read RETURN * as a column named "*". The branches
-    // are matched by column name, in any order, as Neo4j does: the first branch names the columns of the result
+    // are matched by column name, in any order, as Neo4j does: the first branch names the columns of the result. A braced UNION
+    // answers the columns of the queries it combines, so those are the ones compared
     List<String> firstColumns = null;
-    for (final CypherStatement query : unionStmt.getQueries()) {
+    for (final CypherStatement query : unionStmt.getLeafQueries()) {
       final ReturnClause returnClause = query.getReturnClause();
       if (returnClause == null)
         continue;

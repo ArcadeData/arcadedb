@@ -120,6 +120,9 @@ public class ServerSecurityUser implements SecurityUser {
       // caller bypasses the handler-level canAccessToDatabase gate.
       dbu = new ServerSecurityDatabaseUser(databaseName, name, new String[0], true);
 
+    // ALSO SET ON THE SENTINEL, HARMLESS: onDatabase() ASKS THE ACCESS TO THE OTHER DATABASE AGAIN
+    dbu.setPrincipal(this);
+
     final ServerSecurityDatabaseUser prev = databaseCache.putIfAbsent(databaseName, dbu);
     if (prev != null)
       // USE THE EXISTENT ONE
@@ -237,6 +240,7 @@ public class ServerSecurityUser implements SecurityUser {
     final JSONObject userDatabases = userConfiguration.getJSONObject("databases");
     ServerSecurityDatabaseUser dbu = new ServerSecurityDatabaseUser(database.getName(), name,
         groupNames(getGroupsAsList(userDatabases, databasePattern), databasePattern));
+    dbu.setPrincipal(this);
 
     // INVARIANT: the user must carry its permissions BEFORE it becomes reachable through databaseCache.
     // Publishing first and configuring afterwards lets a concurrent session pick up the cached instance

@@ -44,6 +44,7 @@ import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.InternalBucketNaming;
+import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.BaseGraphServerTest;
@@ -490,6 +491,7 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
     private static final String D = "Issue12037D";
     private static final String P = "Issue12037P";
     private static final String G = "Issue12037G";
+    private static final String U = "Issue15035U";
 
     @Test
     void anExistenceConstraintTheStoredRecordsViolateIs400WithItsKind() throws Exception {
@@ -579,6 +581,57 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       final JSONObject write = post("sql", "INSERT INTO Issue14102W SET s = 'b'", 400);
       assertThat(write.getString("exception", "")).isEqualTo(NullIndexKeyException.class.getName());
       assertThat(write.getString("detail", "")).contains("cannot be NULL");
+    }
+
+    // Regression: #15439 an index over a key type its kind cannot hold (an EMBEDDED property, a LIST under HASH) is refused for the
+    // definition the caller wrote: it answered 500, the status of a build that failed
+    @Test
+    void anIndexOverAKeyTypeItsKindCannotHoldIs400() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE Issue15439P");
+      database.command("sql", "CREATE PROPERTY Issue15439P.e EMBEDDED");
+      database.command("sql", "CREATE PROPERTY Issue15439P.l LIST");
+      database.command("sql", "CREATE VERTEX TYPE Issue15439V");
+      database.command("sql", "CREATE PROPERTY Issue15439V.e EMBEDDED");
+
+      for (final String[] refusal : new String[][] {
+          { "sql", "CREATE INDEX ON Issue15439P (e) NOTUNIQUE", "LSM_TREE" },
+          { "sql", "CREATE INDEX ON Issue15439P (e) UNIQUE", "LSM_TREE" },
+          { "sql", "CREATE INDEX ON Issue15439P (e) NOTUNIQUE_HASH", "HASH" },
+          { "sql", "CREATE INDEX ON Issue15439P (l) UNIQUE_HASH", "HASH" },
+          { "opencypher", "CREATE INDEX FOR (n:Issue15439V) ON (n.e)", "LSM_TREE" } }) {
+        final JSONObject answer = post(refusal[0], refusal[1], 400);
+        assertThat(answer.getString("exception", "")).as(refusal[1]).isEqualTo(IndexBuildRefusedException.class.getName());
+        assertThat(answer.getString("detail", "")).as(refusal[1]).contains(refusal[2]);
+      }
+
+      // nothing of the refused indexes is left, and an index the kind can hold still builds
+      assertThat(database.getSchema().getType("Issue15439P").getAllIndexes(false)).isEmpty();
+      assertThat(database.getSchema().getType("Issue15439V").getAllIndexes(false)).isEmpty();
+      database.command("sql", "CREATE INDEX ON Issue15439P (l) NOTUNIQUE").close();
+      assertThat(database.getSchema().getType("Issue15439P").getAllIndexes(false)).hasSize(1);
+    }
+
+    @Test
+    void anIndexOverAStoredValueTheDeclaredTypeCannotReadIs400NamingTheRecord() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE " + U);
+      database.transaction(() -> database.command("sql", "INSERT INTO " + U + " SET x = 'abc'"));
+      // the schema API declares the property without holding the stored records to it, which CREATE PROPERTY does (issue #9016)
+      database.getSchema().getType(U).createProperty("x", Type.INTEGER);
+      final RID rid = database.query("sql", "SELECT FROM " + U).next().getIdentity().get();
+
+      // the record-at-a-time build, a UNIQUE one, the sorted build and the HASH index (issue #15035)
+      for (final String statement : List.of("CREATE INDEX ON " + U + " (x) NOTUNIQUE", "CREATE INDEX ON " + U + " (x) UNIQUE",
+          "CREATE INDEX ON " + U + " (x) NOTUNIQUE METADATA {\"buildMode\": \"SORTED\"}",
+          "CREATE INDEX ON " + U + " (x) NOTUNIQUE_HASH", "CREATE INDEX ON " + U + " (x) UNIQUE_HASH")) {
+        assertRefused("sql", statement, ValidationException.Kind.TYPE, "Cannot index record " + rid);
+        // the value is named too, whatever the wording of the JDK around it
+        assertRefused("sql", statement, ValidationException.Kind.TYPE, "abc");
+      }
+
+      // nothing of the refused indexes is left
+      assertThat(database.getSchema().getType(U).getAllIndexes(false)).isEmpty();
     }
 
     @Test
