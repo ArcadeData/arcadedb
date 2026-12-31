@@ -2101,8 +2101,8 @@ public class CypherOptimizer {
    * The nodes a pattern over a database with links (issue #15819) cannot start from, because their vertices are in a linked database: a scan
    * of this one would answer nothing (see {@link LinkedPatterns}). Empty when that leaves no node to start from.
    * <p>
-   * An unlabelled end of a quantified group is not taken for one by the label of the other end, unless the relationships are elsewhere: a later repetition can go into the
-   * linked database, which keeps no trace of it, so the walk from the other end can find nothing (#15593).
+   * An unlabelled end of a quantified group is not taken for one by the label of the other end, unless the relationships are elsewhere: a
+   * later repetition can go into the linked database, which keeps no trace of it, so the walk from the other end can find nothing (#15593).
    */
   private Set<String> nodesOfLinkedDatabases(final LogicalPlan logicalPlan, final List<LogicalRelationship> relationships,
       final Set<String> componentVariables) {
@@ -2113,9 +2113,11 @@ public class CypherOptimizer {
       final List<String> source = labelsOf(logicalPlan, rel.getSourceVariable());
       final List<String> target = labelsOf(logicalPlan, rel.getTargetVariable());
       final boolean byTheOtherEnd = !rel.isGroup() || LinkedPatterns.areStoredElsewhere(database.getSchema(), rel.getTypes());
-      if ((byTheOtherEnd || !source.isEmpty()) && LinkedPatterns.isElsewhere(database.getSchema(), source, rel.getTypes(), rel.getDirection(), target))
+      if ((byTheOtherEnd || !source.isEmpty())
+          && LinkedPatterns.isElsewhere(database.getSchema(), source, rel.getTypes(), rel.getDirection(), target))
         result.add(rel.getSourceVariable());
-      if ((byTheOtherEnd || !target.isEmpty()) && LinkedPatterns.isElsewhere(database.getSchema(), target, rel.getTypes(), rel.getDirection().reverse(), source))
+      if ((byTheOtherEnd || !target.isEmpty())
+          && LinkedPatterns.isElsewhere(database.getSchema(), target, rel.getTypes(), rel.getDirection().reverse(), source))
         result.add(rel.getTargetVariable());
     }
     for (final WhereClause where : logicalPlan.getWhereFilters())
@@ -2407,20 +2409,23 @@ public class CypherOptimizer {
         if (seekOrWalk.getEdgeTrackingVar() != null)
           relVarsPerClause.computeIfAbsent(rel.getClauseIndex(), k -> new HashSet<>()).add(seekOrWalk.getEdgeTrackingVar());
       } else if (rel.isGroup()) {
-        if (!boundVariables.contains(rel.getSourceVariable()) && QuantifiedGroups.losesPruningBackwards(logicalPlan, rel, boundNames)
+        boolean backwards = !boundVariables.contains(rel.getSourceVariable());
+        final String otherEnd = backwards ? rel.getSourceVariable() : rel.getTargetVariable();
+        if (!boundVariables.contains(otherEnd) && QuantifiedGroups.losesPruning(logicalPlan, rel, backwards, boundNames)
             && !DatabaseLinks.hasLinks(database.getSchema())) {
+          // The other end is found on its own, and the walk goes from there to the one that is bound
           final PhysicalOperator start = createAnchorOperator(
-              anchorSelector.evaluateNodeDirect(logicalPlan.getPatternNode(rel.getSourceVariable()), logicalPlan));
+              anchorSelector.evaluateNodeDirect(logicalPlan.getPatternNode(otherEnd), logicalPlan));
           final long rows = CostModel.saturatingCardinality(currentOp.getEstimatedCardinality(), start.getEstimatedCardinality());
           final CartesianProduct pairs = new CartesianProduct(currentOp, start,
               CostModel.saturatingAdd(currentOp.getEstimatedCost(), start.getEstimatedCost()), rows);
           pairs.setReexecuteRightPastBudget(segment != null);
           currentOp = pairs;
-          boundVariables.add(rel.getSourceVariable());
-          boundNames.add(rel.getSourceVariable());
+          boundVariables.add(otherEnd);
+          boundNames.add(otherEnd);
+          backwards = !backwards;
           dependsOnTheStart = true;
         }
-        final boolean backwards = !boundVariables.contains(rel.getSourceVariable());
         final QuantifiedPathConditions conditions = QuantifiedGroups.conditions(logicalPlan, rel, backwards, boundNames);
         final QuantifiedPathWalk.Lists lists = listsOf(rel, conditions, needsEdgeTracking.contains(rel), syntheticEdgeCounter);
         currentOp = createQuantifiedExpandOperator(logicalPlan, rel, currentOp, backwards, conditions, lists, sameClausePreceding);
@@ -2583,7 +2588,7 @@ public class CypherOptimizer {
     return needsEdgeTracking ? written.relationshipsNamed(namer) : written;
   }
 
-  /** Builds the walk of a quantified group from the end that is bound, the left one when both are (#15593). */
+  /** Builds the walk of a quantified group from one of its ends, which is bound (#15593). */
   private PhysicalOperator createQuantifiedExpandOperator(final LogicalPlan logicalPlan, final LogicalRelationship group,
       final PhysicalOperator input, final boolean backwards, final QuantifiedPathConditions conditions, final QuantifiedPathWalk.Lists lists,
       final Set<String> sameClausePrecedingRelVars) {

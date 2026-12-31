@@ -189,7 +189,7 @@ public class JoinOrderRule implements OptimizationRule {
     }
 
     if (rel.isGroup()) {
-      if (!sourceIsBound && QuantifiedGroups.losesPruningBackwards(logicalPlan, rel, bound))
+      if (QuantifiedGroups.losesPruning(logicalPlan, rel, !sourceIsBound, bound))
         return UNPRUNED_WALK_COST;
       final double degree = QuantifiedGroups.averageDegree(rel, QuantifiedGroups.conditions(logicalPlan, rel, !sourceIsBound, bound),
           type -> statisticsProvider.getAverageDegree(type, List.of(), List.of()));

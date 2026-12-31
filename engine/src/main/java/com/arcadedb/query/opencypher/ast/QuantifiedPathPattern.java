@@ -123,7 +123,7 @@ public class QuantifiedPathPattern extends RelationshipPattern {
   public String toString() {
     final StringBuilder sb = new StringBuilder("(").append(inner);
     if (innerWhere != null)
-      sb.append(" WHERE ").append(innerWhere);
+      sb.append(" WHERE ").append(innerWhere.getText());
     sb.append(")");
     final int min = getMinRepetitions();
     final int max = getMaxRepetitions();

@@ -275,8 +275,10 @@ public class RelationshipPattern implements PatternElement {
         sb.append(maxHops);
     }
     if (!properties.isEmpty()) {
-      sb.append(" ").append(properties);
+      sb.append(" ").append(NodePattern.textOf(properties));
     }
+    if (whereExpression != null)
+      sb.append(" WHERE ").append(whereExpression.getText());
     sb.append("]-");
     sb.append(direction == Direction.OUT ? ">" : "");
     return sb.toString();

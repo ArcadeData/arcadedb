@@ -113,6 +113,9 @@ class CypherMatchQuantifiedPathTest extends TestHelper {
       "MATCH p = ACYCLIC (a)((m)-[r:R]->(n))+(b:B {id: 5}) RETURN p",
       "MATCH p = ACYCLIC (a:A {id: 4})((m)-[r:R]->(n))+(b)-[:R]->(c) RETURN p",
       "MATCH p = (a)((m)-[r:R]->(n)){1,2}(b:B {id: 5}) WHERE length(p) = 2 RETURN nodes(p) AS k",
+      "MATCH p = (a:A)((m)-[r:R]->(n) WHERE length(p) < 3){1,2}(b)-[:T|R]->(c) RETURN p",
+      // a label and a predicate of the far end
+      "MATCH (a:A {id: 4})((m)-[r:R|T]-(n)){1,2}(b:B) WHERE b.id > 2 RETURN b, n",
       // no two of its hops, nor one of them and a hop beside it, walk one relationship
       "MATCH (a)((m)-[r:R]->(n)){1,2}(b)-[q:R]->(c:B {id: 5}) RETURN r, q",
       "MATCH (a)((m)-[:R]->(n)){1,2}(b)-[q:R]->(c:B {id: 5}) RETURN n, q",
@@ -141,6 +144,7 @@ class CypherMatchQuantifiedPathTest extends TestHelper {
       "MATCH (a)((m)-[r:R]->(n)){1,2}(b:B {id: 5}) RETURN DISTINCT a",
       "MATCH (a)((m)-[r:R]->(n)){1,2}(b:B {id: 5}) RETURN count(*) AS c, sum(size(r)) AS s",
       "MATCH (a:A)((m)-[r:R]->(n)){1,2}(b) RETURN a.id AS i, b.id AS j, size(r) AS s ORDER BY i, j, s",
+      "MATCH (a)((m)-[r:R]->(n)){1,2}(b) WITH b, size(r) AS s MATCH (b)((m)-[r:R]->(n)){1,2}(c:B {id: 5}) RETURN b, c, s, r",
       "MATCH (a)((m)-[r:Nope]->(n)){0,2}(b:B {id: 5}) RETURN a, b, r",
       "MATCH (a)((m)-[r:R]->(n)){1,2}(b:Nope) RETURN a, b" })
   void aGroupInItsStatement(final String query) {
@@ -212,6 +216,41 @@ class CypherMatchQuantifiedPathTest extends TestHelper {
       }
   }
 
+  /** The names of a group written again in a later clause: the WHERE of a clause reads the lists as they are at that clause. */
+  @ParameterizedTest
+  @ValueSource(strings = { "WHERE size(r) = 2", "WHERE all(k IN n WHERE k.id > 2)", "" })
+  void aGroupWithTheNamesOfAnEarlierOne(final String where) {
+    final String query = "MATCH (a)((m)-[r:R]->(n)){1,2}(b) " + where + " MATCH (b)((%s)-[%s:R]->(%s)){1}(d:B {id: 5}) RETURN a, b, d, size(%2$s) AS s";
+    assertThat(rows(database.query("opencypher", query.formatted("m", "r", "n")))).isNotEmpty()
+        .isEqualTo(rows(database.query("opencypher", query.formatted("m2", "r2", "n2"))));
+  }
+
+  /** A condition that can fail is not judged before the ones written before it, wherever those are judged. */
+  @Test
+  void aConditionGuardsTheOnesAfterIt() {
+    for (final String shape : new String[] { "MATCH (a:A {id: 4})%s(b) RETURN a, b", "MATCH (a)%s(b:B {id: 5}) RETURN a, b",
+        "UNWIND [4, 6] AS k MATCH (a:A {id: k})%s(b) RETURN a, b", "MATCH (c:A {id: 4})-[:R]->(a)%s(b) RETURN a, b, c",
+        "MATCH (a:A {id: 4})%s(b)-[:R]->(c) RETURN a, b, c" })
+      for (final String guard : shape.contains("(c") ? new String[] { "b.x = 0", "a.x = 0", "c.x = 0" } : new String[] { "b.x = 0", "a.x = 0" })
+        for (final String quantifier : QUANTIFIERS) {
+          // x is 0 for some n, and the end is one of them: only the guard keeps the division from it
+          final String guarded = "((m)-[r:R]->(n) WHERE " + guard + " AND n.x <> 0 AND 6 / n.x > 2)" + quantifier;
+          final String plain = "((m)-[r:R]->(n) WHERE " + guard + " AND n.x IN [1, 2] AND n.x < 3)" + quantifier;
+          assertSame(shape.formatted(guarded), shape.formatted(plain));
+        }
+    assertPlannedAlike("MATCH (a:A)((m)-[r:R]->(n) WHERE b.x <> 0 AND n.id = b.id AND 6 / n.x > 1){1}(b) RETURN a, b");
+  }
+
+  /** A group of one hop between bare nodes, which is read as a relationship of variable length unless its filter reads another name. */
+  @ParameterizedTest
+  @ValueSource(strings = { "{w: b.x}", "{w: a.x}", "{w: 1}", "WHERE r.w > b.x", "WHERE r.w > a.x", "WHERE r.w > 1" })
+  void aHopBetweenBareNodes(final String filter) {
+    for (final String shape : SHAPES)
+      for (final String quantifier : QUANTIFIERS)
+        assertSame(shape.formatted("(()-[r:R|T " + filter + "]->())" + quantifier) + ", r",
+            shape.formatted("((m)-[r:R|T " + filter + "]->(n))" + quantifier) + ", r");
+  }
+
   /** The lists of another group of the pattern, whichever of the two is walked first. */
   @Test
   void aConditionThatReadsAnotherGroup() {
@@ -255,6 +294,25 @@ class CypherMatchQuantifiedPathTest extends TestHelper {
       for (final String query : new String[] { "MATCH (a:P)" + group + "(b:P {id: 4}) RETURN a, r",
           "MATCH (b:P {id: 4}) MATCH (a:P)" + group + "(b) RETURN a, r", "UNWIND [4, 7] AS k MATCH (a:P)" + group + "(b:P {id: k}) RETURN a, r" })
         assertPlannedAlike(query);
+
+    // The same from the left end, with a condition on b that lets one relationship of each node through. The steps, which always walk from
+    // the left, would not end
+    for (final String group : new String[] { "((m)-[r:R {w: %s}]->(n))+", "((m)-[r:R]->(n) WHERE r.w = %s)+", "(()-[r:R {w: %s}]->())+" })
+      for (final String query : new String[] { "MATCH (a:P {id: 4})%s(b:P) RETURN a, b, r", "UNWIND [4, 7] AS k MATCH (a:P {id: k})%s(b:P) RETURN a, b, r",
+          "MATCH (a:P {id: 4}) WITH a MATCH (a)%s(b:P) RETURN a, b, r", "MATCH (a:P {id: 4}) RETURN COUNT { (a)%s(b:P) } AS c" }) {
+        final List<String> expected = new ArrayList<>();
+        int count = 0;
+        for (int x = 0; x < 2; x++) {
+          final List<String> some = rows(database.query("opencypher",
+              query.formatted(group.formatted(11 + x)).replace("(b:P)", "(b:P {x: " + x + "})")));
+          expected.addAll(some);
+          if (query.contains("COUNT"))
+            count += Integer.parseInt(some.getFirst().replaceAll("\\D", ""));
+        }
+        Collections.sort(expected);
+        assertThat(rows(database.query("opencypher", query.formatted(group.formatted("b.x + 11"))))).as(query + group).isNotEmpty()
+            .isEqualTo(query.contains("COUNT") ? List.of("c=" + count + " ") : expected);
+      }
   }
 
   /** The walk starts from the end an index finds, unless it would leave the conditions of a group with no upper bound to the other end. */
@@ -265,6 +323,34 @@ class CypherMatchQuantifiedPathTest extends TestHelper {
     assertThat(plan("MATCH (a:A)((m)-[r:R]->(n) WHERE r.w > 1)+(b:A {id: 4}) RETURN a")).contains("QuantifiedExpand(b)<=");
     assertThat(plan("MATCH (a:A)((m)-[r:R {w: a.x}]->(n))+(b:A {id: 4}) RETURN a")).contains("QuantifiedExpand(a)=");
     assertThat(plan("MATCH (b:A {id: 4}) MATCH (a:A)((m)-[r:R {w: a.x}]->(n))+(b) RETURN a")).contains("QuantifiedExpand(a)=");
+    assertThat(plan("UNWIND [4] AS k MATCH (a:A {id: k})((m)-[r:R {w: b.x}]->(n))+(b:A) RETURN a")).contains("QuantifiedExpand(b)<=");
+    // Both ends cost the same to find: from b the conditions prune the walk
+    assertThat(plan("MATCH (a:A)((m)-[r:R]->(n) WHERE r.w > b.x AND n.x <> b.x){1,3}(b:B) RETURN a")).contains("QuantifiedExpand(b)<=");
+    // The hops that lead to a are walked first, however little the group is taken to let through
+    assertThat(plan("MATCH (b:A {id: 4}) WITH b LIMIT 1 MATCH (b)-[:T]->(c)<-[:R]-(a:B), "
+        + "(a)((m {x: 1})-[r:R {w: a.x}]->(n {x: 1}) WHERE r.w > 0 AND m.id > 1)+(b) RETURN a"))
+        .contains("QuantifiedExpand(a)=").doesNotContain("CartesianProduct");
+  }
+
+  /** The rows of a walk come in the order of the rows it starts from, so an index that has the order asked for spares the sort. */
+  @Test
+  void aWalkKeepsTheOrderOfItsStarts() {
+    final String query = "MATCH (a:A)((m)-[r:R]->(n)){1,2}(b) WHERE a.id > 1 RETURN a.id AS i ORDER BY i LIMIT 5";
+    assertThat(plan(query)).contains("QuantifiedExpand", "NodeIndexRangeScan").doesNotContain("+ ORDER BY");
+    assertPlannedAlike(query);
+  }
+
+  /** A predicate on the lists of a group is tested before the hops that come after it. */
+  @Test
+  void aPredicateOnTheListsIsTestedBeforeTheNextHop() {
+    assertThat(plan("WITH 1 AS one MATCH (a:A {id: 4})((m)-[r:R]->(n)){1,2}(b)-[:T]->(c:B) WHERE size(n) = 2 RETURN c"))
+        .containsPattern("ExpandAll\\(b\\)[^+]*\\+ Filter[^\\n]*size\\(n\\)");
+  }
+
+  @Test
+  void thePlanSaysWhatTheGroupAsks() {
+    assertThat(plan("MATCH (a:A {id: 4})((m {x: 1})-[r:R {w: a.x} WHERE r.w > 0]->(n) WHERE m.id < n.id){1,2}(b) RETURN b"))
+        .contains("((m {x: 1})-[r:R {w: a.x} WHERE r.w > 0]->(n) WHERE m.id < n.id){1,2}");
   }
 
   /** A predicate on the node a group goes to is tested before the lists of a row are made, one on the lists after. */

@@ -60,17 +60,21 @@ public final class QuantifiedGroups {
   }
 
   /**
-   * Whether a walk from the right end of a group with no upper bound goes on without a condition that a walk from the left end judges
-   * as it goes. The number of trails it follows then has no relation to the number of rows, and on a graph of any size it may not end.
+   * Whether a walk of a group with no upper bound goes on without a condition that a walk from its other end judges as it goes. The number
+   * of trails it follows then has no relation to the number of rows, and on a graph of any size it may not end.
+   *
+   * @param backwards whether the walk starts from the right end
+   * @param bound     the names on the rows the walk starts from
    */
-  public static boolean losesPruningBackwards(final LogicalPlan plan, final LogicalRelationship group, final Set<String> bound) {
+  public static boolean losesPruning(final LogicalPlan plan, final LogicalRelationship group, final boolean backwards,
+      final Set<String> bound) {
     if (group.getEffectiveMaxHops() != Integer.MAX_VALUE)
       return false;
-    final Set<String> boundOnTheLeft = new HashSet<>(bound);
-    boundOnTheLeft.remove(group.getTargetVariable());
-    boundOnTheLeft.add(group.getSourceVariable());
-    return conditions(plan, group, true, bound).unprunedConditions()
-        > conditions(plan, group, false, boundOnTheLeft).unprunedConditions();
+    final Set<String> boundAtTheOtherEnd = new HashSet<>(bound);
+    boundAtTheOtherEnd.remove(backwards ? group.getTargetVariable() : group.getSourceVariable());
+    boundAtTheOtherEnd.add(backwards ? group.getSourceVariable() : group.getTargetVariable());
+    return conditions(plan, group, backwards, bound).unprunedConditions()
+        > conditions(plan, group, !backwards, boundAtTheOtherEnd).unprunedConditions();
   }
 
   /**

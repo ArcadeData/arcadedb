@@ -21,11 +21,19 @@ package com.arcadedb.query.opencypher.traversal;
 import com.arcadedb.database.Document;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
+import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.IsNullExpression;
+import com.arcadedb.query.opencypher.ast.LiteralExpression;
+import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
+import com.arcadedb.query.opencypher.ast.ParameterExpression;
+import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
+import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -138,10 +146,11 @@ public final class QuantifiedPathConditions {
       }
     }
     if (group.getInnerWhere() != null) {
-      // In the order they are written, a condition may guard the one after it. None is judged where no relationship is walked yet
+      // In the order they are written, a condition may guard the one after it: one that can fail is not judged before the ones written
+      // before it. None is judged where no relationship is walked yet
       int position = 1;
       for (final BooleanExpression conjunct : WhereClause.conjuncts(group.getInnerWhere()))
-        position = sorter.addWhere(conjunct, position);
+        position = sorter.addConjunct(conjunct, position);
     }
 
     this.entries = sorter.entries.toArray(new Entry[0]);
@@ -176,6 +185,9 @@ public final class QuantifiedPathConditions {
     private final List<Condition>      atTheEnd     = new ArrayList<>();
     private final List<Condition>      afterTheWalk = new ArrayList<>();
     private final Set<String>          namesOfPostponed = new HashSet<>();
+    // Whether a conjunct of the WHERE of the group that is written before the next one waits for the end of the walk, or for after it
+    private       boolean              oneWaitsForTheEnd;
+    private       boolean              oneWaitsForAfterTheWalk;
     private       double               selectivity  = 1;
 
     private Sorter(final Map<String, Integer> positions, final Set<String> boundLater) {
@@ -205,13 +217,37 @@ public final class QuantifiedPathConditions {
       return add(condition, reads) ? condition.position() : earliest;
     }
 
+    /** {@link #addWhere} for the next conjunct of the {@code WHERE} of the group. */
+    private int addConjunct(final BooleanExpression conjunct, final int earliest) {
+      final int judged = atTheEnd.size();
+      final int postponed = afterTheWalk.size();
+      int position = earliest;
+      if (!oneWaitsForTheEnd && !oneWaitsForAfterTheWalk || cannotFail(conjunct))
+        position = addWhere(conjunct, earliest);
+      else {
+        final CypherReferencedVariables reads = CypherReferencedVariables.freeOf(conjunct);
+        final Condition condition = new Condition(-1, -1, null, null, conjunct, positionOf(reads, earliest), true);
+        if (oneWaitsForAfterTheWalk || readsBoundLater(reads))
+          postpone(condition, reads);
+        else
+          atTheEnd.add(condition);
+      }
+      oneWaitsForTheEnd |= atTheEnd.size() > judged;
+      oneWaitsForAfterTheWalk |= afterTheWalk.size() > postponed;
+      return position;
+    }
+
+    private void postpone(final Condition condition, final CypherReferencedVariables reads) {
+      afterTheWalk.add(condition);
+      for (final String name : boundLater)
+        if (reads.referencesAny(Set.of(name)))
+          namesOfPostponed.add(name);
+    }
+
     private boolean add(final Condition condition, final CypherReferencedVariables reads) {
-      if (readsBoundLater(reads)) {
-        afterTheWalk.add(condition);
-        for (final String name : boundLater)
-          if (reads.referencesAny(Set.of(name)))
-            namesOfPostponed.add(name);
-      } else if (readsEnd(reads))
+      if (readsBoundLater(reads))
+        postpone(condition, reads);
+      else if (readsEnd(reads))
         atTheEnd.add(condition);
       else {
         whileMatched.add(condition);
@@ -264,6 +300,21 @@ public final class QuantifiedPathConditions {
       }
       return result;
     }
+  }
+
+  /** Whether a predicate compares nothing but names, their properties, literals and parameters, which answers for any value. */
+  private static boolean cannotFail(final BooleanExpression predicate) {
+    if (predicate instanceof ComparisonExpression comparison)
+      return cannotFail(comparison.getLeft()) && cannotFail(comparison.getRight());
+    if (predicate instanceof LogicalExpression logical)
+      return cannotFail(logical.getLeft()) && (logical.getRight() == null || cannotFail(logical.getRight()));
+    return predicate instanceof IsNullExpression isNull && cannotFail(isNull.getExpression());
+  }
+
+  private static boolean cannotFail(final Expression expression) {
+    return expression instanceof PropertyAccessExpression || expression instanceof VariableExpression || expression instanceof LiteralExpression
+        || expression instanceof ParameterExpression
+        || expression instanceof BooleanWrapperExpression wrapper && cannotFail(wrapper.getBooleanExpression());
   }
 
   /** The share of the repetitions one condition is taken to let through. */

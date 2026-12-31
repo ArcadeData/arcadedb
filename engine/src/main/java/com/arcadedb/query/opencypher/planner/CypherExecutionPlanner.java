@@ -186,13 +186,13 @@ public class CypherExecutionPlanner {
    * MATCH clauses, taken all together, that shares no node with the others, where the order of its clauses alone would have refused
    * it for that: connected is a property of the patterns of one run, which {@link #segmentRoute} judges for each run on its own,
    * and so is what the filter of a relationship reads, or what a path is joined to, a name an earlier run bound being one of the
-   * input row (#15593). A statement refused for the shape of one of its clauses (a shortest path, a quantified path, ...) keeps its
+   * input row (#15593). A statement refused for the shape of one of its clauses (a shortest path, ...) keeps its
    * steps, every run of it. One the gate lets through, but with a path a clause reads before its MATCH clauses are over, is planned
    * by its runs too ({@link MatchSegment#lastClauseOf}).
    */
   private boolean plansBySegments(final LegacyRoute route) {
     final LegacyRoute orderRoute = (route == LegacyRoute.DISCONNECTED_MULTI_HOP || route == LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN
-        || route == LegacyRoute.FILTER_JOINS_ON_A_PATH)
+        || route == LegacyRoute.FILTER_JOINS_ON_A_PATH || route == LegacyRoute.GROUP_NAME_BOUND_TWICE)
         && patternRoute(statement.getMatchClauses(), false, Set.of()) == null ? clauseOrderRoute() : route;
     return orderRoute == LegacyRoute.MATCH_AFTER_NON_MATCH || orderRoute == LegacyRoute.WRITE_AFTER_ROW_SOURCE
         || orderRoute == LegacyRoute.CALL_OR_FOREACH || orderRoute == LegacyRoute.SEVERAL_MERGES_OR_MERGE_WITH_DELETE
@@ -632,6 +632,9 @@ public class CypherExecutionPlanner {
     if (matches.size() > 1 && readsANameOnlyALaterClauseBinds(matches))
       return LegacyRoute.NAME_BOUND_BY_LATER_CLAUSE;
 
+    if (oneRun && bindsAGroupNameTwice(matches, boundNames))
+      return LegacyRoute.GROUP_NAME_BOUND_TWICE;
+
     // For Phase 4: Start with simple queries only
     // Disable optimizer for queries with features not yet fully integrated:
     // - Complex write operations after MATCH
@@ -665,6 +668,37 @@ public class CypherExecutionPlanner {
     }
 
     return oneRun && MatchSegment.joinsOnAPath(matches, boundNames) ? LegacyRoute.FILTER_JOINS_ON_A_PATH : null;
+  }
+
+  /** Whether a name written inside a quantified group is also one of {@code boundNames}, of another group or of the pattern around it. */
+  private static boolean bindsAGroupNameTwice(final List<MatchClause> matches, final Set<String> boundNames) {
+    Set<String> ofGroups = null;
+    for (final MatchClause match : matches)
+      for (final PathPattern path : patternsOf(match))
+        for (final RelationshipPattern relationship : path.getRelationships())
+          if (relationship instanceof QuantifiedPathPattern group) {
+            if (ofGroups == null)
+              ofGroups = new HashSet<>();
+            for (final String name : group.getGroupVariables())
+              if (!ofGroups.add(name) || boundNames.contains(name))
+                return true;
+          }
+    if (ofGroups == null)
+      return false;
+
+    for (final MatchClause match : matches)
+      for (final PathPattern path : patternsOf(match)) {
+        if (path.hasPathVariable() && ofGroups.contains(path.getPathVariable()))
+          return true;
+        for (final NodePattern node : path.getNodes())
+          if (node.getVariable() != null && ofGroups.contains(node.getVariable()))
+            return true;
+        for (final RelationshipPattern relationship : path.getRelationships())
+          if (!(relationship instanceof QuantifiedPathPattern) && relationship.getVariable() != null
+              && ofGroups.contains(relationship.getVariable()))
+            return true;
+      }
+    return false;
   }
 
   private static boolean readsANameOnlyALaterClauseBinds(final List<MatchClause> matches) {

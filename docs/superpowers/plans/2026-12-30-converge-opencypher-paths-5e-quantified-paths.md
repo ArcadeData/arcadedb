@@ -52,8 +52,10 @@ The last three are slower in the prototype, for two reasons. Points 3 and 4 of t
 
 ## What changed while it was built
 - **The steps are fixed too**, not only the plans: both sort the conditions with the same class. Besides the other end, a condition could not read a later name of its own repetition (`-[r:R {w: n.w}]->(n)`), nor could a name be written twice in a group. Both are fixed.
-- **Point 4, no upper bound:** when the walk has to start from the left and only the right end is bound, the left end is found on its own and crossed with it.
+- **Point 4, no upper bound:** when the walk would lose a condition from the end that is bound, the other end is found on its own and crossed with it, in both directions.
 - **Point 4, with a bound:** when a walk goes on without some of its conditions, the plans that start from the other nodes of the pattern are built too, and the cheapest is taken.
+- **A name used by two groups** of a run keeps the run on the steps (new route `GROUP_NAME_BOUND_TWICE`), found by the review.
+- **`(()-[:R {w: b.x}]->())+`** was read as `-[:R*]->` too, contrary to what the table says, and lost its rows. It is a group now.
 - **Commits:** the search and the operator come with one test class for both paths, so the tests go in with the operator.
 
 The last three lines of the table, on the final code: 184 ms for `{1,12} LIMIT 5` (steps 185), 39 ms for `{w: a.w0}` with `{1,10}` (steps 43), and 39 ms for `+` (steps 45), measured in one session.
