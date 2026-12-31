@@ -19,7 +19,9 @@
 package com.arcadedb.index.sparsevector;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.CallerUser;
 import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
@@ -442,19 +444,21 @@ public final class SparseVectorScoringPool extends DedicatedThreadPool {
    * <p>
    * Per-bucket indexes are independent: different buckets contain disjoint RID ranges, so the tasks share no mutable state
    * and need no coordination. Each is submitted to this pool; its CallerRuns rejection policy guarantees the call always
-   * completes - worst case it runs inline on the submitter thread, which is exactly the serial fallback.
+   * completes - worst case it runs inline on the submitter thread, which is exactly the serial fallback. On whatever thread it
+   * lands, a task runs as the user bound to the calling thread ({@link CallerUser}).
    */
-  public static <T> List<T> runAll(final List<Callable<T>> tasks, final boolean serial) {
-    return runAll(tasks, serial, WorkGuard.forCommandDeadline(null));
+  public static <T> List<T> runAll(final DatabaseInternal database, final List<Callable<T>> tasks, final boolean serial) {
+    return runAll(database, tasks, serial, WorkGuard.forCommandDeadline(null));
   }
 
   /**
-   * {@link #runAll(List, boolean)} whose wait for the tasks also ends with the abort of {@code guard}: the wait is cut in
-   * slices of {@link #GUARDED_WAIT_SLICE_MS} and the guard is read between two of them, so a command whose deadline has passed
-   * or whose statement was terminated stops waiting for tasks queued behind other work of the pool. The tasks that have not
-   * started are dropped and the ones running stop at their own next check of the same bound.
+   * {@link #runAll(DatabaseInternal, List, boolean)} whose wait for the tasks also ends with the abort of {@code guard}: the
+   * wait is cut in slices of {@link #GUARDED_WAIT_SLICE_MS} and the guard is read between two of them, so a command whose
+   * deadline has passed or whose statement was terminated stops waiting for tasks queued behind other work of the pool. The
+   * tasks that have not started are dropped and the ones running stop at their own next check of the same bound.
    */
-  public static <T> List<T> runAll(final List<Callable<T>> tasks, final boolean serial, final WorkGuard guard) {
+  public static <T> List<T> runAll(final DatabaseInternal database, final List<Callable<T>> tasks, final boolean serial,
+      final WorkGuard guard) {
     final List<T> out = new ArrayList<>(tasks.size());
     if (serial || tasks.size() <= 1 || isPoolThread()) {
       for (final Callable<T> task : tasks) {
@@ -472,7 +476,7 @@ public final class SparseVectorScoringPool extends DedicatedThreadPool {
     final ExecutorService pool = getInstance().getExecutorService();
     final List<Future<T>> futures = new ArrayList<>(tasks.size());
     for (final Callable<T> task : tasks)
-      futures.add(pool.submit(task));
+      futures.add(pool.submit(CallerUser.bind(database, task)));
     // Drain ALL futures even when one fails: a partial drain leaves the still-running tasks
     // contending for index I/O after the caller has moved on. Collect the per-future errors,
     // attach the rest as suppressed, then throw the first. On interrupt, cancel outstanding work

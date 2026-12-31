@@ -28,21 +28,28 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
-
+import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.utility.Pair;
 import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 /**
- * The db.index.vector.queryNodes procedure: pre-filtering, score range and stale candidates.
+ * The db.index.vector.queryNodes procedure: pre-filtering, score range, stale candidates and quoting of the schema names it splices.
  * <p>
  * Each nested class holds the regression tests of the GitHub issue its name carries.
  */
@@ -410,6 +417,368 @@ class CypherVectorQueryNodesTest {
         }
       }
       return tenants;
+    }
+  }
+
+  /**
+   * Issue #11829: {@code db.index.vector.queryNodes} refused {@code efSearch} and {@code rerank}, the options
+   * {@code vector.neighbors} takes for the same index, so an openCypher caller could not ask for the search breadth a SQL
+   * caller can: its recall stayed at the default beam's. The fourth argument now takes both, and the procedure answers the
+   * same nodes {@code vector.neighbors} answers with the same options. The {@code rerank} side is covered with the PRODUCT
+   * and BINARY fixtures of {@code VectorRerankTest}.
+   */
+  @Nested
+  @Tag("vector")
+  class Issue11829VectorQueryNodesSearchOptions extends TestHelper {
+    private static final int DIMENSIONS = 32;
+    // Above LSMVectorIndex.EXACT_SCAN_MAX_VECTORS (5,000): an index that small completes the walk at the default beam with an exact
+    // scan (issue #14272), so the default beam would answer the exact top k and leave the wider beam nothing to raise
+    private static final int VECTORS    = 6000;
+    private static final int QUERIES    = 10;
+    private static final int K          = 50;
+    private static final int EF_SEARCH  = 400;
+
+    private static final String CYPHER         = "CALL db.index.vector.queryNodes('Doc[embedding]', $k, $q) YIELD node "
+        + "RETURN node.vid AS vid";
+    private static final String CYPHER_OPTIONS = "CALL db.index.vector.queryNodes('Doc[embedding]', $k, $q, $options) YIELD node "
+        + "RETURN node.vid AS vid";
+    private static final String SQL_OPTIONS    =
+        "SELECT vid FROM (SELECT expand(`vector.neighbors`('Doc[embedding]', :q, :k, :options)))";
+
+    private float[][] base;
+
+    /**
+     * A sparse graph (4 connections, a build beam of 20) over unclustered vectors: the default beam of k misses part of the
+     * exact top k, which a wider beam recovers, as on the 20,000 128-dimension vectors of the issue.
+     */
+    @Override
+    public void beginTest() {
+      final Random random = new Random(11829L);
+      base = randomVectors(random, VECTORS);
+      database.command("sql", "CREATE DOCUMENT TYPE Doc");
+      database.command("sql", "CREATE PROPERTY Doc.vid INTEGER");
+      database.command("sql", "CREATE PROPERTY Doc.embedding ARRAY_OF_FLOATS");
+      database.command("sql", "CREATE INDEX ON Doc (embedding) LSM_VECTOR METADATA { dimensions: " + DIMENSIONS
+          + ", similarity: 'EUCLIDEAN', maxConnections: 4, beamWidth: 20, addHierarchy: false }");
+      database.transaction(() -> {
+        for (int i = 0; i < base.length; i++)
+          database.newDocument("Doc").set("vid", i, "embedding", base[i]).save();
+      });
+      indexOf().buildVectorGraphNow();
+    }
+
+    @Test
+    void efSearchAnswersWhatVectorNeighborsAnswersWithTheSameBeam() {
+      final LSMVectorIndex index = indexOf();
+      final float[][] queries = randomVectors(new Random(118290L), QUERIES);
+      for (final float[] query : queries) {
+        final Map<String, Object> options = Map.of("efSearch", EF_SEARCH);
+        final List<Integer> cypher = vids("opencypher", CYPHER_OPTIONS, query, options);
+        assertThat(cypher).as("queryNodes {efSearch: %d}", EF_SEARCH)
+            .containsExactlyElementsOf(vids("sql", SQL_OPTIONS, query, options));
+        // and both are the index's own search with that beam
+        final List<Integer> direct = new ArrayList<>();
+        for (final Pair<RID, Float> neighbor : index.findNeighborsFromVector(query, K, EF_SEARCH, null))
+          direct.add(database.lookupByRID(neighbor.getFirst(), true).asDocument().getInteger("vid"));
+        assertThat(cypher).containsExactlyElementsOf(direct);
+      }
+    }
+
+    @Test
+    void efSearchRaisesTheRecallOfTheProcedure() {
+      final float[][] queries = randomVectors(new Random(118291L), QUERIES);
+      double recallDefault = 0;
+      double recallWide = 0;
+      for (final float[] query : queries) {
+        final Set<Integer> truth = exactNearest(query);
+        recallDefault += recall(truth, vids("opencypher", CYPHER, query, null));
+        recallWide += recall(truth, vids("opencypher", CYPHER_OPTIONS, query, Map.of("efSearch", EF_SEARCH)));
+      }
+      recallDefault /= QUERIES;
+      recallWide /= QUERIES;
+      // The scenario must leave room for the beam to matter, or the comparison below proves nothing
+      assertThat(recallDefault).as("recall of queryNodes at the default beam").isLessThan(0.99);
+      assertThat(recallWide).as("recall of queryNodes {efSearch: %d}, against %.3f at the default beam", EF_SEARCH, recallDefault)
+          .isGreaterThan(recallDefault);
+    }
+
+    @Test
+    void efSearchCombinesWithThePreFilter() {
+      final float[] query = randomVectors(new Random(118292L), 1)[0];
+      final Map<String, Object> options = Map.of("efSearch", EF_SEARCH, "where", "vid < 2500");
+      final List<Integer> cypher = vids("opencypher", CYPHER_OPTIONS, query, options);
+      assertThat(cypher).hasSize(K).allMatch(vid -> vid < 2500);
+      assertThat(cypher).containsExactlyElementsOf(vids("sql", SQL_OPTIONS, query, options));
+    }
+
+    @Test
+    void aNonIntegerEfSearchIsRejectedByName() {
+      assertThatThrownBy(() -> vids("opencypher", CYPHER_OPTIONS, base[0], Map.of("efSearch", "wide")))
+          .isInstanceOf(CommandSQLParsingException.class)
+          .hasMessageContaining("Option 'efSearch'").hasMessageContaining("must be an integer");
+    }
+
+    @Test
+    void aNegativeRerankIsRejectedByName() {
+      assertThatThrownBy(() -> vids("opencypher", CYPHER_OPTIONS, base[0], Map.of("rerank", -1)))
+          .isInstanceOf(CommandSQLParsingException.class)
+          .hasMessageContaining("rerank must be >= 0, got -1");
+    }
+
+    @Test
+    void rerankOnAnUnquantizedIndexKeepsTheExactWalk() {
+      final float[] query = base[7];
+      assertThat(vids("opencypher", CYPHER_OPTIONS, query, Map.of("efSearch", EF_SEARCH, "rerank", 25)))
+          .containsExactlyElementsOf(vids("opencypher", CYPHER_OPTIONS, query, Map.of("efSearch", EF_SEARCH)));
+    }
+
+    private List<Integer> vids(final String language, final String query, final float[] vector, final Map<String, Object> options) {
+      final Map<String, Object> params = new LinkedHashMap<>();
+      params.put("q", vector);
+      params.put("k", K);
+      if (options != null)
+        params.put("options", options);
+      final List<Integer> vids = new ArrayList<>();
+      try (final ResultSet rs = database.query(language, query, params)) {
+        while (rs.hasNext())
+          vids.add(rs.next().<Integer>getProperty("vid"));
+      }
+      return vids;
+    }
+
+    private Set<Integer> exactNearest(final float[] query) {
+      final Integer[] order = new Integer[base.length];
+      final float[] distances = new float[base.length];
+      for (int i = 0; i < base.length; i++) {
+        order[i] = i;
+        float sum = 0;
+        for (int j = 0; j < DIMENSIONS; j++) {
+          final float d = base[i][j] - query[j];
+          sum += d * d;
+        }
+        distances[i] = sum;
+      }
+      Arrays.sort(order, (a, b) -> Float.compare(distances[a], distances[b]));
+      final Set<Integer> truth = new HashSet<>();
+      for (int i = 0; i < K; i++)
+        truth.add(order[i]);
+      return truth;
+    }
+
+    private static double recall(final Set<Integer> truth, final List<Integer> answer) {
+      int hits = 0;
+      for (final int vid : answer)
+        if (truth.contains(vid))
+          hits++;
+      return (double) hits / K;
+    }
+
+    private LSMVectorIndex indexOf() {
+      return (LSMVectorIndex) ((TypeIndex) database.getSchema().getIndexByName("Doc[embedding]")).getIndexesOnBuckets()[0];
+    }
+
+    private static float[][] randomVectors(final Random random, final int count) {
+      final float[][] vectors = new float[count][DIMENSIONS];
+      for (int i = 0; i < count; i++)
+        for (int j = 0; j < DIMENSIONS; j++)
+          vectors[i][j] = (float) random.nextGaussian();
+      return vectors;
+    }
+  }
+
+  /**
+   * Issue #8097: {@code db.index.vector.queryNodes} resolves a vertex-identifier key by hand-building a
+   * {@code SELECT}, and spliced the three schema names it needs - the index's type, its vector property and its
+   * id property - into that text with no quoting at all.
+   * <p>
+   * All three names come from the index metadata rather than from the procedure's arguments, which is what makes
+   * this narrower than the {@code merge.node} splice of #8072. It is not narrow enough to be safe: a type name is
+   * a Cypher label and openCypher creates a type for whatever label the query spells, so
+   * {@code CREATE (:`Person Node` ...)} yields {@code SELECT vec FROM Person Node WHERE id = ?}, which does not
+   * parse. The same holds for any of the three names carrying a space, colliding with a SQL keyword, or starting
+   * with a digit.
+   * <p>
+   * The key itself is bound as a parameter, so this was a broken query rather than an injection. Each test below
+   * puts an unquotable name in exactly ONE of the three positions, so a fix that quotes only some of them cannot
+   * pass the set.
+   * <p>
+   * The lookup has two entry points, not one. {@code vector.neighbors} is the ArcadeDB-native SQL function onto the
+   * same by-id resolution and carried a byte-for-byte copy of the splice; the grep that establishes there is no third
+   * is {@code grep -rn 'getIdPropertyName()' engine/src/main/java server/src/main/java}, which answers with the
+   * declaration in {@code LSMVectorIndex} and exactly these two callers. Both are driven below, because fixing only
+   * the Neo4j-compatible procedure is the same half-fix #7057 called out on this pair.
+   */
+  @Nested
+  class VectorQueryNodesIdentifierQuoting extends TestHelper {
+    private static final int DIMENSIONS = 8;
+    private static final int NODES      = 12;
+
+    @Override
+    public void beginTest() {
+      // 1. the TYPE name is unquotable; the two property names are ordinary.
+      createVectorType("Person Node", "uuid", "embedding");
+      // 2. the VECTOR PROPERTY name is unquotable; the type and id names are ordinary.
+      createVectorType("SpacedVectorProperty", "uuid", "name embedding");
+      // 3. the ID PROPERTY name is unquotable; the type and vector names are ordinary.
+      createVectorType("SpacedIdProperty", "external id", "embedding");
+      // 4. all three ordinary: the fix must not change the answer on the common case.
+      createVectorType("Plain", "uuid", "embedding");
+      // 5. a type name carrying the one character that is significant INSIDE a quoted identifier.
+      createVectorType("Back`Tick", "uuid", "embedding");
+    }
+
+    // Regression: #8097
+    /**
+     * The shape the issue reports: an openCypher label carrying a space. Before the fix the generated text was
+     * {@code SELECT embedding FROM Person Node WHERE uuid = ? LIMIT 1}, so the lookup threw rather than resolving
+     * the key to that vertex's vector.
+     */
+    @Test
+    void aVertexIdentifierKeyResolvesWhenTheTypeNameCarriesASpace() {
+      assertNearestIsSelf("Person Node", "embedding", "uuid", "u3");
+    }
+
+    // Regression: #8097
+    /** The indexed property lands in the {@code SELECT} list, and is spliced by the same statement. */
+    @Test
+    void aVertexIdentifierKeyResolvesWhenTheVectorPropertyNameCarriesASpace() {
+      assertNearestIsSelf("SpacedVectorProperty", "name embedding", "uuid", "u3");
+    }
+
+    // Regression: #8097
+    /** The id property lands in the {@code WHERE} clause, the third and last of the spliced names. */
+    @Test
+    void aVertexIdentifierKeyResolvesWhenTheIdPropertyNameCarriesASpace() {
+      assertNearestIsSelf("SpacedIdProperty", "embedding", "external id", "u3");
+    }
+
+    // Regression: #8097
+    /**
+     * The regression guard. Quoting a name that never needed it must return exactly the answer the raw splice
+     * returned, or the fix trades one broken lookup for another.
+     */
+    @Test
+    void aVertexIdentifierKeyStillResolvesWhenEveryNameIsOrdinary() {
+      assertNearestIsSelf("Plain", "embedding", "uuid", "u7");
+    }
+
+    // Regression: #8097
+    /**
+     * Wrapping in back-ticks is not on its own enough: inside a quoted identifier a back-tick is significant, and
+     * {@code Identifier.quote} escapes it. Without that escaping the name {@code Back`Tick} would close its own
+     * identifier and run the remainder into the statement - the #7858 defect - so this test is what makes the
+     * escaping path an assertion of this class rather than something inherited from {@code Identifier}'s own tests.
+     */
+    @Test
+    void aVertexIdentifierKeyResolvesWhenTheTypeNameCarriesABackTick() {
+      assertNearestIsSelf("Back`Tick", "embedding", "uuid", "u3");
+    }
+
+    // Regression: #8097
+    /** The same escaping, through the SQL entry point. */
+    @Test
+    void vectorNeighborsResolvesAVertexIdentifierKeyWhenTheTypeNameCarriesABackTick() {
+      assertNeighborsNearestIsSelf("Back`Tick", "embedding", "uuid", "u3");
+    }
+
+    // Regression: #8097
+    /**
+     * {@code vector.neighbors} is the SQL entry point onto the same by-id resolution, reachable from SQL directly and
+     * from Cypher as {@code CALL vector.neighbors(...)}. An unquotable type name broke it identically.
+     */
+    @Test
+    void vectorNeighborsResolvesAVertexIdentifierKeyWhenTheTypeNameCarriesASpace() {
+      assertNeighborsNearestIsSelf("Person Node", "embedding", "uuid", "u3");
+    }
+
+    // Regression: #8097
+    /** The indexed property, in {@code vector.neighbors}'s copy of the {@code SELECT} list. */
+    @Test
+    void vectorNeighborsResolvesAVertexIdentifierKeyWhenTheVectorPropertyNameCarriesASpace() {
+      assertNeighborsNearestIsSelf("SpacedVectorProperty", "name embedding", "uuid", "u3");
+    }
+
+    // Regression: #8097
+    /** The id property, in {@code vector.neighbors}'s copy of the {@code WHERE} clause. */
+    @Test
+    void vectorNeighborsResolvesAVertexIdentifierKeyWhenTheIdPropertyNameCarriesASpace() {
+      assertNeighborsNearestIsSelf("SpacedIdProperty", "embedding", "external id", "u3");
+    }
+
+    // Regression: #8097
+    /** The regression guard on the SQL entry point: ordinary names must answer exactly as before. */
+    @Test
+    void vectorNeighborsStillResolvesAVertexIdentifierKeyWhenEveryNameIsOrdinary() {
+      assertNeighborsNearestIsSelf("Plain", "embedding", "uuid", "u7");
+    }
+
+    /**
+     * The {@code vector.neighbors} half of {@link #assertNearestIsSelf}. The function answers maps rather than
+     * vertices, so the id is read out of the entry's own copy of the record's properties.
+     */
+    private void assertNeighborsNearestIsSelf(final String typeName, final String vectorProperty,
+        final String idProperty, final String id) {
+      final Map<String, Object> params = new HashMap<>();
+      params.put("key", id);
+
+      final List<String> ids = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql",
+          "SELECT expand(vector.neighbors('" + typeName + "[" + vectorProperty + "]', :key, 3))", params)) {
+        while (rs.hasNext())
+          ids.add(rs.next().getProperty(idProperty));
+      }
+
+      assertThat(ids).as("vector.neighbors must resolve a vertex-identifier key on type '%s'", typeName).isNotEmpty();
+      assertThat(ids.getFirst()).as("a vertex is its own nearest neighbour").isEqualTo(id);
+    }
+
+    /**
+     * Asks for the nearest neighbours of the vertex identified by {@code id}, passing the identifier itself rather
+     * than a vector - the branch that builds the {@code SELECT}. The vertex is its own nearest neighbour, so the
+     * first row coming back as that same vertex proves the lookup resolved the key to its stored vector.
+     */
+    private void assertNearestIsSelf(final String typeName, final String vectorProperty, final String idProperty,
+        final String id) {
+      final Map<String, Object> params = new HashMap<>();
+      params.put("k", 3);
+      params.put("key", id);
+
+      final List<String> ids = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher",
+          "CALL db.index.vector.queryNodes('" + typeName + "[" + vectorProperty + "]', $k, $key) YIELD node AS n "
+              + "RETURN n." + Identifier.quote(idProperty) + " AS id", params)) {
+        while (rs.hasNext())
+          ids.add(rs.next().getProperty("id"));
+      }
+
+      assertThat(ids).as("a vertex-identifier key on type '%s' must resolve to that vertex's vector", typeName)
+          .isNotEmpty();
+      assertThat(ids.getFirst()).as("a vertex is its own nearest neighbour").isEqualTo(id);
+    }
+
+    private void createVectorType(final String typeName, final String idProperty, final String vectorProperty) {
+      database.transaction(() -> {
+        final String type = Identifier.quote(typeName);
+        database.command("sql", "CREATE VERTEX TYPE " + type);
+        database.command("sql", "CREATE PROPERTY " + type + "." + Identifier.quote(idProperty) + " STRING");
+        database.command("sql", "CREATE PROPERTY " + type + "." + Identifier.quote(vectorProperty) + " ARRAY_OF_FLOATS");
+        database.command("sql", "CREATE INDEX ON " + type + " (" + Identifier.quote(idProperty) + ") UNIQUE");
+        database.command("sql", "CREATE INDEX ON " + type + " (" + Identifier.quote(vectorProperty) + ") LSM_VECTOR "
+            + "METADATA {dimensions: " + DIMENSIONS + ", similarity: 'COSINE', idPropertyName: '" + idProperty + "'}");
+      });
+
+      database.transaction(() -> {
+        for (int i = 0; i < NODES; i++)
+          database.newVertex(typeName).set(idProperty, "u" + i).set(vectorProperty, vector(i)).save();
+      });
+    }
+
+    private static float[] vector(final int i) {
+      final float[] v = new float[DIMENSIONS];
+      v[i % DIMENSIONS] = 1.0f;
+      v[(i + 1) % DIMENSIONS] = 0.1f + (i % 7) * 0.01f;
+      v[(i + 2) % DIMENSIONS] = 0.05f + (i % 5) * 0.02f;
+      return v;
     }
   }
 }

@@ -19,8 +19,9 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.ArrayList;
@@ -56,8 +57,18 @@ public class ArrayLiteralExpression extends MathExpression {
   @Override
   public Object execute(final Identifiable currentRecord, final CommandContext context) {
     final List<Object> result = new ArrayList<>(items.size());
-    for (final Expression item : items) {
-      result.add(item.execute(currentRecord, context));
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final Expression item : items) {
+        final Object value = item.execute(currentRecord, context);
+        result.add(value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", items.size(), result, value);
+      }
+      if (limit != null)
+        limit.completeLiteral(result);
+    } finally {
+      if (limit != null)
+        limit.release();
     }
     return result;
   }
@@ -65,8 +76,18 @@ public class ArrayLiteralExpression extends MathExpression {
   @Override
   public Object execute(final Result currentRecord, final CommandContext context) {
     final List<Object> result = new ArrayList<>(items.size());
-    for (final Expression item : items) {
-      result.add(item.execute(currentRecord, context));
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final Expression item : items) {
+        final Object value = item.execute(currentRecord, context);
+        result.add(value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", items.size(), result, value);
+      }
+      if (limit != null)
+        limit.completeLiteral(result);
+    } finally {
+      if (limit != null)
+        limit.release();
     }
     return result;
   }
@@ -94,6 +115,20 @@ public class ArrayLiteralExpression extends MathExpression {
   public boolean isEarlyCalculated(final CommandContext context) {
     for (final Expression item : items) {
       if (!item.isEarlyCalculated(context)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * @see Expression#isIndexKeyResolvable(CommandContext) for what an index key is and what it is not.
+   */
+  @Override
+  public boolean isIndexKeyResolvable(final CommandContext context) {
+    // the items sit outside childExpressions, so the inherited walker would answer for an empty list
+    for (final Expression item : items) {
+      if (!item.isIndexKeyResolvable(context)) {
         return false;
       }
     }
@@ -172,7 +207,7 @@ public class ArrayLiteralExpression extends MathExpression {
             result.items.add(expr);
           } else {
             // This shouldn't happen, but follow the same pattern as MathExpression
-            throw new CommandExecutionException(
+            throw new CommandSemanticException(
                 "Cannot mix aggregate and single record attribute values in the same array projection");
           }
         } else {

@@ -22,6 +22,7 @@ import com.arcadedb.database.Binary;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
+import com.arcadedb.utility.RidLongHashMap;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -51,6 +52,12 @@ public interface EdgeSegment extends Record {
       int[] vertexBucketIds, long[] vertexPositions, int from, int to);
 
   boolean containsEdge(RID edgeRID);
+
+  /**
+   * Puts the RID of every edge this segment holds an entry of in {@code target}, mapped to {@code value}, and returns how many it
+   * put. A lightweight edge has no record, so no RID to key it by, and is left out. See {@link EdgeEntryLocator}.
+   */
+  int recordEdgesTo(RidLongHashMap target, long value);
 
   RID getFirstEdgeConnectedToVertex(RID vertexRID, final int[] edgeBucketFilter);
 

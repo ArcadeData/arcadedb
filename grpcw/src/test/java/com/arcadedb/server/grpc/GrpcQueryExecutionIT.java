@@ -530,6 +530,85 @@ public class GrpcQueryExecutionIT extends BaseGrpcServerTest {
       final GrpcMap entries = asMap.getListValue().getValues(0).getMapValue();
       assertThat(entries.getEntriesMap().get("name").getStringValue()).isEqualTo("b");
       assertThat(entries.getEntriesMap().get("@rid").getLinkValue().getRid()).isEqualTo(ridB);
+      assertThat(entries.getEntriesMap().get("@cat").getStringValue()).isEqualTo("v");
+    }
+
+    @Test
+    void aNestedEdgeKeepsItsCategoryAndEndpointsInMapMode() {
+      final GrpcValue edges = project("outE('" + EDGE + "')", "a", projection(ProjectionEncoding.PROJECTION_AS_MAP, 0));
+      final GrpcMap edge = edges.getListValue().getValues(0).getMapValue();
+      assertThat(edge.getEntriesMap().get("@cat").getStringValue()).isEqualTo("e");
+      assertThat(edge.getEntriesMap().get("@out").getLinkValue().getRid()).isEqualTo(ridA);
+      assertThat(edge.getEntriesMap().get("@in").getLinkValue().getRid()).isEqualTo(ridB);
+    }
+
+    // Regression: #13545
+    @Test
+    void aCypherRowOfNodesAndARelationshipCarriesTheirMetadataInMapMode() {
+      // The shape of the issue: RETURN a, r, b. Each column is an element nested in the row, and a client rebuilds a node or a
+      // relationship from it only if it can tell the two apart and find the endpoints of the relationship
+      final ExecuteQueryResponse response = stub.executeQuery(ExecuteQueryRequest.newBuilder().setDatabase(getDatabaseName())
+          .setCredentials(DatabaseCredentials.newBuilder().setUsername("root").setPassword(DEFAULT_PASSWORD_FOR_TESTS).build())
+          .setLanguage("opencypher").setQuery("MATCH (a:" + VERTEX + ")-[r:" + EDGE + "]->(b) RETURN a, r, b")
+          .setProjectionSettings(projection(ProjectionEncoding.PROJECTION_AS_MAP, 0)).build());
+      assertThat(response.getResults(0).getRecordsCount()).isEqualTo(1);
+      final GrpcRecord row = response.getResults(0).getRecords(0);
+
+      final GrpcMap a = row.getPropertiesMap().get("a").getMapValue();
+      assertThat(a.getEntriesMap().get("@rid").getLinkValue().getRid()).isEqualTo(ridA);
+      assertThat(a.getEntriesMap().get("@type").getStringValue()).isEqualTo(VERTEX);
+      assertThat(a.getEntriesMap().get("@cat").getStringValue()).isEqualTo("v");
+      assertThat(a.getEntriesMap().get("name").getStringValue()).isEqualTo("a");
+      assertThat(a.getEntriesMap()).as("a node has no endpoints").doesNotContainKeys("@out", "@in");
+
+      final GrpcMap r = row.getPropertiesMap().get("r").getMapValue();
+      assertThat(r.getEntriesMap().get("@rid").getLinkValue().getRid()).isEqualTo(ridEdge);
+      assertThat(r.getEntriesMap().get("@type").getStringValue()).isEqualTo(EDGE);
+      assertThat(r.getEntriesMap().get("@cat").getStringValue()).isEqualTo("e");
+      assertThat(r.getEntriesMap().get("@out").getLinkValue().getRid()).isEqualTo(ridA);
+      assertThat(r.getEntriesMap().get("@out").getLogicalType()).isEqualTo("rid");
+      assertThat(r.getEntriesMap().get("@in").getLinkValue().getRid()).isEqualTo(ridB);
+
+      final GrpcMap b = row.getPropertiesMap().get("b").getMapValue();
+      assertThat(b.getEntriesMap().get("@rid").getLinkValue().getRid()).isEqualTo(ridB);
+      assertThat(b.getEntriesMap().get("@cat").getStringValue()).isEqualTo("v");
+    }
+
+    // Regression: #13545
+    @Test
+    void aNestedDocumentIsCategorizedAsADocumentInMapMode() {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE TD13545");
+      database.transaction(() -> database.newDocument("TD13545").set("name", "doc").save());
+
+      final GrpcValue value = project("(SELECT FROM TD13545)", "a", projection(ProjectionEncoding.PROJECTION_AS_MAP, 0));
+      final GrpcMap document = value.getListValue().getValues(0).getMapValue();
+      assertThat(document.getEntriesMap().get("name").getStringValue()).isEqualTo("doc");
+      assertThat(document.getEntriesMap().get("@cat").getStringValue()).isEqualTo("d");
+      assertThat(document.getEntriesMap()).doesNotContainKeys("@out", "@in");
+    }
+
+    // Regression: #13545
+    @Test
+    void theSoftLimitCountsTheMetadataOfANestedEdge() {
+      final String expression = "outE('" + EDGE + "')";
+      final GrpcMap whole = project(expression, "a", projection(ProjectionEncoding.PROJECTION_AS_MAP, 0)).getListValue()
+          .getValues(0).getMapValue();
+      assertThat(whole.getEntriesMap()).containsKeys("@rid", "@type", "@cat", "@out", "@in");
+
+      // Room for @rid, @type and @cat, to the byte: the endpoints are what the limit leaves out
+      int room = 0;
+      for (final String key : List.of("@rid", "@type", "@cat"))
+        room += GrpcTypeConverter.bytesOf(key) + whole.getEntriesMap().get(key).getSerializedSize();
+
+      final GrpcMap bounded = project(expression, "a", projection(ProjectionEncoding.PROJECTION_AS_MAP, room)).getListValue()
+          .getValues(0).getMapValue();
+      assertThat(bounded.getEntriesMap()).containsOnlyKeys("@rid", "@type", "@cat");
+
+      // One byte less and @cat does not fit either
+      final GrpcMap tighter = project(expression, "a", projection(ProjectionEncoding.PROJECTION_AS_MAP, room - 1)).getListValue()
+          .getValues(0).getMapValue();
+      assertThat(tighter.getEntriesMap()).containsOnlyKeys("@rid", "@type");
     }
 
     @Test
@@ -565,6 +644,32 @@ public class GrpcQueryExecutionIT extends BaseGrpcServerTest {
       assertThat(row.getEntriesMap().get("alias").getStringValue()).isEqualTo("b");
       assertThat(row.getEntriesMap().get("@rid").getLinkValue().getRid()).isEqualTo(ridB);
       assertThat(row.getEntriesMap().get("@type").getStringValue()).isEqualTo(VERTEX);
+    }
+
+    // Regression: #13545
+    @Test
+    void aNestedRowWithColumnsOfItsOwnCarriesTheMetadataOfItsRecord() {
+      // The row is not collapsed to its record, so it is encoded by an arm of its own: the same metadata, as HTTP sends it
+      final GrpcValue vertices = project("(SELECT *, name AS alias FROM " + VERTEX + " WHERE name = 'b')", "a", null);
+      final GrpcMap vertex = vertices.getListValue().getValues(0).getMapValue();
+      assertThat(vertex.getEntriesMap().get("alias").getStringValue()).isEqualTo("b");
+      assertThat(vertex.getEntriesMap().get("@cat").getStringValue()).isEqualTo("v");
+      assertThat(vertex.getEntriesMap()).as("a node has no endpoints").doesNotContainKeys("@out", "@in");
+
+      final GrpcValue edges = project("(SELECT *, 1 AS alias FROM " + EDGE + ")", "a", null);
+      assertThat(edges.getListValue().getValuesCount()).isEqualTo(1);
+      final GrpcMap edge = edges.getListValue().getValues(0).getMapValue();
+      assertThat(edge.getEntriesMap()).containsKey("alias");
+      assertThat(edge.getEntriesMap().get("@rid").getLinkValue().getRid()).isEqualTo(ridEdge);
+      assertThat(edge.getEntriesMap().get("@cat").getStringValue()).isEqualTo("e");
+      assertThat(edge.getEntriesMap().get("@out").getLinkValue().getRid()).isEqualTo(ridA);
+      assertThat(edge.getEntriesMap().get("@out").getLogicalType()).isEqualTo("rid");
+      assertThat(edge.getEntriesMap().get("@in").getLinkValue().getRid()).isEqualTo(ridB);
+
+      // A nested SELECT *, !@cat row keeps its exclusions, as it does for @rid and @type
+      final GrpcValue excluded = project("(SELECT *, !@cat, !@out, 1 AS alias FROM " + EDGE + ")", "a", null);
+      final GrpcMap bare = excluded.getListValue().getValues(0).getMapValue();
+      assertThat(bare.getEntriesMap()).containsKeys("alias", "@in").doesNotContainKeys("@cat", "@out");
     }
 
     @Test
@@ -643,6 +748,74 @@ public class GrpcQueryExecutionIT extends BaseGrpcServerTest {
 
     private static JSONObject json(final GrpcValue value) {
       return new JSONObject(value.getBytesValue().toString(StandardCharsets.UTF_8));
+    }
+  }
+
+  // Regression: #14528
+  /**
+   * Issue #14528: ExecuteCommand described a failed openCypher statement with the query engine's wrapper, "Error executing Cypher
+   * command: &lt;statement&gt;", which only repeats the statement. The status code and the exception-class trailer already came
+   * from the failure under it; the description is that failure's too, as the HTTP {@code detail} and a Bolt FAILURE are.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class FailedStatementDescription {
+    private static final String DOCUMENT = "Doc14528";
+    private static final String VERTEX   = "U14528";
+    private static final String WRAPPER  = "Error executing Cypher command";
+
+    private ManagedChannel                                  channel;
+    private ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub stub;
+
+    @BeforeEach
+    void schemaAndClient() {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE " + DOCUMENT + " IF NOT EXISTS");
+      database.command("sql", "CREATE VERTEX TYPE " + VERTEX + " IF NOT EXISTS");
+      database.command("sql", "CREATE PROPERTY " + VERTEX + ".k IF NOT EXISTS STRING");
+      database.command("sql", "CREATE INDEX IF NOT EXISTS ON " + VERTEX + " (k) NOTUNIQUE");
+
+      channel = ManagedChannelBuilder.forAddress("localhost", getServerGrpcPort()).usePlaintext().build();
+      final Metadata headers = new Metadata();
+      headers.put(Metadata.Key.of("x-arcade-user", Metadata.ASCII_STRING_MARSHALLER), "root");
+      headers.put(Metadata.Key.of("x-arcade-password", Metadata.ASCII_STRING_MARSHALLER), DEFAULT_PASSWORD_FOR_TESTS);
+      headers.put(Metadata.Key.of("x-arcade-database", Metadata.ASCII_STRING_MARSHALLER), getDatabaseName());
+      stub = ArcadeDbServiceGrpc.newBlockingStub(channel).withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
+    }
+
+    @AfterEach
+    void closeChannel() throws InterruptedException {
+      if (channel != null) {
+        channel.shutdown();
+        channel.awaitTermination(5, TimeUnit.SECONDS);
+      }
+    }
+
+    @Test
+    void aVertexOfADocumentTypeIsRefusedWithTheReason() {
+      final Status status = failureOf("CREATE (n:" + DOCUMENT + " {i: 1})");
+      assertThat(status.getCode()).isEqualTo(Status.Code.NOT_FOUND);
+      assertThat(status.getDescription()).contains("'" + DOCUMENT + "' is not a vertex type").doesNotContain(WRAPPER);
+    }
+
+    @Test
+    void anIndexThatExistsIsRefusedWithTheReason() {
+      final Status status = failureOf("CREATE INDEX FOR (n:" + VERTEX + ") ON (n.k)");
+      assertThat(status.getCode()).isEqualTo(Status.Code.ALREADY_EXISTS);
+      assertThat(status.getDescription()).contains(VERTEX + "[k]").doesNotContain(WRAPPER);
+    }
+
+    private Status failureOf(final String statement) {
+      final ExecuteCommandRequest request = ExecuteCommandRequest.newBuilder().setDatabase(getDatabaseName())
+          .setCredentials(DatabaseCredentials.newBuilder().setUsername("root").setPassword(DEFAULT_PASSWORD_FOR_TESTS).build())
+          .setLanguage("opencypher").setCommand(statement).build();
+      try {
+        stub.executeCommand(request);
+      } catch (final StatusRuntimeException e) {
+        return e.getStatus();
+      }
+      throw new AssertionError("the statement did not fail: " + statement);
     }
   }
 }

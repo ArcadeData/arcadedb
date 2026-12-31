@@ -132,6 +132,47 @@ public class MatchClause {
   }
 
   /**
+   * The relationship variable that makes this clause unsatisfiable by naming relationships in two of its relationship
+   * patterns, or null when there is none (issue #13867). Relationship uniqueness says that a relationship must not occur
+   * more than once in a result, and two patterns of one clause that name the same variable bind the same relationship (or
+   * the same list of relationships) twice: the clause cannot match, and Neo4j answers it with no rows. Two MATCH clauses
+   * that share the variable are not concerned, since uniqueness is scoped to one clause.
+   * <p>
+   * A variable-length variable is a list, and a list can be empty: when every occurrence allows zero hops
+   * ({@code [r*0..2]}) the empty list satisfies both, so only a repetition where some occurrence needs at least one
+   * relationship is a contradiction. A fixed-length relationship always needs one.
+   */
+  public String unsatisfiableRepeatedRelationshipVariable() {
+    Set<String> seen = null;
+    Set<String> repeated = null;
+    Set<String> nonEmpty = null;
+    for (final PathPattern path : pathPatterns)
+      for (final RelationshipPattern relationship : path.getRelationships()) {
+        final String variable = relationship.getVariable();
+        if (variable == null || variable.isEmpty())
+          continue;
+        if (relationship.getEffectiveMinHops() > 0) {
+          if (nonEmpty == null)
+            nonEmpty = new HashSet<>();
+          nonEmpty.add(variable);
+        }
+        if (seen == null)
+          seen = new HashSet<>();
+        if (!seen.add(variable)) {
+          if (repeated == null)
+            repeated = new HashSet<>();
+          repeated.add(variable);
+        }
+      }
+    if (repeated == null || nonEmpty == null)
+      return null;
+    for (final String variable : repeated)
+      if (nonEmpty.contains(variable))
+        return variable;
+    return null;
+  }
+
+  /**
    * True when this MATCH is made of two or more path patterns that share no node variable, e.g.
    * {@code MATCH (a)-[]->(b), (c)-[]->(d)} or a self-loop pattern such as {@code (n)<-[]-(n)}
    * cross-joined with an unrelated pattern. Such a MATCH can bind the very same underlying vertex or

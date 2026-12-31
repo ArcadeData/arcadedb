@@ -249,7 +249,7 @@ public class VectorWorkload implements Workload {
   }
 
   private boolean indexReady(final RemoteDatabase db) {
-    try (final ResultSet rs = db.query("sql", "SELECT FROM schema:indexes WHERE name = '" + index() + "'")) {
+    try (final ResultSet rs = db.query("sql", "SELECT FROM schema:indexes WHERE name = '" + index() + "' AND pendingRebuild IS NULL")) {
       return rs.hasNext();
     } catch (final RuntimeException e) {
       return false;

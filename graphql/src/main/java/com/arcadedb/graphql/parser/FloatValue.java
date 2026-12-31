@@ -20,6 +20,7 @@
 package com.arcadedb.graphql.parser;
 
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.utility.NumberUtils;
 
 import java.math.BigDecimal;
 
@@ -41,7 +42,11 @@ public class FloatValue extends AbstractValue {
     if (stringValue.length() > MAX_LENGTH)
       throw new CommandParsingException(
           "GraphQL float literal of " + stringValue.length() + " characters exceeds the " + MAX_LENGTH + " a Float can take");
-    return new BigDecimal(stringValue);
+    final BigDecimal value = new BigDecimal(stringValue);
+    if (!NumberUtils.hasBoundedScale(value))
+      throw new CommandParsingException(
+          "GraphQL float literal of scale " + value.scale() + " is out of range: its magnitude is at most " + NumberUtils.MAX_DECIMAL_SCALE);
+    return value;
   }
 
   @Override

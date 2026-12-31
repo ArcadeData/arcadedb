@@ -21,12 +21,14 @@ package com.arcadedb.query.sql.method.conversion;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.utility.NumberUtils;
 
 import java.math.BigDecimal;
 import java.util.Date;
 
 /**
- * Transforms a value to decimal. If the conversion is not possible, null is returned.
+ * Transforms a value to decimal. If the conversion is not possible, null is returned: a text that is not a number, and a text
+ * beyond the width a decimal is read at ({@link NumberUtils#parseBoundedDecimal(String)}).
  *
  * @author Johann Sorel (Geomatys)
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
@@ -50,6 +52,6 @@ public class SQLMethodAsDecimal extends AbstractSQLMethod {
     if (value instanceof Date date)
       return new BigDecimal(date.getTime());
 
-    return parseNumberOrNull(value, BigDecimal::new);
+    return parseNumberOrNull(value, NumberUtils::parseBoundedDecimal);
   }
 }

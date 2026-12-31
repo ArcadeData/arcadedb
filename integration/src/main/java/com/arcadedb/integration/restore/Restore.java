@@ -25,6 +25,7 @@ import com.arcadedb.integration.restore.format.AbstractRestoreFormat;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.integration.restore.format.FullRestoreFormat;
 import com.arcadedb.utility.ProgressCallback;
+import com.arcadedb.utility.UrlRedaction;
 
 import java.util.Locale;
 import java.util.Timer;
@@ -65,7 +66,8 @@ public class Restore {
       formatImplementation.restoreDatabase();
 
     } catch (final Exception e) {
-      throw new RestoreException("Error during restore of database from file '" + settings.inputFileURL + "'", e);
+      throw new RestoreException(
+          "Error during restore of database from file '" + UrlRedaction.redact(settings.inputFileURL) + "'", e);
     }
   }
 

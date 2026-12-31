@@ -149,6 +149,20 @@ class TimeSeriesGroupByWherePushDownTest extends TestHelper {
     });
   }
 
+  // #14590: GROUP BY 1, 2 names the tag and the bucket by their position in the select list. The push-down read the keys as written and
+  // saw the literals, so it declined and the query ran on the generic path
+  @Test
+  void groupByPositionsIsPushedDownLikeTheNames() {
+    forEachState9489(1, () -> {
+      final String projection = "host, ts.timeBucket('1h', ts) AS h, " + AGGREGATES9489;
+      final String sql = "SELECT " + projection + " FROM T" + RANGE9489 + " GROUP BY 1, 2";
+      assertThat(plan9489(sql)).contains("AGGREGATE FROM TIMESERIES").contains("group by host").doesNotContain("FETCH FROM TIMESERIES");
+      assertThat(rows9489(sql)).isEqualTo(rows9489("SELECT " + projection + " FROM T" + RANGE9489 + " GROUP BY host, h"));
+      assertSameAsTheDocumentTwin(projection, "1, 2", RANGE9489);
+      assertThat(plan9489("SELECT host, " + AGGREGATES9489 + " FROM T" + RANGE9489 + " GROUP BY 1")).contains("AGGREGATE FROM TIMESERIES");
+    });
+  }
+
   // #9489
   @Test
   void theOrderOfTheGroupByKeysAndOfTheProjectionDoesNotMatter() {

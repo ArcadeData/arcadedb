@@ -699,6 +699,44 @@ class GrpcLeaderRoutingIT extends BaseRaftHATest {
           .setTokenHash(hash).build()).getSuccess()).isTrue();
     }
 
+    /**
+     * Issue #15716: the export and the import of the security document. The import replaces everything with a document that lacks a
+     * user the cluster has, so a follower that ran it would visibly remove it. The same calls on the leader are the control.
+     */
+    @Test
+    void theSecurityDocumentRpcsAreRefusedOnAFollowerAndRunOnTheLeader() {
+      final int leaderIndex = requireLeaderIndex();
+      waitForAllServers();
+      final int followerIndex = firstFollowerOf(leaderIndex);
+      final ExportSecurityRequest export = ExportSecurityRequest.newBuilder().setCredentials(root()).build();
+      final String user = "issue15716grpcuser";
+
+      final String withoutUser = adminStubOn(leaderIndex).exportSecurity(export).getDocumentJson();
+      final ImportSecurityRequest replace = ImportSecurityRequest.newBuilder().setCredentials(root()).setDocumentJson(withoutUser)
+          .setMode("replace").setIncludeRoot(true).build();
+      adminStubOn(leaderIndex).createUser(CreateUserRequest.newBuilder().setCredentials(root()).setUser(user)
+          .setPassword("issue15716password").build());
+      waitForAllServers();
+
+      final StatusRuntimeException exportRefusal = catchStatus(() -> adminStubOn(followerIndex).exportSecurity(export));
+      final StatusRuntimeException importRefusal = catchStatus(() -> adminStubOn(followerIndex).importSecurity(replace));
+
+      for (final StatusRuntimeException refusal : new StatusRuntimeException[] { exportRefusal, importRefusal }) {
+        assertRefusedAndNamesTheLeader(refusal);
+        assertThat(refusal.getTrailers().get(LeaderRedirectProtocol.LEADER_GRPC_ADDRESS))
+            .isEqualTo("localhost:" + grpcPorts[leaderIndex]);
+      }
+      waitForAllServers();
+      for (int i = 0; i < getServerCount(); i++)
+        assertThat(getServer(i).getSecurity().existsUser(user)).as("server %d must keep the user", i).isTrue();
+
+      assertThat(adminStubOn(leaderIndex).exportSecurity(export).getDocumentJson()).contains(user);
+      adminStubOn(leaderIndex).importSecurity(replace);
+      waitForAllServers();
+      for (int i = 0; i < getServerCount(); i++)
+        assertThat(getServer(i).getSecurity().existsUser(user)).as("server %d must apply the import of the leader", i).isFalse();
+    }
+
     // ---------------------------------------------------------------------------------------------
 
     private static boolean hasGroup(final ServerSecurity security, final String name) {

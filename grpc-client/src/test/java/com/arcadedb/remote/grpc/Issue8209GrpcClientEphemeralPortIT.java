@@ -33,7 +33,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Issue #8209: the grpc-client tests started the gRPC plugin on the fixed production port 50051 and connected their
  * clients to it, so anything already listening there (a developer's own ArcadeDB, a concurrent build, another agent)
  * failed the whole module or, worse, answered the tests' connections. This test occupies 50051 itself before the
- * server starts, and proves the server still comes up on an operating-system assigned port that a client can use.
+ * server starts, and proves the server still comes up on a free port that a client can use.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -77,7 +77,8 @@ class Issue8209GrpcClientEphemeralPortIT extends BaseGrpcClientServerTest {
     assertThat(getServer(0).isStarted()).isTrue();
 
     final int port = getServerGrpcPort();
-    assertThat(port).isGreaterThan(0);
+    // Below the ephemeral range, where another program could share the port and answer (issue #16324)
+    assertThat(port).isBetween(FREE_PORT_RANGE_FIRST, FREE_PORT_RANGE_LAST);
     assertThat(port).isNotEqualTo(PRODUCTION_DEFAULT_PORT);
 
     final RemoteGrpcServer grpcServer = new RemoteGrpcServer("localhost", port, "root", DEFAULT_PASSWORD_FOR_TESTS, true, List.of());

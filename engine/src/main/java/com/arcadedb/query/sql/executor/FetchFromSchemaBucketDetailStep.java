@@ -19,8 +19,11 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.Map;
 
@@ -51,6 +54,10 @@ public class FetchFromSchemaBucketDetailStep extends AbstractExecutionStep {
     try {
       final Schema schema = context.getDatabase().getSchema();
       final LocalBucket bucket = (LocalBucket) schema.getBucketByName(bucketName);
+
+      // A bucket the user may not read is answered as one that does not exist, as schema:buckets leaves it out of its listing
+      if (!SecurityHelper.canAccessFile(context.getDatabase(), bucket.getFileId(), SecurityDatabaseUser.ACCESS.READ_RECORD))
+        throw new SchemaException("Bucket with name '" + bucketName + "' was not found");
 
       final ResultInternal r = new ResultInternal(context.getDatabase());
       r.setProperty("name", bucket.getName());

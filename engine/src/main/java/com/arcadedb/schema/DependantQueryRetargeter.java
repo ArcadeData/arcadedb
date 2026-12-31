@@ -19,6 +19,7 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.parser.FromClause;
 import com.arcadedb.query.sql.parser.FromItem;
 import com.arcadedb.query.sql.parser.Identifier;
@@ -73,8 +74,8 @@ final class DependantQueryRetargeter {
     final String retargeted = query.substring(0, start) + spelling + query.substring(end);
 
     try {
-      final Statement before = database.getStatementCache().get(query);
-      final Statement after = database.getStatementCache().get(retargeted);
+      final Statement before = StatementLengthLimit.allowing(query, () -> database.getStatementCache().get(query));
+      final Statement after = StatementLengthLimit.allowing(retargeted, () -> database.getStatementCache().get(retargeted));
       if (!(before instanceof SelectStatement selectBefore) || !(after instanceof SelectStatement selectAfter))
         return null;
       if (!namesSourceType(selectBefore, oldName) || !namesSourceType(selectAfter, newName))

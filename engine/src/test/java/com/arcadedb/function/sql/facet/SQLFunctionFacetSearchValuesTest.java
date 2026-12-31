@@ -28,6 +28,7 @@ import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.index.columnar.ColumnarIndexManager;
@@ -40,6 +41,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -102,7 +104,7 @@ class SQLFunctionFacetSearchValuesTest extends TestHelper {
     FacetOracle.awaitCaughtUp(database);
   }
 
-  private List<Result> search(final String type, final String property, final String prefix, final int limit) {
+  private List<Result> search(final String type, final String property, final String prefix, final Object limit) {
     final List<Result> rows = new ArrayList<>();
     try (final ResultSet rs = database.query("sql", "SELECT expand(facet.searchValues(:t, :p, :x, :l))",
         Map.of("t", type, "p", property, "x", prefix, "l", limit))) {
@@ -183,6 +185,12 @@ class SQLFunctionFacetSearchValuesTest extends TestHelper {
     assertThat(search(TYPE, "tags", "run", 0)).isEmpty();
     assertThatThrownBy(() -> search(TYPE, "tags", "run", -1)).isInstanceOf(IllegalArgumentException.class)
         .hasMessage("facet.searchValues: limit must be >= 0");
+    // a fractional limit is refused, never truncated: 1.5 was read as 1 and -0.5 as 0, past the sign check (issue #13596)
+    for (final Object limit : new Object[] { 1.5, -0.5, Double.NaN, Double.POSITIVE_INFINITY, new BigDecimal("1.5") })
+      assertThatThrownBy(() -> search(TYPE, "tags", "run", limit)).as("limit " + limit)
+          .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("requires a whole number <limit>");
+    assertThat(values(search(TYPE, "tags", "run", 2.0))).containsExactly("run", "runner");
+    assertThat(values(search(TYPE, "tags", "run", new BigDecimal("1.00")))).containsExactly("run");
     assertThatThrownBy(() -> search("Nope", "tags", "run", 5)).isInstanceOf(SchemaException.class).hasMessageContaining("Nope");
     assertThatThrownBy(() -> search(TYPE, "brand", "b", 5)).isInstanceOf(CommandExecutionException.class)
         .hasMessageContaining("no COLUMNAR index on Asset.brand");
@@ -190,6 +198,20 @@ class SQLFunctionFacetSearchValuesTest extends TestHelper {
         .hasMessageContaining("no COLUMNAR index on Asset.nope");
     // a name is never concatenated into the counting query unchecked
     assertThatThrownBy(() -> search("Asset FACETS x: tags TERMS", "tags", "run", 5)).isInstanceOf(SchemaException.class);
+  }
+
+  // Regression: #13418
+  @Test
+  @Timeout(300)
+  void propertyThatIsNotADictionaryColumnIsTheCallersMistake() {
+    database.command("sql", "CREATE DOCUMENT TYPE Measure");
+    database.command("sql", "CREATE PROPERTY Measure.size LONG");
+    database.command("sql", "CREATE INDEX ON Measure (size) COLUMNAR");
+    database.transaction(() -> database.newDocument("Measure").set("size", 5L).save());
+    FacetOracle.awaitCaughtUp(database);
+    // a bad argument (HTTP 400) as a property without a COLUMNAR index is, never an execution failure (HTTP 500)
+    assertThatThrownBy(() -> search("Measure", "size", "5", 5)).isInstanceOf(InvalidArgumentException.class)
+        .hasMessageContaining("facet.searchValues: Measure.size is not a dictionary column");
   }
 
   @Test

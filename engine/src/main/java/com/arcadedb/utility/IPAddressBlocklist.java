@@ -42,11 +42,14 @@ public class IPAddressBlocklist {
   /**
    * The reserved/private ranges every SSRF guard in the codebase blocks by default: loopback, RFC 1918 private,
    * link-local (including the cloud metadata address 169.254.169.254), carrier-grade NAT, IETF protocol assignments,
-   * benchmarking, multicast, reserved and broadcast, for both IPv4 and IPv6.
+   * benchmarking, multicast, reserved and broadcast, for both IPv4 and IPv6. Two ranges that no private block covers
+   * are listed on their own: the cloud host endpoint 168.63.129.16 (a public address) and the deprecated IPv6
+   * site-local range fec0::/10, plus the local-use NAT64 prefix 64:ff9b:1::/48, which is not unwrapped to an IPv4 address.
    */
   public static final String DEFAULT_RESERVED_RANGES =
       "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,0.0.0.0/8,100.64.0.0/10,192.0.0.0/24,198.18.0.0/15,"
-          + "224.0.0.0/4,240.0.0.0/4,255.255.255.255/32,::1/128,::/128,fe80::/10,fc00::/7,ff00::/8";
+          + "224.0.0.0/4,240.0.0.0/4,255.255.255.255/32,168.63.129.16/32,::1/128,::/128,fe80::/10,fec0::/10,fc00::/7,ff00::/8,"
+          + "64:ff9b:1::/48";
 
   private static final Cidr NAT64_PREFIX       = parseCidr("64:ff9b::/96");
   private static final Cidr SIX_TO_FOUR_PREFIX = parseCidr("2002::/16");

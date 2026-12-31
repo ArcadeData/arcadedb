@@ -20,6 +20,7 @@ package com.arcadedb.bolt;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.bolt.message.BoltMessage;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.server.ha.raft.BaseRaftHATest;
@@ -34,6 +35,9 @@ import org.neo4j.driver.GraphDatabase;
 import org.neo4j.driver.Session;
 import org.neo4j.driver.SessionConfig;
 import org.neo4j.driver.Transaction;
+
+import java.io.IOException;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -104,6 +108,55 @@ class Issue10040BoltFollowerExplicitTransactionIT extends BaseRaftHATest {
     waitForAllServers();
     for (int i = 0; i < getServerCount(); i++)
       assertThat(count(i, "ok")).as("server %d must hold the committed transaction", i).isEqualTo(2L);
+  }
+
+  /**
+   * Issue #13913: a BEGIN of tx_type IMPLICIT, what the neo4j JDBC driver opens around every auto-commit statement, is still ended
+   * by the client's COMMIT or ROLLBACK. Its writes on a follower run in that transaction, as those of any other BEGIN, and are
+   * not forwarded to the leader as requests of their own.
+   */
+  @Test
+  @Timeout(180)
+  void aRollbackOnAFollowerUndoesTheWritesOfABeginOfTypeImplicit() throws IOException {
+    final int leader = requireLeaderIndex();
+    getServerDatabase(leader, getDatabaseName()).command("sql", "CREATE VERTEX TYPE " + LABEL + " IF NOT EXISTS");
+    waitForAllServers();
+    final int follower = firstFollowerOf(leader);
+
+    try (final BoltWireConnection bolt = new BoltWireConnection(boltPorts[follower], getDatabaseName())) {
+      beginOfTypeImplicit(bolt);
+      runAndPull(bolt, "CREATE (:" + LABEL + " {name: 'implicit-rb'})");
+      runAndPull(bolt, "CREATE (:" + LABEL + " {name: 'implicit-rb'})");
+      assertThat(count(leader, "implicit-rb")).as("nothing reaches the leader before the transaction ends").isZero();
+      bolt.sendNoFields(BoltMessage.ROLLBACK);
+      assertThat(bolt.readSummary().signature()).isEqualTo(BoltMessage.SUCCESS);
+
+      waitForAllServers();
+      for (int i = 0; i < getServerCount(); i++)
+        assertThat(count(i, "implicit-rb")).as("server %d must hold no node of the rolled back transaction", i).isZero();
+
+      beginOfTypeImplicit(bolt);
+      runAndPull(bolt, "CREATE (:" + LABEL + " {name: 'implicit-ok'})");
+      runAndPull(bolt, "CREATE (:" + LABEL + " {name: 'implicit-ok'})");
+      bolt.sendNoFields(BoltMessage.COMMIT);
+      assertThat(bolt.readSummary().signature()).isEqualTo(BoltMessage.SUCCESS);
+    }
+
+    waitForAllServers();
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(count(i, "implicit-ok")).as("server %d must hold the committed transaction", i).isEqualTo(2L);
+  }
+
+  private void beginOfTypeImplicit(final BoltWireConnection bolt) throws IOException {
+    bolt.sendMap(BoltMessage.BEGIN, Map.of("db", getDatabaseName(), "tx_type", "IMPLICIT"));
+    assertThat(bolt.readSummary().signature()).isEqualTo(BoltMessage.SUCCESS);
+  }
+
+  private static void runAndPull(final BoltWireConnection bolt, final String query) throws IOException {
+    bolt.run(query);
+    assertThat(bolt.readSummary().signature()).isEqualTo(BoltMessage.SUCCESS);
+    bolt.pull(-1, -1);
+    assertThat(bolt.readSummary().signature()).isEqualTo(BoltMessage.SUCCESS);
   }
 
   private long count(final int serverIndex, final String name) {

@@ -82,11 +82,11 @@ class ServerControlPlaneProgressAndSessionsTest {
     try {
       operation.onProgress("Checking", 1, 4, 5, 10);
 
-      final List<OperationProgress> operations = controlPlane.getProgress("cp7310db");
+      final List<OperationProgress> operations = controlPlane.getProgress("cp7310db", null);
       assertThat(operations).hasSize(1);
       assertThat(operations.getFirst().getOperation()).isEqualTo("check database");
 
-      assertThat(controlPlane.getProgress("cp7310db-other")).isEmpty();
+      assertThat(controlPlane.getProgress("cp7310db-other", null)).isEmpty();
     } finally {
       OperationProgressRegistry.instance().unregister(operation);
     }
@@ -101,7 +101,7 @@ class ServerControlPlaneProgressAndSessionsTest {
   void progressRefusesAMissingDatabaseName() {
     final ServerControlPlane controlPlane = new ServerControlPlane(FakeArcadeDBServer.create());
 
-    assertThatThrownBy(() -> controlPlane.getProgress(null)).isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> controlPlane.getProgress("")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> controlPlane.getProgress(null, null)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> controlPlane.getProgress("", null)).isInstanceOf(IllegalArgumentException.class);
   }
 }

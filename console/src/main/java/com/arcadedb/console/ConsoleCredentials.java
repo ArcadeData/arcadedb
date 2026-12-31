@@ -59,12 +59,21 @@ public class ConsoleCredentials {
    * {@code insert into Doc set note = 'identified by the auditor'} from being mangled on its way to the log.
    */
   public static String mask(final String text) {
+    return mask(text, true);
+  }
+
+  /**
+   * Same as {@link #mask(String)}, with the statements found as {@link TerminalParser} finds them for the language in use:
+   * {@code backTickEscapedByBackslash} is {@link TerminalParser#isBackTickEscapedByBackslash()}, true with SQL and false with
+   * Cypher, where a backslash in a back-tick quoted name is a plain character.
+   */
+  public static String mask(final String text, final boolean backTickEscapedByBackslash) {
     if (text == null || text.isEmpty())
       return text;
 
     final StringBuilder masked = new StringBuilder(text.length());
     for (int pos = 0; pos < text.length(); ) {
-      final int end = endOfStatement(text, pos);
+      final int end = endOfStatement(text, pos, backTickEscapedByBackslash);
       masked.append(maskStatement(text.substring(pos, end)));
       if (end < text.length())
         masked.append(text.charAt(end));
@@ -178,19 +187,24 @@ public class ConsoleCredentials {
 
   /**
    * Returns the offset of the semicolon that ends the statement starting at {@code pos}, or the length of the text when
-   * there is none. A semicolon inside a quoted string does not end anything, and a backslash escapes the character that
-   * follows it, matching how {@link TerminalParser} splits the very same text into commands.
+   * there is none. A semicolon inside a quoted string or a back-tick quoted name does not end anything, and a backslash
+   * escapes the character that follows it (but a back-tick in a name only when {@code backTickEscapedByBackslash}), matching
+   * how {@link TerminalParser} splits the very same text into commands: an apostrophe in a back-tick quoted name read as the
+   * start of a string hid the `create user` that follows it, and its password reached the history file (issue #14435).
    */
-  private static int endOfStatement(final String text, final int pos) {
+  private static int endOfStatement(final String text, final int pos, final boolean backTickEscapedByBackslash) {
     char quote = 0;
     for (int i = pos; i < text.length(); ++i) {
       final char c = text.charAt(i);
-      if (c == '\\')
+      if (quote == '`' && !backTickEscapedByBackslash) {
+        if (c == '`')
+          quote = 0;
+      } else if (c == '\\')
         ++i;
       else if (quote != 0) {
         if (c == quote)
           quote = 0;
-      } else if (c == '\'' || c == '"')
+      } else if (c == '\'' || c == '"' || c == '`')
         quote = c;
       else if (c == ';')
         return i;

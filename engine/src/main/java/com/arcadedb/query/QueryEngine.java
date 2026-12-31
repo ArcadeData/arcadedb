@@ -63,6 +63,14 @@ public interface QueryEngine {
     }
 
     /**
+     * Whether what the statement returns only acknowledges what it did (the records of an INSERT with no RETURN clause, the count
+     * of an UPDATE or a DELETE), rather than being data the caller asked for. False unless the language says otherwise.
+     */
+    default boolean returnsAcknowledgementOnly() {
+      return false;
+    }
+
+    /**
      * Returns the set of operation types this query performs.
      * Provides semantic, parser-based classification of query operations
      * for fine-grained permission checking.
@@ -76,6 +84,22 @@ public interface QueryEngine {
         return CollectionUtils.singletonSet(OperationType.READ);
       // Fallback: non-idempotent, non-DDL commands that don't override this method
       return Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
+    }
+
+    /**
+     * Whether executing the statement writes nothing, anywhere: it is {@linkplain #isIdempotent() idempotent}, is not a DDL and
+     * declares no operation type but {@link OperationType#READ}.
+     * <p>
+     * {@link #isIdempotent()} alone is not that. It says the statement mutates no record, which is what lets {@code query()} run
+     * it, and a statement can answer true while still writing outside the records: {@code BACKUP DATABASE} writes an archive to
+     * the server's file system, and says so through {@link #getOperationTypes()}. A caller that offers read-only access to text
+     * it did not write asks this instead.
+     */
+    default boolean writesNothing() {
+      if (!isIdempotent() || isDDL())
+        return false;
+      final Set<OperationType> operations = getOperationTypes();
+      return operations.size() == 1 && operations.contains(OperationType.READ);
     }
 
     /**

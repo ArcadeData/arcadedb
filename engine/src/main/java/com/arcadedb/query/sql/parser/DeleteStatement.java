@@ -21,7 +21,6 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
-import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.DeleteExecutionPlan;
@@ -68,6 +67,8 @@ public class DeleteStatement extends Statement {
     if (batch != null) {
       batch.toString(params, builder);
     }
+    if (timeout != null)
+      timeout.toString(params, builder);
     if (unsafe) {
       builder.append(" UNSAFE");
     }
@@ -81,13 +82,10 @@ public class DeleteStatement extends Statement {
     return sourcePlanKey;
   }
 
-  /**
-   * Its plan reads the LIMIT, and it is planned on every execution. The plan of its source is cached, but the LIMIT is applied
-   * above it and is not part of it, so the copy shares that plan with every user safely.
-   */
+  /** A statement that writes: the quota caps the rows its plan answers, not the records it writes (see {@link Statement#takesProfiledLimit}). */
   @Override
-  public Statement withProfiledResultSetLimit(final DatabaseInternal database, final Map<String, Object> params) {
-    return copyWithTighterProfiledLimit(database, params);
+  protected boolean takesProfiledLimit() {
+    return false;
   }
 
   @Override
@@ -99,6 +97,7 @@ public class DeleteStatement extends Statement {
     result.returnProjection = returnProjection == null ? null : returnProjection.copy();
     result.limit = limit == null ? null : limit.copy();
     result.batch = batch == null ? null : batch.copy();
+    result.timeout = timeout == null ? null : timeout.copy();
     result.unsafe = unsafe;
     result.deleteVertex = deleteVertex;
     // the copy holds the same literals (issue #12605)
@@ -108,7 +107,7 @@ public class DeleteStatement extends Statement {
 
   @Override
   protected Object[] getIdentityElements() {
-    return new Object[] { fromClause, whereClause, returnBefore, returnProjection, limit, batch, unsafe, deleteVertex };
+    return new Object[] { fromClause, whereClause, returnBefore, returnProjection, limit, batch, timeout, unsafe, deleteVertex };
   }
 
   @Override
@@ -123,6 +122,8 @@ public class DeleteStatement extends Statement {
     boolean success = false;
     try {
       final DeleteExecutionPlan executionPlan = createExecutionPlan(context);
+      // The quota of the user caps the rows the statement answers, where a SELECT applies it: when it is executed (issue #12888)
+      executionPlan.capAnswerAtQuota(context);
       executionPlan.executeInternal();
       success = true;
       return new LocalResultSet(executionPlan);
@@ -143,6 +144,8 @@ public class DeleteStatement extends Statement {
     boolean success = false;
     try {
       final DeleteExecutionPlan executionPlan = createExecutionPlan(context);
+      // The quota of the user caps the rows the statement answers, where a SELECT applies it: when it is executed (issue #12888)
+      executionPlan.capAnswerAtQuota(context);
       executionPlan.executeInternal();
       success = true;
       return new LocalResultSet(executionPlan);

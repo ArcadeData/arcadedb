@@ -502,7 +502,7 @@ class ConfigurationSettingsTest {
   @Nested
   class GrpcSettingsDeclared {
     private static final List<String> KEYS = List.of("enabled", "port", "host", "mode", "xds.port", "tls.enabled", "tls.cert",
-        "tls.key", "maxMessageSize", "maxMetadataSize", "maxConcurrentTransactions", "maxConcurrentTransactionsPerPrincipal",
+        "tls.key", "tls.clientAuth", "tls.trustCertificate", "maxMessageSize", "maxMetadataSize", "maxConcurrentCallsPerConnection", "maxConcurrentTransactions", "maxConcurrentTransactionsPerPrincipal",
         "reflection.enabled", "health.enabled", "compression.enabled", "compression.force", "compression.type", "tx.maxIdleMs",
         "tx.maxAgeMs", "tx.reaperPeriodMs");
 
@@ -516,11 +516,14 @@ class ConfigurationSettingsTest {
     void theServerConfigurationFileReachesTlsAndTheOtherGrpcKeys() {
       final ContextConfiguration cfg = new ContextConfiguration();
       cfg.fromJSON("{\"configuration\":{\"grpc.port\":50099,\"grpc.tls.enabled\":true,\"grpc.tls.cert\":\"/etc/ssl/server.crt\","
-          + "\"grpc.tls.key\":\"/etc/ssl/server.key\",\"grpc.reflection.enabled\":false,\"grpc.tx.maxIdleMs\":1234}}");
+          + "\"grpc.tls.key\":\"/etc/ssl/server.key\",\"grpc.tls.clientAuth\":\"REQUIRE\",\"grpc.tls.trustCertificate\":\"/etc/ssl/ca.crt\","
+          + "\"grpc.reflection.enabled\":false,\"grpc.tx.maxIdleMs\":1234}}");
 
       assertThat(cfg.getValueAsBoolean(GlobalConfiguration.GRPC_TLS_ENABLED)).isTrue();
       assertThat(cfg.getValueAsString(GlobalConfiguration.GRPC_TLS_CERT)).isEqualTo("/etc/ssl/server.crt");
       assertThat(cfg.getValueAsString(GlobalConfiguration.GRPC_TLS_KEY)).isEqualTo("/etc/ssl/server.key");
+      assertThat(cfg.getValueAsString(GlobalConfiguration.GRPC_TLS_CLIENT_AUTH)).isEqualTo("REQUIRE");
+      assertThat(cfg.getValueAsString(GlobalConfiguration.GRPC_TLS_TRUST_CERTIFICATE)).isEqualTo("/etc/ssl/ca.crt");
       assertThat(cfg.getValueAsBoolean(GlobalConfiguration.GRPC_REFLECTION_ENABLED)).isFalse();
       assertThat(cfg.getValueAsLong(GlobalConfiguration.GRPC_TX_MAX_IDLE_MS)).isEqualTo(1234L);
       assertThat(cfg.getValueAsInteger(GlobalConfiguration.GRPC_PORT)).isEqualTo(50099);
@@ -535,6 +538,7 @@ class ConfigurationSettingsTest {
       assertThat(GlobalConfiguration.GRPC_XDS_PORT.getDefValue()).isEqualTo(50052);
       assertThat(GlobalConfiguration.GRPC_MAX_MESSAGE_SIZE.getDefValue()).isEqualTo(100);
       assertThat(GlobalConfiguration.GRPC_MAX_METADATA_SIZE.getDefValue()).isEqualTo(16);
+      assertThat(GlobalConfiguration.GRPC_MAX_CONCURRENT_CALLS_PER_CONNECTION.getDefValue()).isEqualTo(1000);
       assertThat(GlobalConfiguration.GRPC_MAX_CONCURRENT_TRANSACTIONS.getDefValue()).isEqualTo(1000);
       assertThat(GlobalConfiguration.GRPC_MAX_CONCURRENT_TRANSACTIONS_PER_PRINCIPAL.getDefValue()).isEqualTo(100);
       assertThat(GlobalConfiguration.GRPC_COMPRESSION_TYPE.getDefValue()).isEqualTo("gzip");

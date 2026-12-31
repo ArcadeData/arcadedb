@@ -25,7 +25,6 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.DocumentValidator.StoredValueConstraints;
 import com.arcadedb.database.ExistingRecordsCheck;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.SchemaException;
@@ -34,16 +33,25 @@ import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Property;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 public class AlterPropertyStatement extends DDLStatement {
   /** The settings ALTER PROPERTY can change, in the order its documentation lists them. */
   private static final List<String> SUPPORTED_SETTINGS = List.of("name", "readonly", "mandatory", "notnull", "hidden", "external",
       "compression", "max", "min", "default", "regexp");
+
+  /**
+   * The settings that are flags: a statement that names one of them without a value turns it on, as the same flag in
+   * {@code CREATE PROPERTY} does (issue #13030).
+   */
+  private static final Set<String> FLAG_SETTINGS = Set.of("readonly", "mandatory", "notnull", "hidden", "external");
 
   public Expression settingValue;
   public Identifier typeName;
@@ -65,6 +73,8 @@ public class AlterPropertyStatement extends DDLStatement {
 
   @Override
   public ResultSet executeDDL(final CommandContext context) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final Database db = context.getDatabase();
     final DocumentType typez = db.getSchema().getType(typeName.getStringValue());
 
@@ -82,7 +92,7 @@ public class AlterPropertyStatement extends DDLStatement {
     if (customPropertyName != null) {
       final String customName = customPropertyName.getStringValue();
       final Object oldValue = property.getCustomValue(customName);
-      final Object finalValue = customPropertyValue.execute((Identifiable) null, context);
+      final Object finalValue = PropertyAttributeValues.evaluateConstant(customPropertyValue, context);
       property.setCustomValue(customName, finalValue);
 
       result.setProperty("operation", "alter property custom");
@@ -100,7 +110,8 @@ public class AlterPropertyStatement extends DDLStatement {
       // NAME) or a backtick-quoted `NAME \`odd name\`` to the plain, unescaped name - rather than as an evaluated
       // expression, so it is taken literally rather than resolved as a variable reference, and any backtick
       // quoting is unescaped instead of being stored as part of the property name.
-      final Object finalValue = "name".equalsIgnoreCase(setting) ? settingValue.getDefaultAlias().getStringValue()
+      final Object finalValue = settingValue == null ? valueOfMissingValue(setting)
+          : "name".equalsIgnoreCase(setting) ? settingValue.getDefaultAlias().getStringValue()
           : "default".equalsIgnoreCase(setting) ? settingValue.toString() : PropertyAttributeValues.evaluate(setting, settingValue, context);
 
       final Object oldValue;
@@ -115,14 +126,18 @@ public class AlterPropertyStatement extends DDLStatement {
         oldValue = property.isMandatory();
         final boolean mandatory = PropertyAttributeValues.asBoolean(setting, finalValue);
         if (mandatory && !property.isMandatory())
-          ExistingRecordsCheck.requireExistence(db, typez, property.getName(), true, false);
-        property.setMandatory(mandatory);
+          declareOverStoredRecords(db, typez, () -> ExistingRecordsCheck.requireExistence(db, typez, property.getName(), true, false),
+              () -> property.setMandatory(true));
+        else
+          property.setMandatory(mandatory);
       } else if ("notnull".equalsIgnoreCase(setting)) {
         oldValue = property.isNotNull();
         final boolean notNull = PropertyAttributeValues.asBoolean(setting, finalValue);
         if (notNull && !property.isNotNull())
-          ExistingRecordsCheck.requireExistence(db, typez, property.getName(), false, true);
-        property.setNotNull(notNull);
+          declareOverStoredRecords(db, typez, () -> ExistingRecordsCheck.requireExistence(db, typez, property.getName(), false, true),
+              () -> property.setNotNull(true));
+        else
+          property.setNotNull(notNull);
       } else if ("hidden".equalsIgnoreCase(setting)) {
         oldValue = property.isHidden();
         property.setHidden(PropertyAttributeValues.asBoolean(setting, finalValue));
@@ -135,13 +150,13 @@ public class AlterPropertyStatement extends DDLStatement {
         property.setCompression(PropertyAttributeValues.asText(finalValue));
       } else if ("max".equalsIgnoreCase(setting)) {
         oldValue = property.getMax();
-        requireStoredValuesWithin(db, typez, property, finalValue, null, "" + finalValue, null, "MAX " + finalValue);
         // MAX null clears the bound, it does not store the text "null" (#9172)
-        property.setMax(finalValue == null ? null : "" + finalValue);
+        final String max = finalValue == null ? null : "" + finalValue;
+        declareStoredValuesWithin(db, typez, property, "MAX", property.getMax(), max, () -> property.setMax(max));
       } else if ("min".equalsIgnoreCase(setting)) {
         oldValue = property.getMin();
-        requireStoredValuesWithin(db, typez, property, finalValue, "" + finalValue, null, null, "MIN " + finalValue);
-        property.setMin(finalValue == null ? null : "" + finalValue);
+        final String min = finalValue == null ? null : "" + finalValue;
+        declareStoredValuesWithin(db, typez, property, "MIN", property.getMin(), min, () -> property.setMin(min));
       } else if ("default".equalsIgnoreCase(setting)) {
         // Issue #6134: report the definition rather than evaluating the outgoing default. Evaluating it would make
         // ALTER PROPERTY - the one statement that can repair a broken default - fail on exactly the schemas that
@@ -150,8 +165,8 @@ public class AlterPropertyStatement extends DDLStatement {
         property.setDefaultValue("" + finalValue);
       } else if ("regexp".equalsIgnoreCase(setting)) {
         oldValue = property.getRegexp();
-        requireStoredValuesWithin(db, typez, property, finalValue, null, null, "" + finalValue, "REGEXP " + finalValue);
-        property.setRegexp(finalValue == null ? null : "" + finalValue);
+        final String regexp = finalValue == null ? null : "" + finalValue;
+        declareStoredValuesWithin(db, typez, property, "REGEXP", property.getRegexp(), regexp, () -> property.setRegexp(regexp));
       } else {
         // unreachable: requireSupportedSetting() refused it above. Kept for a setting added there without an arm here
         throw new CommandSQLParsingException("Setting '" + setting + "' not supported");
@@ -168,6 +183,29 @@ public class AlterPropertyStatement extends DDLStatement {
     final InternalResultSet rs = new InternalResultSet();
     rs.add(result);
     return rs;
+  }
+
+  /**
+   * The value of an attribute the statement named without one. The grammar lets the value of an attribute be absent
+   * ({@code identifier expression?}), and the engine's own rule for an absent value is that it means true for a flag
+   * attribute: {@code CREATE PROPERTY ... (MANDATORY)} sets the flag, and the parser says so in as many words ("If no
+   * value specified, leave settingValue as null (implies true for boolean flags)"). ALTER PROPERTY dereferenced the
+   * absent value instead, and the statement answered a server fault (HTTP 500) for a mistake the statement alone
+   * decides (issue #13030).
+   * <p>
+   * An attribute that takes a value says so, instead of failing the same way: the same message CREATE PROPERTY
+   * gives for a DEFAULT without one, and a parsing exception, so the statement answers a client error (400). The
+   * status the refusals of a wrong value answer is #12809's subject.
+   *
+   * @param setting the attribute the statement named, in lower case
+   * @return the value of the attribute
+   */
+  private static Object valueOfMissingValue(final String setting) {
+    if (FLAG_SETTINGS.contains(setting))
+      return Boolean.TRUE;
+    if ("default".equals(setting))
+      throw new CommandSQLParsingException("Default value not set");
+    throw new CommandSQLParsingException(setting.toUpperCase(Locale.ENGLISH) + " takes a value");
   }
 
   /**
@@ -195,17 +233,46 @@ public class AlterPropertyStatement extends DDLStatement {
    * Refuses to add a MIN, MAX or REGEXP over records that already violate it (#9112). Clearing the bound
    * ({@code null}) needs no scan.
    */
-  private static void requireStoredValuesWithin(final Database db, final DocumentType type, final Property property,
-      final Object newValue, final String min, final String max, final String regexp, final String what) {
-    if (newValue == null)
+  private static void declareStoredValuesWithin(final Database db, final DocumentType type, final Property property,
+      final String constraint, final String oldValue, final String newValue, final Runnable declaration) {
+    if (newValue == null) {
+      declaration.run();
       return;
+    }
+    final String min = "MIN".equals(constraint) ? newValue : null;
+    final String max = "MAX".equals(constraint) ? newValue : null;
+    final String regexp = "REGEXP".equals(constraint) ? newValue : null;
     DocumentValidator.requireReadableBound(db, type, property, min, "MIN");
     DocumentValidator.requireReadableBound(db, type, property, max, "MAX");
     // compiled first, so an invalid pattern is reported as one before it is judged against the type
     final StoredValueConstraints constraints = StoredValueConstraints.of(db, false, min, max, regexp);
     // before the scan: a pattern the type cannot use is refused for what it is, not for the first record it meets (#9808)
     DocumentValidator.requireUsableRegexp(db, type, property, regexp);
-    ExistingRecordsCheck.requireValues(db, type, property, constraints, what);
+    final Runnable check = () -> ExistingRecordsCheck.requireValues(db, type, property, constraints, constraint + " " + newValue);
+    if (newValue.equals(oldValue)) {
+      // Declared already: the records are checked again, and there is no change to publish
+      check.run();
+      declaration.run();
+    } else
+      declareOverStoredRecords(db, type, check, declaration);
+  }
+
+  /**
+   * Checks the stored records and declares the constraint under one hold of the schema's write lock, as CREATE PROPERTY does: a record
+   * committed between the two was seen by neither the check nor its own commit (issue #14770). The records of the transactions still
+   * open are checked by their commits. The samples of a TIMESERIES type are not records, and their check stays outside the lock: it
+   * waits for a compaction of the type, which can be waiting for that lock.
+   */
+  private static void declareOverStoredRecords(final Database db, final DocumentType type, final Runnable check,
+      final Runnable declaration) {
+    if (type instanceof LocalTimeSeriesType) {
+      check.run();
+      declaration.run();
+    } else
+      db.getSchema().getEmbedded().recordCheckedChange(() -> {
+        check.run();
+        declaration.run();
+      });
   }
 
   @Override
@@ -222,8 +289,11 @@ public class AlterPropertyStatement extends DDLStatement {
     } else {
       builder.append(" ");
       settingName.toString(params, builder);
-      builder.append(" ");
-      settingValue.toString(params, builder);
+      // a flag named without a value (`MANDATORY`) has none to render (#13030)
+      if (settingValue != null) {
+        builder.append(" ");
+        settingValue.toString(params, builder);
+      }
     }
   }
 

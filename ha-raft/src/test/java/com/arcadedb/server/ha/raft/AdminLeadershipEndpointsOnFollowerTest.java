@@ -33,12 +33,14 @@ import org.apache.ratis.protocol.RaftClientReply;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.mockito.ArgumentCaptor;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -121,7 +123,12 @@ class AdminLeadershipEndpointsOnFollowerTest {
     final RaftClusterManager manager = new RaftClusterManager(raft);
 
     assertThatCode(() -> manager.transferLeadership(TARGET_PEER, 10_000)).doesNotThrowAnyException();
-    verify(admin).transferLeadership(RaftPeerId.valueOf(TARGET_PEER), 10_000);
+
+    // Ratis gets what is left of the budget, which is below 10_000 as soon as the clock ticks before the call (#16315). No
+    // tighter lower bound: a JVM pause makes the value smaller.
+    final ArgumentCaptor<Long> timeout = ArgumentCaptor.forClass(Long.class);
+    verify(admin).transferLeadership(eq(RaftPeerId.valueOf(TARGET_PEER)), timeout.capture());
+    assertThat(timeout.getValue()).as("the transfer timeout").isPositive().isLessThanOrEqualTo(10_000L);
   }
 
   // Regression for #7134: step down on A node that is not the leader is refused

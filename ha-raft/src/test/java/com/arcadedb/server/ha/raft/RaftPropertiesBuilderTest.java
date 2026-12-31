@@ -67,6 +67,20 @@ class RaftPropertiesBuilderTest {
   }
 
   @Test
+  void theLeaderRecordsTheCommitIndexInTheLogByDefault() {
+    final RaftProperties props = RaftPropertiesBuilder.build(new ContextConfiguration());
+    assertThat(RaftServerConfigKeys.Log.logMetadataEnabled(props)).isTrue();
+  }
+
+  @Test
+  void theRecordOfTheCommitIndexCanBeTurnedOff() {
+    final ContextConfiguration config = new ContextConfiguration();
+    config.setValue(GlobalConfiguration.HA_RAFT_LOG_METADATA, false);
+    final RaftProperties props = RaftPropertiesBuilder.build(config);
+    assertThat(RaftServerConfigKeys.Log.logMetadataEnabled(props)).isFalse();
+  }
+
+  @Test
   void defaultWriteBufferSizeIs40MB() {
     final ContextConfiguration config = new ContextConfiguration();
     final RaftProperties props = RaftPropertiesBuilder.build(config);

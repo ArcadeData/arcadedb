@@ -22,11 +22,14 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -387,13 +390,15 @@ public class OpenCypherSetTest {
   /**
    * Issue #4000: stronger reproducer — full node aliases bound via WITH+MATCH to the same node must reflect a SET on the other alias.
    */
-  @Test
-  void setThroughOneAliasPropagatestoOtherAliasOnSameNodeFullNode() {
+  @ParameterizedTest
+  @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+  void setThroughOneAliasPropagatestoOtherAliasOnSameNodeFullNode(final String clauseBefore) {
+    // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
     database.transaction(() ->
       database.command("opencypher", "CREATE (:Person {name: 'Alice', age: 30})"));
 
     final ResultSet result = database.command("opencypher",
-        "MATCH (n:Person {name: 'Alice'}) WITH n MATCH (m:Person {name: 'Alice'}) SET n.age = 35 RETURN n.age AS n_age, m.age AS m_age");
+        clauseBefore + "MATCH (n:Person {name: 'Alice'}) WITH n MATCH (m:Person {name: 'Alice'}) SET n.age = 35 RETURN n.age AS n_age, m.age AS m_age");
 
     assertThat(result.hasNext()).isTrue();
     final Result row = result.next();

@@ -38,7 +38,8 @@ class CorrectnessWorkloadIT {
 
   @BeforeAll
   static void start() {
-    server = ITSupport.startServer();
+    // with the settings the runner gives this workload's server: the raised result ceiling among them
+    server = ServerUnderTest.start(ITSupport.IMAGE, "", 4, "2g", new CorrectnessWorkload().serverSettings());
   }
 
   @AfterAll

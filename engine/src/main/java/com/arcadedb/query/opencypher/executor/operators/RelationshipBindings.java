@@ -24,6 +24,7 @@ import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.Set;
+import java.util.function.Consumer;
 
 /** Shared extraction of edge identities from scalar, list, and path relationship bindings. */
 final class RelationshipBindings {
@@ -67,6 +68,18 @@ final class RelationshipBindings {
         if (item instanceof Edge edge)
           overlap |= addEdgeAndDetectOverlap(used, bindingEdges, edge);
     return overlap;
+  }
+
+  /** Hands {@code consumer} the relationships of a binding: a relationship, a path or a list of relationships. */
+  static void forEachEdge(final Object binding, final Consumer<Edge> consumer) {
+    if (binding instanceof Edge edge)
+      consumer.accept(edge);
+    else if (binding instanceof TraversalPath path)
+      path.getEdges().forEach(consumer);
+    else if (binding instanceof Iterable<?> iterable)
+      for (final Object item : iterable)
+        if (item instanceof Edge edge)
+          consumer.accept(edge);
   }
 
   private static EdgeIdentitySet addEdges(EdgeIdentitySet target, final Object binding) {
