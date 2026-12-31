@@ -318,7 +318,8 @@ class SecurityDocumentsConfirmationTest {
       final FakeArcadeDBServer server = FakeArcadeDBServer.create(configuration);
       server.security(security);
 
-      final FakeRaftHAServer raft = FakeRaftHAServer.detached(server).leader(true).stateMachine(sm);
+      final FakeRaftHAServer raft = FakeRaftHAServer.detached(server).leader(true).stateMachine(sm)
+          .commitIndex(5L).lastAppliedIndex(5L);
       final RaftHAPlugin plugin = new RaftHAPlugin();
       plugin.setRaftHAServer(raft);
       server.returns("getHA", plugin);

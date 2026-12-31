@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.query.sql.parser.BooleanExpression;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -61,6 +62,12 @@ public class FetchFromClustersExecutionStep extends AbstractExecutionStep {
 
       subSteps.add(step);
     }
+  }
+
+  /** See {@link FetchFromClusterExecutionStep#setRidBounds}. */
+  void setRidBounds(final List<BooleanExpression> ridBounds) {
+    for (final ExecutionStep step : subSteps)
+      ((FetchFromClusterExecutionStep) step).setRidBounds(ridBounds);
   }
 
   private void sort(final int[] bucketIds) {

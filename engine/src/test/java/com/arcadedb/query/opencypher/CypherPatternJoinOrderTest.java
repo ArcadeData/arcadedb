@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Nested;
@@ -42,8 +43,8 @@ class CypherPatternJoinOrderTest {
   /**
    * Issue #14373: the comma-separated patterns of one MATCH that form a single connected group ran in the order written, so a
    * pattern that shares no variable with the ones before it was joined as a Cartesian product and the pattern that connects it
-   * (written last) only filtered the product. Two chains of N start nodes built N x N pairs. The statements end in an OPTIONAL
-   * MATCH, which keeps them on the step planner that executes the patterns in the order it is given.
+   * (written last) only filtered the product. Two chains of N start nodes built N x N pairs. The statements run on the legacy
+   * steps, which execute the patterns in the order they are given.
    * <p>
    * The work is counted from the PROFILE row counters, not from a clock.
    */
@@ -199,14 +200,14 @@ class CypherPatternJoinOrderTest {
       final String before = "MATCH (a0:L {id: 1}) WITH a0 ";
       final List<String> rows = new ArrayList<>();
       database.transaction(() -> {
-        final ResultSet rs = database.query("opencypher", before + "MATCH " + patterns + " OPTIONAL MATCH (a0)-[:LIKES]->(l) RETURN z.id AS z ORDER BY z");
+        final ResultSet rs = LegacySteps.queryAsMarked(database, before + "MATCH " + patterns + " OPTIONAL MATCH /*steps*/ (a0)-[:LIKES]->(l) RETURN z.id AS z ORDER BY z");
         while (rs.hasNext()) {
           final Object z = rs.next().getProperty("z");
           rows.add(String.valueOf(z));
         }
       });
       assertThat(rows).hasSize(PAIRS - 1).first().isEqualTo(String.valueOf(PAIRS + 2));
-      assertThat(profileTotalRows(before, patterns, " OPTIONAL MATCH (a0)-[:LIKES]->(l) RETURN count(*) AS c")).isLessThan((long) PAIRS * PAIRS);
+      assertThat(profileTotalRows(before, patterns, " OPTIONAL MATCH /*steps*/ (a0)-[:LIKES]->(l) RETURN count(*) AS c")).isLessThan((long) PAIRS * PAIRS);
     }
 
     /**
@@ -222,7 +223,7 @@ class CypherPatternJoinOrderTest {
       database.getSchema().getType("L").getEvents().registerListener(listener);
       try {
         database.transaction(() -> {
-          final ResultSet rs = database.query("opencypher", before + "MATCH " + patterns + " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN count(*) AS c");
+          final ResultSet rs = LegacySteps.queryAsMarked(database, before + "MATCH " + patterns + " OPTIONAL MATCH /*steps*/ (x)-[:LIKES]->(z) RETURN count(*) AS c");
           while (rs.hasNext())
             rs.next();
         });
@@ -239,8 +240,8 @@ class CypherPatternJoinOrderTest {
     private List<String> pairs(final String before, final String patterns) {
       final List<String> rows = new ArrayList<>();
       database.transaction(() -> {
-        final ResultSet rs = database.query("opencypher",
-            before + "MATCH " + patterns + " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN x.id AS x, y.id AS y ORDER BY x, y");
+        final ResultSet rs = LegacySteps.queryAsMarked(database,
+            before + "MATCH " + patterns + " OPTIONAL MATCH /*steps*/ (x)-[:LIKES]->(z) RETURN x.id AS x, y.id AS y ORDER BY x, y");
         while (rs.hasNext()) {
           final Result row = rs.next();
           final Object x = row.getProperty("x");
@@ -254,8 +255,8 @@ class CypherPatternJoinOrderTest {
     private List<String> distinctPairs(final String patterns) {
       final List<String> rows = new ArrayList<>();
       database.transaction(() -> {
-        final ResultSet rs = database.query("opencypher",
-            "MATCH " + patterns + " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN x.id AS x, p.id AS p ORDER BY x, p");
+        final ResultSet rs = LegacySteps.queryAsMarked(database,
+            "MATCH " + patterns + " OPTIONAL MATCH /*steps*/ (x)-[:LIKES]->(z) RETURN x.id AS x, p.id AS p ORDER BY x, p");
         while (rs.hasNext()) {
           final Result row = rs.next();
           final Object x = row.getProperty("x");
@@ -272,13 +273,13 @@ class CypherPatternJoinOrderTest {
     }
 
     private long profileTotalRows(final String before, final String patterns) {
-      return profileTotalRows(before, patterns, " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN count(*) AS c");
+      return profileTotalRows(before, patterns, " OPTIONAL MATCH /*steps*/ (x)-[:LIKES]->(z) RETURN count(*) AS c");
     }
 
     private long profileTotalRows(final String before, final String patterns, final String tail) {
       final StringBuilder plan = new StringBuilder();
       database.transaction(() -> {
-        final ResultSet rs = database.query("opencypher", "PROFILE " + before + "MATCH " + patterns + tail);
+        final ResultSet rs = LegacySteps.queryAsMarked(database, "PROFILE " + before + "MATCH " + patterns + tail);
         while (rs.hasNext())
           rs.next();
         plan.append(rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2));
@@ -295,8 +296,8 @@ class CypherPatternJoinOrderTest {
   /**
    * Issue #14403: a pattern of a leading MATCH whose first node is new and whose last node an earlier pattern of the same MATCH
    * bound was walked from its first node, which scanned every vertex of the first node's label for every row of the earlier
-   * patterns. Written as two MATCH clauses the same pattern was walked back from the bound node. The statements end in an
-   * OPTIONAL MATCH, which keeps them on the step planner.
+   * patterns. Written as two MATCH clauses the same pattern was walked back from the bound node. The statements run on the
+   * legacy steps.
    * <p>
    * The work is counted from the PROFILE row counters, not from a clock.
    */
@@ -305,7 +306,7 @@ class CypherPatternJoinOrderTest {
     private static final int PERSONS     = 40;
     private static final int PER_PERSON  = 8;
     private static final int MESSAGES    = PERSONS * PER_PERSON;
-    private static final String OPTIONAL = " OPTIONAL MATCH (p)-[:LIKES]->(l)";
+    private static final String OPTIONAL = " OPTIONAL MATCH /*steps*/ (p)-[:LIKES]->(l)";
     // Between the two plans, not a budget: walked from its first node a pattern processes a row per person and message
     // (PERSONS * MESSAGES = 12,800) at least, and walked back from the bound end a few rows per message (under 1,000)
     private static final long WRITTEN_WALK_TRIPWIRE = (long) PERSONS * MESSAGES / 4;
@@ -411,7 +412,7 @@ class CypherPatternJoinOrderTest {
     private Object single(final String cypher, final String column) {
       final List<Object> values = new ArrayList<>();
       database.transaction(() -> {
-        final ResultSet rs = database.query("opencypher", cypher);
+        final ResultSet rs = LegacySteps.queryAsMarked(database, cypher);
         while (rs.hasNext())
           values.add(rs.next().getProperty(column));
       });
@@ -422,7 +423,7 @@ class CypherPatternJoinOrderTest {
     private List<String> rows(final String cypher) {
       final List<String> rows = new ArrayList<>();
       database.transaction(() -> {
-        final ResultSet rs = database.query("opencypher", cypher);
+        final ResultSet rs = LegacySteps.queryAsMarked(database, cypher);
         while (rs.hasNext()) {
           final Result row = rs.next();
           final Object p = row.getProperty("p");
@@ -437,7 +438,7 @@ class CypherPatternJoinOrderTest {
     private long profileTotalRows(final String cypher) {
       final StringBuilder plan = new StringBuilder();
       database.transaction(() -> {
-        final ResultSet rs = database.query("opencypher", "PROFILE " + cypher);
+        final ResultSet rs = LegacySteps.queryAsMarked(database, "PROFILE " + cypher);
         while (rs.hasNext())
           rs.next();
         plan.append(rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2));

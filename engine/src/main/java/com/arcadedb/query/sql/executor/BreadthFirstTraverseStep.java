@@ -167,14 +167,6 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
     }
   }
 
-  /**
-   * Whether the record {@code rid}, reached at {@code depth}, is queued: in a depth-sensitive walk when no path reached it as near before, in any other one when
-   * it was not visited yet.
-   */
-  private boolean startsAHop(final RID rid, final int depth) {
-    return depthSensitive ? improvesDepth(rid, depth) : !traversed.contains(rid);
-  }
-
   /** A depth-sensitive walk keeps, for each record visited, an entry of the best-depth map and one of {@link #emitted} besides the visited set. */
   @Override
   protected int visitedEntryBytes() {

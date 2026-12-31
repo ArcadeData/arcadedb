@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.optimizer.plan;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
 import com.arcadedb.query.opencypher.executor.operators.GAVExpandAll;
@@ -27,8 +28,12 @@ import com.arcadedb.query.opencypher.executor.operators.GAVVarLengthExpand;
 import com.arcadedb.query.opencypher.executor.operators.NodeHashJoin;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
 import com.arcadedb.query.opencypher.executor.operators.ValueHashJoin;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Physical execution plan.
@@ -39,6 +44,7 @@ import java.util.Locale;
  */
 public class PhysicalPlan {
   private static final GraphTraversalProvider[] NO_VIEWS = new GraphTraversalProvider[0];
+  private static final String[]                 NO_TYPES = new String[0];
 
   private final LogicalPlan logicalPlan;
   private final AnchorSelection anchor;
@@ -47,9 +53,20 @@ public class PhysicalPlan {
   private final long totalEstimatedCardinality;
   private final boolean indexOrdered;
   private final boolean firstWithIndexOrdered;
+  /** The plans of the segments of the statement by their first clause (#15769), null for the plan of one operator tree. */
+  private final Map<Integer, PhysicalPlan> segments;
   // The views the planner passed over because they were not ready, see passesOverAReadyView(). Set once, before the plan is put
   // in the plan cache; volatile so the threads reusing the plan see it whatever map the cache keeps plans in
   private volatile GraphTraversalProvider[] viewsPassedOver = NO_VIEWS;
+  // What is asked of a user who reuses the plan, see getReadTypes() and isSharedWithCurrentUser(). Set once, as the views are
+  private volatile String[] readTypes = NO_TYPES;
+  private volatile boolean  estimatedForItsUser;
+  // The last answer of isSharedWithCurrentUser(), as a statement run for each row of another one asks it every time
+  private volatile Sharing  lastSharing;
+
+  /** Whether the plan is shared with the users of an access state, see {@link SecurityDatabaseUser#getAccessState()}. */
+  private record Sharing(Object access, boolean shared) {
+  }
 
   public PhysicalPlan(final LogicalPlan logicalPlan, final AnchorSelection anchor,
                      final double totalEstimatedCost, final long totalEstimatedCardinality) {
@@ -73,6 +90,46 @@ public class PhysicalPlan {
     this.totalEstimatedCardinality = totalEstimatedCardinality;
     this.indexOrdered = indexOrdered;
     this.firstWithIndexOrdered = firstWithIndexOrdered;
+    this.segments = null;
+  }
+
+  private PhysicalPlan(final Map<Integer, PhysicalPlan> segments) {
+    this.logicalPlan = null;
+    this.anchor = null;
+    this.rootOperator = null;
+    double cost = 0;
+    long cardinality = 0;
+    boolean estimatedForItsUser = false;
+    for (final PhysicalPlan segment : segments.values()) {
+      cost += segment.totalEstimatedCost;
+      cardinality = Math.max(cardinality, segment.totalEstimatedCardinality);
+      estimatedForItsUser |= segment.estimatedForItsUser;
+    }
+    this.totalEstimatedCost = cost;
+    this.totalEstimatedCardinality = cardinality;
+    this.indexOrdered = false;
+    this.firstWithIndexOrdered = false;
+    this.segments = segments;
+    this.estimatedForItsUser = estimatedForItsUser;
+  }
+
+  /**
+   * The plan of a statement whose segments of MATCH clauses are planned one by one (#15769): it has no operator tree of its own,
+   * and holds the plan of each segment, keyed by the position of the segment's first clause in the statement. The checks a reused
+   * plan makes (the types its user may read, the views it reads) are made on this one and cover every segment.
+   */
+  public static PhysicalPlan ofSegments(final Map<Integer, PhysicalPlan> segments) {
+    return new PhysicalPlan(Map.copyOf(segments));
+  }
+
+  /** Whether this is the plan of the segments of a statement, which has no operator tree of its own (#15769). */
+  public boolean hasSegments() {
+    return segments != null;
+  }
+
+  /** The plan of the segment that starts at clause {@code firstClause}, null when no plan of segments holds one there. */
+  public PhysicalPlan getSegment(final int firstClause) {
+    return segments != null ? segments.get(firstClause) : null;
   }
 
   /**
@@ -137,6 +194,12 @@ public class PhysicalPlan {
    * would otherwise keep reading a view the planner would no longer choose; the caller plans again instead.
    */
   public boolean readsAnUnavailableView() {
+    if (segments != null) {
+      for (final PhysicalPlan segment : segments.values())
+        if (segment.readsAnUnavailableView())
+          return true;
+      return false;
+    }
     return readsAnUnavailableView(rootOperator);
   }
 
@@ -163,6 +226,43 @@ public class PhysicalPlan {
     if (operator instanceof ValueHashJoin join && readsAnUnavailableView(join.getRight()))
       return true;
     return readsAnUnavailableView(operator.getChild());
+  }
+
+  /** Records the types the patterns of the statement read, as {@code ReadPatternTypes} finds them. */
+  public void setReadTypes(final String[] typeNames) {
+    this.readTypes = typeNames;
+  }
+
+  /** The types a user has to be granted the read of to run this plan. The array is not to be modified. */
+  public String[] getReadTypes() {
+    return readTypes;
+  }
+
+  /** Records whether an estimate the plan was chosen by covers only the vertex types its user may read. */
+  public void setEstimatedForItsUser(final boolean estimatedForItsUser) {
+    this.estimatedForItsUser = estimatedForItsUser;
+  }
+
+  /**
+   * Whether the plan is the one for the user bound to the database's context too: a pattern with no label is costed over the vertex
+   * types its user may read, so such a plan is shared only among the users who may read them all.
+   */
+  public boolean isSharedWithCurrentUser(final DatabaseInternal database) {
+    if (!estimatedForItsUser)
+      return true;
+    final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
+    if (user == null)
+      return true;
+
+    // Read before the types are asked for: a change in between leaves an answer no later state matches
+    final Object access = user.getAccessState();
+    final Sharing last = lastSharing;
+    if (access != null && last != null && last.access == access)
+      return last.shared;
+    final boolean shared = SecurityHelper.canReadEveryVertexType(database);
+    if (access != null)
+      lastSharing = new Sharing(access, shared);
+    return shared;
   }
 
   /**
@@ -194,6 +294,11 @@ public class PhysicalPlan {
     final StringBuilder sb = new StringBuilder();
     sb.append("Physical Plan:\n");
     sb.append("-------------\n");
+    if (segments != null) {
+      for (final Map.Entry<Integer, PhysicalPlan> segment : new TreeMap<>(segments).entrySet())
+        sb.append("\nSegment at clause ").append(segment.getKey()).append(":\n").append(segment.getValue().explain());
+      return sb.toString();
+    }
     sb.append("Anchor: ").append(anchor).append("\n");
 
     if (rootOperator != null) {
@@ -209,6 +314,8 @@ public class PhysicalPlan {
 
   @Override
   public String toString() {
+    if (segments != null)
+      return "PhysicalPlan{segments=" + new TreeMap<>(segments) + '}';
     return "PhysicalPlan{" +
         "anchor=" + anchor +
         ", cost=" + String.format(Locale.ROOT, "%.2f", totalEstimatedCost) +

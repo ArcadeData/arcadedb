@@ -115,7 +115,7 @@ function selectDbInWidget(dbName) {
     $w.find(".db-name").text(dbName || "—");
     $w.attr("data-selected", dbName || "");
     $w.find(".db-select-list li").removeClass("active");
-    $w.find('.db-select-list li[data-db="' + dbName + '"]').addClass("active");
+    filterByAttribute($w.find(".db-select-list li"), "data-db", dbName).addClass("active");
   });
 }
 
@@ -629,7 +629,7 @@ function buildDatasetCardHtml(ds, fromModal) {
   return '<div class="col-md-4">' +
     '<div class="card quick-start-card">' +
       '<div class="card-body text-center" style="padding: 20px 16px;">' +
-        '<i class="fa ' + escapeHtml(ds.icon) + '" aria-hidden="true" style="font-size: 2rem; color: #00aeee; margin-bottom: 10px; display: block;"></i>' +
+        '<i class="fa ' + escapeHtml(ds.icon) + '" aria-hidden="true" style="font-size: 2rem; color: var(--color-brand-text); margin-bottom: 10px; display: block;"></i>' +
         '<div style="font-weight: 600; font-size: 0.95rem; margin-bottom: 4px;">' +
           '<button type="button" class="quick-start-card-button"' + studioAction("importSampleDatabase", importArgs) + ' aria-label="Import sample database ' + escapeHtml(ds.name) + '">' + escapeHtml(ds.name) + '</button>' +
           infoLink +
@@ -663,9 +663,9 @@ function importSampleDatabase(name, path, format, fromModal) {
   var isRestore = (format === "arcadedb");
 
   $(overlay).html(
-    '<div class="spinner-border text-primary" style="width: 3rem; height: 3rem;"></div>' +
+    '<div class="import-progress"><div class="spinner-border text-primary" style="width: 3rem; height: 3rem;"></div>' +
     '<h5 id="importProgressTitle" style="margin-top: 16px; font-weight: 600;">Importing ' + escapeHtml(name) + '...</h5>' +
-    '<p id="importProgressMsg" style="color: var(--text-secondary, #888);">Connecting to server...</p>'
+    '<p id="importProgressMsg" style="color: var(--text-secondary, #888);">Connecting to server...</p></div>'
   ).css("display", "flex");
 
   var onComplete = function() {
@@ -897,7 +897,7 @@ function backupDatabase() {
           },
         })
         .done(function (data) {
-          globalNotify("Backup completed", "File: " + escapeHtml(data.result[0].backupFile), "success");
+          globalNotify("Backup completed", "File: " + data.result[0].backupFile, "success");
         })
         .fail(function (jqXHR, textStatus, errorThrown) {
           globalNotifyError(jqXHR.responseText);
@@ -1010,7 +1010,7 @@ function runRepartition(typeName) {
     "<b>Warning:</b> records that move get a NEW RID. Inbound edges or RID-pinned references break.",
     "warning",
     function () {
-      globalNotify("Repartition started", "Running REBUILD TYPE " + escapeHtml(typeName) + " WITH repartition = true ...", "info");
+      globalNotify("Repartition started", "Running REBUILD TYPE " + typeName + " WITH repartition = true ...", "info");
       jQuery
         .ajax({
           type: "POST",
@@ -1027,13 +1027,16 @@ function runRepartition(typeName) {
         .done(function (data) {
           let moved = 0;
           let rebuilt = 0;
+          let warning = null;
           if (data && data.result && data.result.length > 0) {
             moved = data.result[0].recordsMoved || 0;
             rebuilt = data.result[0].recordsRebuilt || 0;
+            warning = data.result[0].warning;
           }
-          globalNotify("Repartition complete",
-            "Type <b>" + escapeHtml(typeName) + "</b>: " + rebuilt + " records walked, " + moved + " moved.",
-            "success");
+          // A warning says what is left to do, for example that the partitioning changed again while the rebuild ran
+          globalNotify(warning ? "Repartition not complete" : "Repartition complete",
+            "Type " + typeName + ": " + rebuilt + " records walked, " + moved + " moved." + (warning ? " " + warning : ""),
+            warning ? "warning" : "success");
           // Reload the schema and re-render the type detail so the warning banner clears.
           displaySchema(function () { showTypeDetail(typeName); });
         })
@@ -1133,6 +1136,45 @@ function refreshSchemaAndShowType(typeName) {
   });
 }
 
+/**
+ * Assembles the CREATE PROPERTY statement of the "Add Property" dialog. Pure function: it takes the already collected
+ * dialog values so the emitted SQL can be unit tested without a browser.
+ *
+ * The regular expression is a SQL string literal, so it goes through quoteSqlString(): a backslash (`\d+`, `\.`) is the
+ * escape character of a SQL literal and a quote is escaped with a backslash, not doubled; written raw, `\d+` is refused
+ * as a syntax error and `a''b` is read as two literals. "Of Type" is a type name (a user type can hold a space or a dot),
+ * so it is quoted like every other name. The two fields exist in the dialog only for some property types and are read
+ * only for those: a value typed before the type was switched away is not part of the declaration.
+ *
+ * @param opts {object} typeName, name, type (BOOLEAN, STRING, LIST, ...), ofType, defaultVal, regexp, min, max (the SQL
+ *   text of each, as typed), mandatory, notNull, hidden, readOnly, external, ifNotExists (booleans), compression
+ *   ("none", "auto", "fast" or "max")
+ * @return {string} the SQL command
+ */
+function buildCreatePropertyCommand(opts) {
+  let command = "CREATE PROPERTY " + quoteSqlName(opts.typeName) + "." + quoteSqlName(opts.name);
+  if (opts.ifNotExists) command += " IF NOT EXISTS";
+  command += " " + opts.type;
+
+  let hasOfType = opts.type == "LIST" || opts.type == "MAP" || opts.type == "LINK" || opts.type == "EMBEDDED";
+  if (hasOfType && opts.ofType != "") command += " OF " + quoteSqlName(opts.ofType);
+
+  let constraints = [];
+  if (opts.mandatory) constraints.push("MANDATORY true");
+  if (opts.notNull) constraints.push("NOTNULL true");
+  if (opts.hidden) constraints.push("HIDDEN true");
+  if (opts.readOnly) constraints.push("READONLY true");
+  if (opts.external) constraints.push("EXTERNAL true");
+  if (opts.external && opts.compression && opts.compression !== "none") constraints.push("COMPRESSION " + quoteSqlString(opts.compression));
+  if (opts.defaultVal != "") constraints.push("DEFAULT " + opts.defaultVal);
+  if (opts.min != "") constraints.push("MIN " + opts.min);
+  if (opts.max != "") constraints.push("MAX " + opts.max);
+  if (opts.type == "STRING" && opts.regexp != "") constraints.push("REGEXP " + quoteSqlString(opts.regexp));
+  if (constraints.length > 0) command += " (" + constraints.join(", ") + ")";
+
+  return command;
+}
+
 function createProperty(typeName) {
   let database = getCurrentDatabase();
   if (database == "") {
@@ -1227,7 +1269,7 @@ function createProperty(typeName) {
   html += "</select>";
   html += "</div></div>";
 
-  globalPrompt("Add Property to " + escapeHtml(typeName), html, "Create", function () {
+  globalPrompt("Add Property to " + typeName, html, "Create", function () {
     let name = $("#inputCreatePropName").val().trim();
     if (name == "") {
       globalNotify("Error", "Property name is required", "danger");
@@ -1248,23 +1290,23 @@ function createProperty(typeName) {
     let compression = $("#inputCreatePropCompression").val();
     let ifNotExists = $("#inputCreatePropIfNotExists").prop("checked");
 
-    let command = "CREATE PROPERTY " + quoteSqlName(typeName) + "." + quoteSqlName(name);
-    if (ifNotExists) command += " IF NOT EXISTS";
-    command += " " + type;
-    if (ofType != "") command += " OF " + ofType;
-
-    let constraints = [];
-    if (mandatory) constraints.push("MANDATORY true");
-    if (notNull) constraints.push("NOTNULL true");
-    if (hidden) constraints.push("HIDDEN true");
-    if (readOnly) constraints.push("READONLY true");
-    if (external) constraints.push("EXTERNAL true");
-    if (external && compression && compression !== "none") constraints.push("COMPRESSION '" + compression + "'");
-    if (defaultVal != "") constraints.push("DEFAULT " + defaultVal);
-    if (min != "") constraints.push("MIN " + min);
-    if (max != "") constraints.push("MAX " + max);
-    if (regexp != "") constraints.push("REGEXP '" + regexp.replace(/'/g, "''") + "'");
-    if (constraints.length > 0) command += " (" + constraints.join(", ") + ")";
+    let command = buildCreatePropertyCommand({
+      typeName: typeName,
+      name: name,
+      type: type,
+      ofType: ofType,
+      defaultVal: defaultVal,
+      regexp: regexp,
+      min: min,
+      max: max,
+      mandatory: mandatory,
+      notNull: notNull,
+      hidden: hidden,
+      readOnly: readOnly,
+      external: external,
+      compression: compression,
+      ifNotExists: ifNotExists,
+    });
 
     jQuery.ajax({
       type: "POST",
@@ -1272,7 +1314,7 @@ function createProperty(typeName) {
       data: JSON.stringify({ language: "sql", command: command, serializer: "record" }),
       beforeSend: function (xhr) { xhr.setRequestHeader("Authorization", globalCredentials); }
     }).done(function (data) {
-      globalNotify("Success", "Property '" + escapeHtml(name) + "' created on '" + escapeHtml(typeName) + "'", "success");
+      globalNotify("Success", "Property '" + name + "' created on '" + typeName + "'", "success");
       refreshSchemaAndShowType(typeName);
     }).fail(function (jqXHR) {
       globalNotifyError(jqXHR.responseText);
@@ -1568,7 +1610,7 @@ function createIndex(typeName) {
   html += "<label class='form-check-label' for='inputCreateIdxIfNotExists'>If not exists</label>";
   html += "</div>";
 
-  globalPrompt("Add Index to " + escapeHtml(typeName), html, "Create", function () {
+  globalPrompt("Add Index to " + typeName, html, "Create", function () {
     // Reads an integer from an input, returning null when it is empty or not a positive number.
     function positiveInt(selector) {
       let raw = $(selector).val();
@@ -1660,7 +1702,7 @@ function createIndex(typeName) {
       data: JSON.stringify({ language: "sql", command: command, serializer: "record" }),
       beforeSend: function (xhr) { xhr.setRequestHeader("Authorization", globalCredentials); }
     }).done(function (data) {
-      globalNotify("Success", "Index created on '" + escapeHtml(typeName) + "'", "success");
+      globalNotify("Success", "Index created on '" + typeName + "'", "success");
       refreshSchemaAndShowType(typeName);
     }).fail(function (jqXHR) {
       globalNotifyError(jqXHR.responseText);
@@ -1833,7 +1875,7 @@ function createType(category) {
         },
       })
       .done(function (data) {
-        globalNotify("Success", catLabel + " type '" + escapeHtml(name) + "' created", "success");
+        globalNotify("Success", catLabel + " type '" + name + "' created", "success");
         displaySchema();
       })
       .fail(function (jqXHR, textStatus, errorThrown) {
@@ -2001,7 +2043,7 @@ function createTimeSeriesType() {
       }
     })
     .done(function (data) {
-      globalNotify("Success", "TimeSeries type '" + escapeHtml(name) + "' created", "success");
+      globalNotify("Success", "TimeSeries type '" + name + "' created", "success");
       displaySchema();
     })
     .fail(function (jqXHR) {
@@ -2106,9 +2148,23 @@ function initSidebarPanels() {
   sidebarPanelsLoaded = { overview: true };
   activeSidebarPanel = "overview";
 
-  // Restore collapsed state from localStorage
-  if (globalStorageLoad("querySidebarCollapsed", false))
-    toggleSidebarCollapsed(false);
+  // Restore collapsed state from localStorage. localStorage returns strings, so "false" must not count as collapsed.
+  // With no saved choice, start collapsed on a narrow screen so the result pane gets the width (issue #15364).
+  var savedCollapsed = globalStorageLoad("querySidebarCollapsed", null);
+  var narrowScreen = window.matchMedia && window.matchMedia("(max-width: 768px)").matches;
+  if (savedCollapsed === null)
+    // the default only, set in both cases: not saved, and a wide login after a narrow one (no reload) opens it again
+    applySidebarCollapsed(!!narrowScreen);
+  else if (savedCollapsed === "true")
+    toggleSidebarCollapsed(true);
+  else
+    // a saved "false" opens the panel, also when an earlier narrow login left it collapsed by default
+    applySidebarCollapsed(false);
+}
+
+// A collapsed panel is only clipped to zero width: inert keeps its refresh button and filter field out of the tab order.
+function applySidebarCollapsed(collapsed) {
+  $("#querySidebar").toggleClass("collapsed", collapsed).prop("inert", collapsed);
 }
 
 function switchSidebarPanel(panelName) {
@@ -2155,10 +2211,7 @@ function toggleSidebarCollapsed(forceState) {
   var sidebar = $("#querySidebar");
   var collapsed = (forceState !== undefined) ? forceState : !sidebar.hasClass("collapsed");
 
-  if (collapsed)
-    sidebar.addClass("collapsed");
-  else
-    sidebar.removeClass("collapsed");
+  applySidebarCollapsed(collapsed);
 
   globalStorageSave("querySidebarCollapsed", collapsed);
 
@@ -2256,7 +2309,7 @@ function saveCurrentQuery() {
     queries.unshift({ name: name.trim(), l: language, c: command, d: database });
     storeSavedQueries(queries);
     populateSavedQueriesPanel();
-    globalNotify("Saved", "Query saved as '" + escapeHtml(name.trim()) + "'", "success");
+    globalNotify("Saved", "Query saved as '" + name.trim() + "'", "success");
   });
 }
 
@@ -2934,7 +2987,7 @@ function populateReferencePanel() {
       var subcats = cats[section];
       for (var cat in subcats) {
         html += "<div class='fn-ref-category' data-category='" + escapeHtml(cat) + "'>";
-        html += "<div style='font-size:0.75rem;font-weight:600;color:var(--color-brand);margin:4px 0 2px;'>" + escapeHtml(cat) + "</div>";
+        html += "<div style='font-size:0.75rem;font-weight:600;color:var(--color-brand-text);margin:4px 0 2px;'>" + escapeHtml(cat) + "</div>";
         var funcs = subcats[cat];
         for (var i = 0; i < funcs.length; i++) {
           var fn = funcs[i];
@@ -3348,6 +3401,8 @@ function executeCommandTable() {
   let limit = parseInt($("#inputLimit").val());
   let profileExecution = $("#profileCommand").prop("checked") ? "detailed" : "basic";
 
+  let origin = queryErrorOrigin(command);
+  queryErrorClear();
   $("#executeSpinner").show();
   startCommandProgressMonitor(database, command);
 
@@ -3386,7 +3441,7 @@ function executeCommandTable() {
       splitViewResultChanged();
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      globalNotifyError(jqXHR.responseText);
+      queryErrorShow(jqXHR.responseText, command, origin);
     })
     .always(function (data) {
       $("#executeSpinner").hide();
@@ -3405,6 +3460,8 @@ function executeCommandGraph() {
   let limit = parseInt($("#inputLimit").val());
   let profileExecution = $("#profileCommand").prop("checked") ? "detailed" : "basic";
 
+  let origin = queryErrorOrigin(command);
+  queryErrorClear();
   $("#executeSpinner").show();
   startCommandProgressMonitor(database, command);
 
@@ -3456,7 +3513,7 @@ function executeCommandGraph() {
       $("#inputGraphSearch").val("");
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      globalNotifyError(jqXHR.responseText);
+      queryErrorShow(jqXHR.responseText, command, origin);
     })
     .always(function (data) {
       $("#executeSpinner").hide();
@@ -4304,12 +4361,10 @@ function updateDatabaseSetting(key, value) {
         },
       })
       .done(function (data) {
-        if (data.error) {
-          $("#authorizationCodeMessage").html(data.error);
-          return false;
-        }
         displayDatabaseSettings();
-        return true;
+      })
+      .fail(function (jqXHR) {
+        globalNotifyError(jqXHR.responseText);
       });
   });
 }
@@ -4509,9 +4564,9 @@ function triggerDatabaseBackup() {
           },
         })
         .done(function (data) {
-          let msg = "Backup completed successfully for database '" + escapeHtml(database) + "'";
+          let msg = "Backup completed successfully for database '" + database + "'";
           if (data.backupFile) {
-            msg += "<br><small>File: " + escapeHtml(data.backupFile) + "</small>";
+            msg += " (file: " + data.backupFile + ")";
           }
           globalNotify("Backup", msg, "success");
           // Reload the backup list to show the new backup
@@ -4567,10 +4622,10 @@ function restoreBackupAction(fileName) {
 function doRestoreBackup(sourceDatabase, fileName, target, overwrite) {
   let command = "restore backup " + sourceDatabase + " " + fileName + " as " + target;
 
-  globalNotify("Restore", "Restoring backup into '" + escapeHtml(target) + "'...", "info");
+  globalNotify("Restore", "Restoring backup into '" + target + "'...", "info");
 
   let onComplete = function () {
-    globalNotify("Restore", "Backup restored successfully into '" + escapeHtml(target) + "'", "success");
+    globalNotify("Restore", "Backup restored successfully into '" + target + "'", "success");
     updateDatabases(null, target);
   };
   let onError = function (msg) {
@@ -4603,7 +4658,7 @@ function deleteBackupAction(fileName) {
           },
         })
         .done(function () {
-          globalNotify("Delete Backup", "Backup '" + escapeHtml(fileName) + "' deleted", "success");
+          globalNotify("Delete Backup", "Backup '" + fileName + "' deleted", "success");
           loadDatabaseBackups();
         })
         .fail(function (jqXHR) {
@@ -4630,7 +4685,14 @@ $(document).ready(function () {
       loadStorageIndexes();
     } else if (activeTab == "tab-db-dictionary-sel") {
       loadStorageDictionary();
+    } else if (activeTab == "tab-db-links-sel") {
+      loadDatabaseLinks();
     }
+  });
+
+  $(document).on("databaseChanged", function () {
+    if ($("#tab-db-links-sel").hasClass("active"))
+      loadDatabaseLinks();
   });
 
   $("#dbMetricsAutoRefresh").on("change", function () {
@@ -5088,7 +5150,7 @@ function createGraphAnalyticalView() {
       },
     })
     .done(function () {
-      globalNotify("Success", "Graph Analytical View '" + escapeHtml(name) + "' created.", "success");
+      globalNotify("Success", "Graph Analytical View '" + name + "' created.", "success");
       displaySchema();
     })
     .fail(function (jqXHR) {
@@ -5310,7 +5372,7 @@ function dropGav(gavName) {
         },
       })
       .done(function () {
-        globalNotify("Success", "Graph Analytical View '" + escapeHtml(gavName) + "' dropped.", "success");
+        globalNotify("Success", "Graph Analytical View '" + gavName + "' dropped.", "success");
         $("#dbTypeDetail").html("");
         displaySchema();
       })
@@ -5357,7 +5419,7 @@ function rebuildGav(gavName) {
     },
   })
   .done(function () {
-    globalNotify("Success", "Rebuild started for '" + escapeHtml(gavName) + "'", "success");
+    globalNotify("Success", "Rebuild started for '" + gavName + "'", "success");
     displaySchema();
   })
   .fail(function (jqXHR) {
@@ -5685,7 +5747,7 @@ function createMaterializedView() {
         },
       })
       .done(function (data) {
-        globalNotify("Success", "Materialized view '" + escapeHtml(name) + "' created", "success");
+        globalNotify("Success", "Materialized view '" + name + "' created", "success");
         displaySchema();
       })
       .fail(function (jqXHR, textStatus, errorThrown) {
@@ -5742,7 +5804,7 @@ function refreshMaterializedView(name) {
           },
         })
         .done(function (data) {
-          globalNotify("Success", "Materialized view '" + escapeHtml(name) + "' refreshed", "success");
+          globalNotify("Success", "Materialized view '" + name + "' refreshed", "success");
           displaySchema();
         })
         .fail(function (jqXHR, textStatus, errorThrown) {
@@ -5766,7 +5828,7 @@ function alterMaterializedView(name) {
   html += "<select class='form-select' id='mvAlterIntervalUnit' style='width:auto;'><option value='SECOND'>Seconds</option><option value='MINUTE' selected>Minutes</option><option value='HOUR'>Hours</option></select>";
   html += "</div></div>";
 
-  globalPrompt("Alter Materialized View: " + escapeHtml(name), html, "Alter", function () {
+  globalPrompt("Alter Materialized View: " + name, html, "Alter", function () {
     let mode = $("input[name='mvAlterMode']:checked").val();
     let command = "ALTER MATERIALIZED VIEW " + quoteSqlName(name) + " REFRESH " + mode;
     if (mode == "PERIODIC") {
@@ -5790,7 +5852,7 @@ function alterMaterializedView(name) {
         },
       })
       .done(function (data) {
-        globalNotify("Success", "Materialized view '" + escapeHtml(name) + "' updated", "success");
+        globalNotify("Success", "Materialized view '" + name + "' updated", "success");
         displaySchema();
       })
       .fail(function (jqXHR, textStatus, errorThrown) {
@@ -5830,7 +5892,7 @@ function dropMaterializedView(name) {
           },
         })
         .done(function (data) {
-          globalNotify("Success", "Materialized view '" + escapeHtml(name) + "' dropped", "success");
+          globalNotify("Success", "Materialized view '" + name + "' dropped", "success");
           displaySchema();
         })
         .fail(function (jqXHR, textStatus, errorThrown) {
@@ -6219,7 +6281,7 @@ function refreshMvFromMetrics(name) {
     data: JSON.stringify({ language: "sql", command: "REFRESH MATERIALIZED VIEW " + quoteSqlName(name) }),
     beforeSend: function (xhr) { xhr.setRequestHeader("Authorization", globalCredentials); },
   }).done(function () {
-    globalNotify("Success", "Materialized view '" + escapeHtml(name) + "' refreshed", "success");
+    globalNotify("Success", "Materialized view '" + name + "' refreshed", "success");
     loadDatabaseMetrics();
   }).fail(function (jqXHR) {
     globalNotifyError(jqXHR.responseText);
@@ -6514,4 +6576,88 @@ function loadStorageDictionary() {
   }).fail(function (jqXHR) {
     globalNotifyError(jqXHR.responseText);
   });
+}
+
+// ===== Links Tab (issue #15819) =====
+
+function databaseLinkCommand(database, command) {
+  return jQuery.ajax({
+    type: "POST",
+    url: "api/v1/command/" + encodeDatabaseName(database),
+    data: JSON.stringify({ language: "sql", command: command }),
+    beforeSend: function (xhr) { xhr.setRequestHeader("Authorization", globalCredentials); },
+  }).fail(function (jqXHR) {
+    globalNotifyError(jqXHR.responseText);
+  });
+}
+
+function loadDatabaseLinks() {
+  let database = getCurrentDatabase();
+  if (!database) return;
+
+  // Never the links of the previous database under the name of this one: Drop acts on what is listed
+  $("#dbLinksList").html("");
+  databaseLinkCommand(database, "SELECT FROM schema:databaseLinks").done(function (data) {
+    if (getCurrentDatabase() === database)
+      $("#dbLinksList").html(renderDatabaseLinks(database, data.result || []));
+  });
+}
+
+function renderDatabaseLinks(database, links) {
+  if (links.length === 0)
+    return "<p>The database has no links.</p>";
+
+  let html = "<table class='table table-striped table-sm'><thead><tr><th scope='col'>Number</th>" +
+    "<th scope='col'>Database</th><th scope='col'>Status</th><th scope='col'><span class='visually-hidden'>Actions</span></th></tr></thead><tbody>";
+  for (const link of links)
+    html += "<tr><td>" + escapeHtml(String(link.id)) + "</td><td>" + escapeHtml(link.database) + "</td><td>" +
+      (link.available ? "Available" : "Not available") + "</td><td class='text-end'><button class='btn btn-sm db-action-btn'" +
+      studioAction("dropDatabaseLink", [database, link.database]) + " aria-label='Drop the link to " + escapeHtml(link.database) + "'>" +
+      "<i class='fa fa-trash'></i> Drop</button></td></tr>";
+  return html + "</tbody></table>";
+}
+
+function createDatabaseLink() {
+  let database = getCurrentDatabase();
+  if (!database) {
+    globalNotify("Error", "Database not selected", "danger");
+    return;
+  }
+
+  let options = "";
+  for (const name of globalDatabaseList || [])
+    if (name !== database)
+      options += "<option value='" + escapeHtml(name) + "'></option>";
+
+  let html = "<label for='inputLinkDatabase'>Database to link:</label>" +
+    "<input class='form-control mt-1 mb-2' id='inputLinkDatabase' list='linkDatabases' autocomplete='off' data-enter-click='globalModalConfirmBtn'>" +
+    "<datalist id='linkDatabases'>" + options + "</datalist>" +
+    "<label for='inputLinkDirection'>Direction:</label>" +
+    "<select class='form-select mt-1' id='inputLinkDirection'><option value='both' selected>Both directions</option>" +
+    "<option value='one'>Only from " + escapeHtml(database) + "</option></select>" +
+    "<div class='form-text'>Edges of a bidirectional type need both directions.</div>";
+
+  globalPrompt("Create a database link", html, "Create", function (values) {
+    let target = (values["inputLinkDatabase"] || "").trim();
+    if (target === "") {
+      globalNotify("Error", "The database to link is required", "danger");
+      return;
+    }
+
+    let oneWay = values["inputLinkDirection"] === "one";
+    databaseLinkCommand(database, "CREATE DATABASE LINK TO " + quoteSqlName(target) + (oneWay ? " UNIDIRECTIONAL" : "")).done(loadDatabaseLinks);
+  });
+}
+
+function dropDatabaseLink(database, target) {
+  globalConfirm(
+    "Drop database link",
+    "Are you sure you want to drop the link of the database <b>" + escapeHtml(database) + "</b> to <b>" + escapeHtml(target) + "</b>?<br>" +
+      "The link in the opposite direction, if there is one, stays.<br>" +
+      "The edges that cross it stay stored, and cannot be followed until a link to the same database is created again.",
+    "warning",
+    function () {
+      databaseLinkCommand(database, "DROP DATABASE LINK TO " + quoteSqlName(target)).done(loadDatabaseLinks);
+    },
+  );
 }

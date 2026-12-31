@@ -70,7 +70,8 @@ public class PostAcceptDivergedHandler extends AbstractServerHttpHandler {
     checkRootUser(user);
 
     final String path = exchange != null ? exchange.getRelativePath() : "";
-    final String databaseName = (path.startsWith("/") ? path.substring(1) : path).trim();
+    // The name as it was sent, never trimmed: accepting ' a' must not lift the quarantine of 'a' (issue #15643)
+    final String databaseName = path.startsWith("/") ? path.substring(1) : path;
     if (databaseName.isEmpty())
       return error(400, "Database name is required in path");
 

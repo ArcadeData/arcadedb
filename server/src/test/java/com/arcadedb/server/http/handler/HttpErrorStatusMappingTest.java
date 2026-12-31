@@ -35,6 +35,7 @@ import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.GraphBatchInProgressException;
 import com.arcadedb.exception.InvalidPropertyTypeException;
 import com.arcadedb.exception.LeaderNotAvailableException;
+import com.arcadedb.exception.LinkedCommitIncompleteException;
 import com.arcadedb.exception.QueryAdmissionException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.QueryNotIdempotentException;
@@ -60,6 +61,7 @@ import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
+import com.arcadedb.server.http.UnsupportedContentEncodingException;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.io.Sender;
@@ -264,6 +266,8 @@ class HttpErrorStatusMappingTest {
         new MappedFailure("TransactionCommittedRemotelyException", 409,
             () -> new TransactionCommittedRemotelyException("committed cluster-wide, do not retry",
                 new IllegalStateException("simulated local apply failure"))),
+        new MappedFailure("LinkedCommitIncompleteException", 409,
+            () -> new LinkedCommitIncompleteException("committed, to be completed")),
         // Issue #11887: a write handed on - by the leader to the replication, or by a follower to a leader whose connection was
         // lost mid-request - whose outcome is unknown. It was a 500 "Error on transaction commit" naming the cause
         // (java.io.EOFException on the follower), which a client cannot tell from a server fault.
@@ -618,6 +622,8 @@ class HttpErrorStatusMappingTest {
           new MappedFailure("RequestTooBigException", 413, () -> new UncheckedIOException(new RequestTooBigException("too big"))),
           new MappedFailure("ResultSetTooLargeException", 413, () -> new ResultSetTooLargeException("too many rows", 10)),
           new MappedFailure("RequestBodyTooLargeException", 413, () -> new RequestBodyTooLargeException("too big decoded", 20)),
+          new MappedFailure("UnsupportedContentEncodingException", 415,
+              () -> new UnsupportedContentEncodingException("deflate", "gzip")),
           new MappedFailure("HttpSessionException", 404, () -> new HttpSessionException("session gone")),
           new MappedFailure("DatabaseOperationInProgressException", 409,
               () -> new DatabaseOperationInProgressException("backup running")),

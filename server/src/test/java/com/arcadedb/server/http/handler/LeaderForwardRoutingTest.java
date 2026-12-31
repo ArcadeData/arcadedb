@@ -1023,6 +1023,131 @@ class LeaderForwardRoutingTest {
       assertThat(leader.header(PeerRequest.FORWARDED_USER_HEADER)).isEqualTo("jane.doe");
     }
 
+    /**
+     * Issue #15642: a caller this node authenticated by the cluster token and a forwarded user has no credential the leader
+     * could check, exactly like the holder of a session token. The forward dropped the principal and sent the token alone,
+     * which the leader answers 401 "Missing forwarded user": the same request worked on the leader and failed on a follower.
+     */
+    @Test
+    void aCallerAuthenticatedByTheClusterTokenPairIsForwardedUnderThatPrincipal() throws Exception {
+      leader.answerJson(200, "{\"result\":\"ok\"}");
+      final LeaderCommandForwarder forwarder = new LeaderCommandForwarder(httpServerWith(ha(), config(30_000L)));
+      final HttpServerExchange exchange = exchange("/api/v1/server");
+      exchange.getRequestHeaders().remove(new HttpString("Authorization"));
+      exchange.putAttachment(AbstractServerHttpHandler.PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN, Boolean.TRUE);
+
+      assertThat(forwarder.forwardIfReplica(exchange, user("root"), "/api/v1/server", "{}", false).getCode()).isEqualTo(200);
+
+      assertThat(leader.header(PeerRequest.CLUSTER_TOKEN_HEADER)).isEqualTo("issue7603-cluster-token");
+      assertThat(leader.header(PeerRequest.FORWARDED_USER_HEADER)).isEqualTo("root");
+      assertThat(leader.header(PeerRequest.FORWARDED_USER_ENCODED_HEADER)).isNull();
+      assertThat(leader.header("Authorization")).isNull();
+      assertThat(leader.header(LeaderForwardContext.FORWARDED_TO_LEADER_HEADER)).as("still one hop only").isEqualTo("true");
+    }
+
+    /** The same forward for a name a header cannot carry as written: it travels in the encoded header (issue #13941). */
+    @Test
+    void aCallerAuthenticatedByTheClusterTokenPairWithANonAsciiNameIsForwardedEncoded() throws Exception {
+      leader.answerJson(200, "{\"result\":\"ok\"}");
+      final LeaderCommandForwarder forwarder = new LeaderCommandForwarder(httpServerWith(ha(), config(30_000L)));
+      final HttpServerExchange exchange = exchange("/api/v1/server");
+      exchange.getRequestHeaders().remove(new HttpString("Authorization"));
+      exchange.putAttachment(AbstractServerHttpHandler.PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN, Boolean.TRUE);
+
+      assertThat(forwarder.forwardIfReplica(exchange, user("Zo\u00eb"), "/api/v1/server", "{}", false).getCode()).isEqualTo(200);
+
+      assertThat(leader.header(PeerRequest.FORWARDED_USER_HEADER)).isNull();
+      assertThat(PeerRequest.forwardedUserOf(null, leader.header(PeerRequest.FORWARDED_USER_ENCODED_HEADER))).isEqualTo("Zo\u00eb");
+      assertThat(leader.header("Authorization")).isNull();
+    }
+
+    /**
+     * A request carrying the pair AND an Authorization header runs on this node as the forwarded user: the header is never
+     * looked at. The forward has to say the same, or the leader would run the command as whoever the header names.
+     */
+    @Test
+    void theClusterTokenPairWinsOverAnAuthorizationHeaderOnTheForwardAsItDoesOnThisNode() throws Exception {
+      leader.answerJson(200, "{\"result\":\"ok\"}");
+      final LeaderCommandForwarder forwarder = new LeaderCommandForwarder(httpServerWith(ha(), config(30_000L)));
+
+      for (final String authorization : new String[] { "Basic cm9vdDpwbGF5d2l0aGRhdGE=", "Bearer at-0123456789abcdef",
+          "Bearer AU-0123456789abcdef" }) {
+        final HttpServerExchange exchange = exchange("/api/v1/server");
+        exchange.getRequestHeaders().put(new HttpString("Authorization"), authorization);
+        exchange.putAttachment(AbstractServerHttpHandler.PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN, Boolean.TRUE);
+        final int before = leader.requests();
+
+        assertThat(forwarder.forwardIfReplica(exchange, user("jane.doe"), "/api/v1/server", "{}", false).getCode())
+            .as(authorization).isEqualTo(200);
+
+        assertThat(leader.requests()).as(authorization).isEqualTo(before + 1);
+        assertThat(leader.header(PeerRequest.FORWARDED_USER_HEADER)).as(authorization).isEqualTo("jane.doe");
+        assertThat(leader.header("Authorization")).as(authorization).isNull();
+      }
+    }
+
+    /**
+     * Issue #14600: this node accepts a session token whatever the case of its scheme, so the forward has to recognise it the
+     * same way. Matched with {@code startsWith("Bearer AU-")}, {@code bearer AU-...} was relayed raw to a leader that never
+     * issued it, with no principal beside it.
+     */
+    @Test
+    void aSessionTokenIsForwardedUnderItsUserWhateverTheCaseOfTheScheme() throws Exception {
+      leader.answerJson(200, "{\"result\":\"ok\"}");
+      final LeaderCommandForwarder forwarder = new LeaderCommandForwarder(httpServerWith(ha(), config(30_000L)));
+
+      for (final String authorization : new String[] { "Bearer AU-0123456789abcdef", "bearer AU-0123456789abcdef",
+          "BEARER AU-0123456789abcdef", "bearer  AU-0123456789abcdef" }) {
+        final HttpServerExchange exchange = exchange("/api/v1/server");
+        exchange.getRequestHeaders().put(new HttpString("Authorization"), authorization);
+
+        assertThat(forwarder.forwardIfReplica(exchange, user("jane.doe"), "/api/v1/server", "{}", false).getCode())
+            .as(authorization).isEqualTo(200);
+
+        assertThat(leader.header(PeerRequest.CLUSTER_TOKEN_HEADER)).as(authorization).isEqualTo("issue7603-cluster-token");
+        assertThat(leader.header(PeerRequest.FORWARDED_USER_HEADER)).as(authorization).isEqualTo("jane.doe");
+        assertThat(leader.header("Authorization")).as(authorization).isNull();
+      }
+    }
+
+    /** What is a session token and what is not, read as the handler that authenticates the request reads it (issue #14600). */
+    @Test
+    void onlyABearerSchemeWithASessionTokenIsASessionToken() {
+      assertThat(LeaderCommandForwarder.carriesSessionToken("Bearer AU-0123456789abcdef")).isTrue();
+      assertThat(LeaderCommandForwarder.carriesSessionToken("bearer AU-0123456789abcdef")).isTrue();
+      assertThat(LeaderCommandForwarder.carriesSessionToken("BeArEr\tAU-0123456789abcdef")).isTrue();
+
+      assertThat(LeaderCommandForwarder.carriesSessionToken(null)).isFalse();
+      assertThat(LeaderCommandForwarder.carriesSessionToken("Bearer")).isFalse();
+      assertThat(LeaderCommandForwarder.carriesSessionToken("bearer at-0123456789abcdef")).isFalse();
+      assertThat(LeaderCommandForwarder.carriesSessionToken("BearerAU-0123456789abcdef")).isFalse();
+      assertThat(LeaderCommandForwarder.carriesSessionToken("Bearerx AU-0123456789abcdef")).isFalse();
+      assertThat(LeaderCommandForwarder.carriesSessionToken("Basic AU-0123456789abcdef")).isFalse();
+    }
+
+    /**
+     * What issue #15642 must not change: a caller that sent its own stateless credential is relayed with it and with no
+     * principal beside it, so the leader checks what the client sent and an API token keeps its scopes (issue #7516).
+     */
+    @Test
+    void aBasicOrApiTokenCallerIsStillRelayedWithItsOwnCredentialAndNoPrincipal() throws Exception {
+      leader.answerJson(200, "{\"result\":\"ok\"}");
+      final LeaderCommandForwarder forwarder = new LeaderCommandForwarder(httpServerWith(ha(), config(30_000L)));
+
+      for (final String authorization : new String[] { "Basic cm9vdDpwbGF5d2l0aGRhdGE=", "Bearer at-0123456789abcdef" }) {
+        final HttpServerExchange exchange = exchange("/api/v1/server");
+        exchange.getRequestHeaders().put(new HttpString("Authorization"), authorization);
+
+        assertThat(forwarder.forwardIfReplica(exchange, user("root"), "/api/v1/server", "{}", false).getCode())
+            .as(authorization).isEqualTo(200);
+
+        assertThat(leader.header("Authorization")).isEqualTo(authorization);
+        assertThat(leader.header(PeerRequest.CLUSTER_TOKEN_HEADER)).as(authorization).isEqualTo("issue7603-cluster-token");
+        assertThat(leader.header(PeerRequest.FORWARDED_USER_HEADER)).as(authorization).isNull();
+        assertThat(leader.header(PeerRequest.FORWARDED_USER_ENCODED_HEADER)).as(authorization).isNull();
+      }
+    }
+
     // ---------------------------------------------------------------------------------------------------------------
     // Fixtures
     // ---------------------------------------------------------------------------------------------------------------

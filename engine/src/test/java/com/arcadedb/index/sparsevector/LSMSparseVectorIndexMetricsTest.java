@@ -46,13 +46,13 @@ class LSMSparseVectorIndexMetricsTest extends TestHelper {
   void buildsEmptyJsonOnDatabaseWithoutSparseIndex() {
     database.transaction(() -> database.getSchema().createDocumentType("Plain"));
 
-    final JSONObject metrics = LSMSparseVectorIndexMetrics.buildJSON(database);
+    final JSONObject metrics = LSMSparseVectorIndexMetrics.buildJSON(database, null);
     assertThat(metrics.toString()).isEqualTo("{}");
   }
 
   @Test
   void buildsEmptyJsonOnNullDatabase() {
-    assertThat(LSMSparseVectorIndexMetrics.buildJSON(null).toString()).isEqualTo("{}");
+    assertThat(LSMSparseVectorIndexMetrics.buildJSON(null, null).toString()).isEqualTo("{}");
   }
 
   @Test
@@ -83,7 +83,7 @@ class LSMSparseVectorIndexMetricsTest extends TestHelper {
       }
     });
 
-    final JSONObject metrics = LSMSparseVectorIndexMetrics.buildJSON(database);
+    final JSONObject metrics = LSMSparseVectorIndexMetrics.buildJSON(database, null);
 
     assertThat(metrics.length())
         .as("at least one LSMSparseVectorIndex sub-index should be reported")

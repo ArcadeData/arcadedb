@@ -21,9 +21,10 @@ package com.arcadedb.index.fulltext;
 import java.util.Map;
 
 /**
- * Type-wide corpus statistics shared by every bucket while scoring one BM25 query.
+ * Type-wide corpus statistics shared by every bucket while scoring one BM25 query, with the length normalization parameter
+ * {@code b} the query is scored with (see {@link LSMTreeFullTextIndex#resolveLengthNormalization}).
  */
-record BM25ScoringContext(long totalDocs, double avgDocLength, Map<String, Long> documentFrequencies) {
+record BM25ScoringContext(long totalDocs, double avgDocLength, float b, Map<String, Long> documentFrequencies) {
   BM25ScoringContext {
     if (totalDocs < 1)
       throw new IllegalArgumentException("totalDocs must be at least 1");

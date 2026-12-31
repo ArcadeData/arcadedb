@@ -31,6 +31,8 @@ import com.arcadedb.exception.PageSnapshotException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.DatabaseIdleCloser.KeepOpen;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.PeerRequest;
 import com.arcadedb.server.http.HttpServer;
@@ -58,7 +60,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.logging.Level;
-import java.util.regex.Pattern;
 import java.util.zip.CRC32;
 
 /**
@@ -106,8 +107,6 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
    * are read from, or {@code null} on the flush-suspension fallback.
    */
   static volatile Consumer<PageSnapshot> whileChecksummingForTesting;
-  /** Valid database name: alphanumeric, underscore, hyphen, dot. No path traversal sequences. */
-  static final         Pattern VALID_DATABASE_NAME     = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_\\-.]*");
 
   private final RaftHAPlugin    plugin;
   /**
@@ -144,6 +143,23 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
     peerQueryExecutor.shutdownNow();
   }
 
+  /**
+   * Whether the server accepts {@code databaseName} as the name of a database: the rule of every HA endpoint that reads a name
+   * from its path (verify, resync, accept-copy), which is the server's own ({@link ArcadeDBServer#checkDatabaseNameIsValid}) and
+   * no stricter one (issue #15643). A rule of their own refused the names the server lets a database be created under (a space,
+   * a {@code #}, a {@code ;}, a {@code %}, a letter outside ASCII), so such a database replicated and could not be verified,
+   * resynced or accepted. What is still refused is what the server refuses everywhere: an empty name, a path separator, a
+   * {@code ..}, a null byte, a {@code *}, and a name that resolves outside the databases directory.
+   */
+  static boolean isServedDatabaseName(final ArcadeDBServer server, final String databaseName) {
+    try {
+      server.checkDatabaseNameIsValid(databaseName);
+      return true;
+    } catch (final IllegalArgumentException e) {
+      return false;
+    }
+  }
+
   @Override
   protected boolean mustExecuteOnWorkerThread() {
     return true;
@@ -160,24 +176,29 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
 
     // Extract database name from path: /api/v1/cluster/verify/{database}
     final String path = exchange.getRelativePath();
-    final String databaseName = (path.startsWith("/") ? path.substring(1) : path).trim();
+    // The name as it was sent, never trimmed: ' a' is not 'a' (issues #15630, #15643)
+    final String databaseName = path.startsWith("/") ? path.substring(1) : path;
 
     if (databaseName.isEmpty())
       return new ExecutionResponse(400, "{ \"error\" : \"Database name is required in path\"}");
 
-    if (!VALID_DATABASE_NAME.matcher(databaseName).matches())
+    final var server = httpServer.getServer();
+    if (!isServedDatabaseName(server, databaseName))
       return new ExecutionResponse(400, "{ \"error\" : \"Invalid database name\"}");
 
-    final var server = httpServer.getServer();
-    if (!server.existsDatabase(databaseName))
-      return new ExecutionResponse(404, "{ \"error\" : \"Database '" + databaseName + "' not found\"}");
-
-    final var db = (DatabaseInternal) server.getDatabaseForOperator(databaseName);
+    if (!server.isDatabaseOpenOrIdle(databaseName))
+      // Built as JSON: a name the server accepts can hold a quote
+      return new ExecutionResponse(404, new JSONObject().put("error", "Database '" + databaseName + "' not found").toString());
 
     // Compute local checksums with file type categorization
     final JSONObject localChecksums = new JSONObject();
     final JSONArray localFiles = new JSONArray();
-    final boolean sealedStoresCovered = computeLocalChecksums(db, localChecksums, localFiles);
+    final boolean sealedStoresCovered;
+    // Reading every file is long and moves no activity count (issue #15621)
+    try (final KeepOpen ignored = server.getDatabaseIdleCloser().keepOpen(databaseName)) {
+      sealedStoresCovered = computeLocalChecksums((DatabaseInternal) server.getDatabaseForOperator(databaseName), localChecksums,
+          localFiles);
+    }
 
     final JSONObject response = new JSONObject();
 
@@ -344,7 +365,7 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
       }
 
       final String url = (https ? "https" : "http") + "://" + endpoint
-          + "/api/v1/cluster/verify/" + databaseName;
+          + "/api/v1/cluster/verify/" + PeerRequest.pathSegment(databaseName);
       // The initiating user's identity is forwarded so that authorization on the peer evaluates against the actual
       // caller (the same substitution LeaderCommandForwarder makes for a session token), together with the token or not
       // at all; and a plain dial on an SSL cluster is said, like every other peer dial (issue #9999).
@@ -527,8 +548,10 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
    * has no sealed store" - and the difference decides whether this answer covers them. The ...OrNull variant keeps
    * that distinction while still listing the directory ONCE (code review on PR #7474).
    */
-  private static List<ListedSealedStore> listSealedStores(final DatabaseInternal db) {
-    return ListedSealedStore.listOrNull(new File(db.getDatabasePath()));
+  static List<ListedSealedStore> listSealedStores(final DatabaseInternal db) {
+    // #14339: not the sealed file of a dropped type that is still on disk and that the schema no longer names, which the snapshot ship
+    // leaves out too: a follower installed from it does not have it
+    return ListedSealedStore.listOrNull(new File(db.getDatabasePath()), db.getSchema().getEmbedded().getPublishedDropPaths());
   }
 
   /** One sealed store's checksum and the number of bytes it was computed over. */

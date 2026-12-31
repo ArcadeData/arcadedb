@@ -102,7 +102,8 @@ class PeerDialsGoThroughOneBuilderCensusTest {
       // issue #11619: the request starts of the modules that dial no peer, read since the census ranges over every module
       Map.entry("network/binary/SocketFactory#getAsStream", "the SSL key or trust store a client configuration names, a URL or a file"),//
       Map.entry("remote/RemoteHttpComponent#createRequestBuilder", "the server a client driver connects to, with the client's own credentials"),//
-      Map.entry("utility/SafeHttpFetcher#open", "the caller-supplied URL of a LOAD CSV, IMPORT DATABASE or restore, checked against SSRF")));
+      Map.entry("utility/SafeHttpFetcher#open", "the caller-supplied URL of a LOAD CSV, IMPORT DATABASE or restore, checked against SSRF"),//
+      Map.entry("utility/SafeHttpFetcher#parse", "the same URL, parsed for SafeHttpFetcher.open, which checks it before it connects")));
 
   @Test
   void noPeerDialStartsItsRequestOutsideTheBuilder() throws Exception {

@@ -272,11 +272,86 @@ class CypherInScalarPropertyTest extends TestHelper {
     assertThatThrownBy(() -> database.transaction(
         () -> commandFlags("MATCH (n:In) WITH n, n.i AS x FOREACH (x IN [n] | SET n.f = 5 IN x) RETURN true AS r")))
         .hasStackTraceContaining("IN requires a list");
+    assertThatThrownBy(() -> database.transaction(
+        () -> commandFlags("MATCH (n:In) WITH n, n.i AS x FOREACH (x IN [1] | SET n.f = 5 IN x) RETURN true AS r")))
+        .hasStackTraceContaining("IN requires a list");
+    // after the loop x is the stored value again, as Neo4j 5.26 answers (issue #15406)
+    database.transaction(() -> assertThat(commandFlags(
+        "MATCH (n:In) WITH n, n.i AS x FOREACH (x IN [n] | SET n.f = 1) RETURN 5 IN x AS r")).containsExactly(true));
+    database.transaction(() -> assertThat(commandFlags(
+        "MATCH (n:In) WITH n, n.i AS x FOREACH (x IN [n] | SET n.f = 1) WITH x RETURN 5 IN x AS r")).containsExactly(true));
 
     for (final String query : new String[] {
         "MATCH (n:In) WITH n.i AS x CALL { MATCH (m:In) RETURN m AS x } RETURN 5 IN x AS r",
         "MATCH (n:In) WITH n.i AS x CALL db.labels() YIELD label AS x RETURN 5 IN x AS r" })
       assertThatThrownBy(() -> commandFlags(query)).as(query).hasStackTraceContaining("VariableAlreadyBound");
+  }
+
+  /**
+   * Issue #15406: {@code max} and {@code min} of a stored value, and a variable a CALL { } body returns bound to one, keep the type
+   * Neo4j cannot know before the run, so a scalar there is a one-element list (every answer below is Neo4j 5.26's).
+   */
+  @Test
+  void aStoredScalarThroughAnAggregateOrACallBodyIsAOneElementList() {
+    database.getSchema().createVertexType("In");
+    database.transaction(() -> database.command("opencypher", "CREATE (:In {i: 5})").close());
+
+    for (final String query : new String[] {
+        "MATCH (n:In) RETURN 5 IN max(n.i) AS r",
+        "MATCH (n:In) RETURN 5 IN min(n.i) AS r",
+        "MATCH (n:In) RETURN 5 IN max(n.i + 0) AS r",
+        "MATCH (n:In) RETURN 5 IN coalesce(max(n.i), 0) AS r",
+        "MATCH (n:In) WITH max(n.i) AS x RETURN 5 IN x AS r",
+        "MATCH (n:In) WITH n.i AS y RETURN 5 IN max(y) AS r",
+        "MATCH (n:In) CALL (n) { RETURN n.i AS x } RETURN 5 IN x AS r",
+        "MATCH (n:In) CALL { WITH n RETURN n.i AS x } RETURN 5 IN x AS r",
+        "MATCH (n:In) CALL (n) { WITH n.i AS y RETURN y AS x } RETURN 5 IN x AS r",
+        "MATCH (n:In) CALL (n) { RETURN n.i AS x } WITH x RETURN 5 IN x AS r",
+        "MATCH (n:In) CALL (n) { RETURN n.i AS x } RETURN 5 IN max(x) AS r",
+        "MATCH (n:In) CALL (n) { RETURN max(n.i) AS x } RETURN 5 IN x AS r",
+        "MATCH (n:In) CALL (n) { UNWIND [n.i] AS x RETURN x } RETURN 5 IN x AS r",
+        "MATCH (n:In) CALL (n) { RETURN collect(n.i) AS c } UNWIND c AS x RETURN 5 IN x AS r",
+        "MATCH (n:In) CALL () { MATCH (m:In) RETURN m.i AS x } RETURN 5 IN x AS r",
+        "MATCH (n:In) CALL (n) { RETURN n.i AS x UNION RETURN 5 AS x } RETURN 5 IN x AS r",
+        "MATCH (n:In) WITH n.i AS y CALL (y) { RETURN y AS x } RETURN 5 IN x AS r",
+        "MATCH (n:In) WITH n.i AS y CALL (y) { CALL (y) { RETURN y AS z } RETURN z AS x } RETURN 5 IN x AS r",
+        "MATCH (n:In) WITH n.i AS y CALL { WITH y RETURN y AS x } RETURN 5 IN x AS r" })
+      assertThat(flags(query, Map.of())).as(query).containsExactly(true);
+
+    // the body of EXISTS / COUNT / COLLECT reads the variable of the outside
+    assertThat(flags("MATCH (n:In) WITH n.i AS x RETURN EXISTS { MATCH (m:In) WHERE 5 IN x } AS r", Map.of())).containsExactly(true);
+    assertThat(flags("MATCH (n:In) WITH n.i AS x WHERE EXISTS { MATCH (m:In) WHERE 5 IN x } RETURN true AS r", Map.of()))
+        .containsExactly(true);
+    try (final ResultSet rs = database.query("opencypher", "MATCH (n:In) WITH n.i AS x RETURN COUNT { MATCH (m:In) WHERE 5 IN x } AS c, "
+        + "COLLECT { MATCH (m:In) WHERE 5 IN x RETURN m.i } AS l")) {
+      final Result row = rs.next();
+      assertThat(((Number) row.getProperty("c")).longValue()).isEqualTo(1L);
+      assertThat((List<Object>) row.getProperty("l")).containsExactly(5);
+    }
+  }
+
+  /** What Neo4j types before the run and is no list stays refused, through an aggregate and a CALL { } body too (issue #15406). */
+  @Test
+  void aValueTypedBeforeTheRunIsStillRefusedThroughAnAggregateOrACallBody() {
+    database.getSchema().createVertexType("In");
+    database.transaction(() -> database.command("opencypher", "CREATE (:In {i: 5})").close());
+
+    for (final String query : new String[] {
+        "MATCH (n:In) RETURN 5 IN 5 AS r",
+        "MATCH (n:In) RETURN 5 IN max(5) AS r",
+        "MATCH (n:In) RETURN 5 IN count(n) AS r",
+        "MATCH (n:In) RETURN 5 IN sum(n.i) AS r",
+        "MATCH (n:In) RETURN 5 IN avg(n.i) AS r",
+        "MATCH (n:In) RETURN 5 IN max(toInteger(n.i)) AS r",
+        "MATCH (n:In) WITH max(5) AS x RETURN 5 IN x AS r",
+        "MATCH (n:In) CALL (n) { RETURN 5 AS x } RETURN 5 IN x AS r",
+        "MATCH (n:In) CALL (n) { RETURN 5 AS x UNION RETURN 6 AS x } RETURN 5 IN x AS r",
+        "MATCH (n:In) CALL (n) { RETURN toInteger(n.i) AS x } RETURN 5 IN x AS r",
+        // the body does not import y, so its own y is not the stored value of the outside
+        "MATCH (n:In) WITH n.i AS y CALL () { UNWIND [5] AS y RETURN y AS x } RETURN 5 IN x AS r",
+        // a name the body returns is what the body bound to it
+        "MATCH (n:In) WITH n.i AS y CALL (y) { RETURN 5 AS x } RETURN 5 IN x AS r" })
+      assertThatThrownBy(() -> flags(query, Map.of())).as(query).hasStackTraceContaining("IN requires a list");
   }
 
   private List<Boolean> commandFlags(final String query) {

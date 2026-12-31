@@ -25,7 +25,7 @@ import com.arcadedb.exception.DatabaseOperationInProgressException;
 /**
  * The admission policy for whole-database maintenance operations, as the engine sees it: one slot per database,
  * held for the duration of a backup, a restore, an import or an export, and handed to at most one operation of each
- * kind except {@link Operation#EXPORT}, which does not exclude itself.
+ * kind except {@link Operation#EXPORT} and {@link Operation#OPEN}, which do not exclude themselves.
  * <p>
  * The policy itself is the server's - {@code com.arcadedb.server.backup.BackupCoordinator} is the only
  * implementation, one instance per {@code ArcadeDBServer} - and the server binds it to every database it opens
@@ -62,7 +62,7 @@ public interface MaintenanceCoordinator {
    * and is excluded by everything, because each destroys the database directory every other operation is reading
    * or writing - a restore by replacing it, a drop by deleting it outright with no replacement (issue #7641). Apart
    * from those two, the only refusal left is an operation of the same kind as one already running, and
-   * {@link #EXPORT} is the one kind exempt from even that.
+   * {@link #EXPORT} and {@link #OPEN} are the kinds exempt from even that.
    * <p>
    * A {@link #BACKUP} excludes another backup because two full backups of one database read and compress the same
    * data twice for one usable archive, and both resolve their default name from a timestamp (issue #6753). An
@@ -92,7 +92,14 @@ public interface MaintenanceCoordinator {
      * backup or an export loses the database it was streaming, half way into its archive. Enrolled with the same
      * conflict rule as {@link #DROP} (issue #7469, the residue left over when create and drop were enrolled).
      */
-    CLOSE("close", "a close");
+    CLOSE("close", "a close"),
+    /**
+     * {@code open database} of a database that is not open. It takes nothing away from anybody, so it runs beside every
+     * operation that works through the instance and beside a second open: whichever comes second finds the database open. It
+     * is enrolled to be kept apart from the kinds that do take the database away, a {@link #CLOSE} still unwinding above all,
+     * whose files cannot be opened a second time (issue #15060).
+     */
+    OPEN("open", "an open");
 
     private final String verb;
     private final String phrase;
@@ -123,14 +130,16 @@ public interface MaintenanceCoordinator {
      * same database.
      * <p>
      * The relation is symmetric, which is what lets a caller ask it in whichever direction it holds the two
-     * operations, and it is NOT reflexive: {@code EXPORT.conflictsWith(EXPORT)} is false.
+     * operations, and it is NOT reflexive: {@code EXPORT.conflictsWith(EXPORT)} and {@code OPEN.conflictsWith(OPEN)}
+     * are false.
      */
     public boolean conflictsWith(final Operation other) {
       if (excludesEverything(this) || excludesEverything(other))
         return true;
       // EVERY OTHER KIND EXCLUDES A SECOND OF ITS OWN - EXCEPT AN EXPORT, WHOSE TARGET THE STATEMENT NAMES, SO TWO
-      // OF THEM ARE TWO DIFFERENT ARCHIVES RATHER THAN TWO WRITERS OF ONE (issue #7450)
-      return this == other && this != EXPORT;
+      // OF THEM ARE TWO DIFFERENT ARCHIVES RATHER THAN TWO WRITERS OF ONE (issue #7450), AND AN OPEN,
+      // WHICH LEAVES A SECOND ONE NOTHING TO DO (issue #15060)
+      return this == other && this != EXPORT && this != OPEN;
     }
 
     /**
@@ -155,8 +164,8 @@ public interface MaintenanceCoordinator {
   /**
    * Reserves {@code databaseName} for {@code operation}.
    * <p>
-   * A kind that does not exclude itself - {@link Operation#EXPORT} - may hold several reservations of one database
-   * at once, and each is released by its own {@link #end(String, Operation)}. Reservations are not reentrant: a
+   * A kind that does not exclude itself - {@link Operation#EXPORT}, {@link Operation#OPEN} - may hold several reservations
+   * of one database at once, and each is released by its own {@link #end(String, Operation)}. Reservations are not reentrant: a
    * caller that already holds a conflicting one on this database would refuse itself.
    *
    * @return {@code null} when the reservation was taken - the caller must then release it with

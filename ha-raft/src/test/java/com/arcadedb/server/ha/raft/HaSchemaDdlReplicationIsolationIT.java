@@ -262,18 +262,6 @@ class HaSchemaDdlReplicationIsolationIT extends BaseRaftHATest {
     return null;
   }
 
-  /** Whether the entry {@code appended} at its index and term is no longer what {@code server}'s log holds there. */
-  private static boolean isTruncated(final RaftHAServer server, final LogEntryProto appended) {
-    try {
-      final LogEntryProto current = server.getRaftDivision().getRaftLog().get(appended.getIndex());
-      return current != null && current.getTerm() != appended.getTerm();
-    } catch (final Exception e) {
-      LogManager.instance().log(HaSchemaDdlReplicationIsolationIT.class, Level.FINE,
-          "TEST: cannot read Raft log entry %d: %s", appended.getIndex(), e.getMessage());
-      return false;
-    }
-  }
-
   private int configuredValue(final int serverIndex, final GlobalConfiguration setting) {
     return ((DatabaseInternal) getServerDatabase(serverIndex, getDatabaseName())).getConfiguration()
         .getValueAsInteger(setting);

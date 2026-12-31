@@ -85,6 +85,7 @@ class ForwarderClientLifecycleTest {
 
       final ArcadeDBServer server = new ArcadeDBServer(config);
       final LeaderCommandForwarder forwarder;
+      final HttpClient directClient;
       try {
         server.start();
         forwarder = server.getHttpServer().getLeaderCommandForwarder();
@@ -95,6 +96,9 @@ class ForwarderClientLifecycleTest {
         assertThat(forwarder.transport().client().isTerminated())
             .as("the client is live while the server is up")
             .isFalse();
+        directClient = forwarder.transport().directClient();
+        assertThat(directClient.connectTimeout()).as("the client without a proxy is bounded too").isPresent();
+        assertThat(directClient.isTerminated()).isFalse();
       } finally {
         server.stop();
       }
@@ -102,6 +106,7 @@ class ForwarderClientLifecycleTest {
       assertThat(forwarder.transport().client().isTerminated())
           .as("stopping the server releases the forwarder's HTTP client")
           .isTrue();
+      assertThat(directClient.isTerminated()).as("and the one without a proxy").isTrue();
 
       FileUtils.deleteRecursively(new File(DATABASE_DIRECTORY));
     }

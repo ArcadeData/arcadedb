@@ -72,7 +72,7 @@ class LSMVectorIndexCloseBeforeBuildSubmitTest {
   void aCloseBeforeTheFirstSubmitIsACancellationNotABuildFailure() {
     withIndex(index -> {
       final List<String> lines = new CopyOnWriteArrayList<>();
-      index.setAfterBuildPoolTakenForTest(index::releaseBackgroundResources);
+      index.graphBuilder().setAfterBuildPoolTakenForTest(index::releaseBackgroundResources);
       final Logger original = LogManager.instance().getLogger();
       LogManager.instance().setLogger(new CapturingLogger(lines, original));
       try {
@@ -82,7 +82,7 @@ class LSMVectorIndexCloseBeforeBuildSubmitTest {
             .hasCauseInstanceOf(RejectedExecutionException.class);
       } finally {
         LogManager.instance().setLogger(original);
-        index.setAfterBuildPoolTakenForTest(null);
+        index.graphBuilder().setAfterBuildPoolTakenForTest(null);
       }
 
       assertThat(index.isValid()).isFalse();
@@ -97,7 +97,7 @@ class LSMVectorIndexCloseBeforeBuildSubmitTest {
     withIndex(index -> {
       final List<String> lines = new CopyOnWriteArrayList<>();
       // Shut the pool down without closing the index: nothing invalidated it, so the refusal is not a close
-      index.setAfterBuildPoolTakenForTest(() -> index.getGraphBuildPoolForTest().shutdownNow());
+      index.graphBuilder().setAfterBuildPoolTakenForTest(() -> index.graphBuilder().getGraphBuildPoolForTest().shutdownNow());
       final Logger original = LogManager.instance().getLogger();
       LogManager.instance().setLogger(new CapturingLogger(lines, original));
       try {
@@ -105,7 +105,7 @@ class LSMVectorIndexCloseBeforeBuildSubmitTest {
             .hasRootCauseInstanceOf(RejectedExecutionException.class);
       } finally {
         LogManager.instance().setLogger(original);
-        index.setAfterBuildPoolTakenForTest(null);
+        index.graphBuilder().setAfterBuildPoolTakenForTest(null);
       }
 
       assertThat(index.isValid()).isTrue();

@@ -168,7 +168,7 @@ grep -q '42' <<<"$OUT" || {
 # cannot do for classes outside its reachability metadata, so they all failed there and passed on the JVM (#9495).
 sql_expect() {
   local label="$1" expected="$2" command="$3" out
-  out="$(req -X POST "http://$HOST:$HTTP/api/v1/command/$DB" -d "{\"language\":\"sql\",\"command\":\"$command\"}")" || true
+  out="$(req -X POST "http://$HOST:$HTTP/api/v1/command/$DB" -d @- <<<"{\"language\":\"sql\",\"command\":\"$command\"}")" || true
   grep -q "$expected" <<<"$out" || {
     echo "[exercise] FAIL: SQL $label, got $out"
     exit 1
@@ -201,6 +201,36 @@ sql_expect "CREATE PROPERTY" 'location' "CREATE PROPERTY SmokePlace.location STR
 sql_expect "GEOSPATIAL index" 'SmokePlace' "CREATE INDEX ON SmokePlace (location) GEOSPATIAL"
 sql_expect "GEOSPATIAL insert" 'Rome' "INSERT INTO SmokePlace SET name = 'Rome', location = 'POINT (12.4964 41.9028)'"
 sql_expect "GEOSPATIAL query" 'Rome' "SELECT name FROM SmokePlace WHERE geo.within(location, geo.geomFromText('POLYGON ((12 41, 13 41, 13 42, 12 42, 12 41))')) = true"
+# The distances of a native image are C, linked into it by VectorKernelsFeature. 40 dimensions are one full step of its loop and a rest of 8.
+# Of the six vectors, every similarity finds another one, and a sum without the loop or without the rest finds a wrong one.
+echo "[exercise] vector search"
+fill() { printf "$1,%.0s" $(seq 1 36); }
+ones="$(fill 1)" threes="$(fill 3)" quarters="$(fill 0.25)"
+for expected in COSINE:short EUCLIDEAN:near DOT_PRODUCT:long; do
+  similarity="${expected%:*}" found="${expected#*:}" type="SmokeVec_${expected%:*}"
+  sql_expect "CREATE TYPE" "$type" "CREATE DOCUMENT TYPE $type"
+  sql_expect "CREATE PROPERTY" 'v' "CREATE PROPERTY $type.v ARRAY_OF_FLOATS"
+  sql_expect "vector index" "$type" "CREATE INDEX ON $type (v) LSM_VECTOR METADATA {dimensions: 40, similarity: '$similarity'}"
+  sql_expect "vector insert" 'near-left' "INSERT INTO $type SET name = 'near-left', v = [5,0,${ones}0,5]"
+  sql_expect "vector insert" 'near-right' "INSERT INTO $type SET name = 'near-right', v = [0,5,${ones}5,0]"
+  sql_expect "vector insert" 'long-left' "INSERT INTO $type SET name = 'long-left', v = [5,0,${threes}0,20]"
+  sql_expect "vector insert" 'long-right' "INSERT INTO $type SET name = 'long-right', v = [0,20,${threes}5,0]"
+  sql_expect "vector insert" 'short-left' "INSERT INTO $type SET name = 'short-left', v = [1,0,${quarters}0,0.25]"
+  sql_expect "vector insert" 'short-right' "INSERT INTO $type SET name = 'short-right', v = [0,0.25,${quarters}1,0]"
+  sql_expect "$similarity search" "$found-left" "SELECT name FROM (SELECT expand(vector.neighbors('$type[v]', [4,0,${ones}1,0], 1)))"
+  sql_expect "$similarity search" "$found-right" "SELECT name FROM (SELECT expand(vector.neighbors('$type[v]', [1,0,${ones}4,0], 1)))"
+done
+# Every length up to two full steps of the loop and a rest. The SQL dot product is C from 4,096 numbers on, and from 8,193 on a distance takes
+# more than one call. With n ones as a and [0, 1, 1, ..., 100] as b, a is sqrt(n) long, the dot product is n + 98, and the cosine is
+# (n + 98) / sqrt(n * (n + 9998)): whole numbers a float adds without rounding, and a last part that is left out changes all three.
+for n in $(seq 2 66) 4097 4111 4127 8193 8200; do
+  ones="$(printf ',1%.0s' $(seq 2 "$n"))"
+  a="[1$ones]" b="[0${ones%1}100]" zero="[0${ones//1/0}]"
+  read -r length cosine < <(LC_ALL=C awk "BEGIN { printf \"%.9f %.9f\\n\", sqrt($n), ($n + 98) / sqrt($n * ($n + 9998)) }")
+  sql_expect "distances of $n numbers" 'all right' "SELECT 'all right' AS answer FROM (SELECT 1) \
+WHERE abs(vector.l2Distance($a, $zero) - $length) < 0.001 AND abs(vector.cosineSimilarity($a, $b) - $cosine) < 0.00001 \
+AND abs(vector.dotProduct($a, $b) - ($n + 98)) < 0.001"
+done
 
 echo "[exercise] Cypher round-trip"
 OUT="$(req -X POST "http://$HOST:$HTTP/api/v1/command/$DB" \

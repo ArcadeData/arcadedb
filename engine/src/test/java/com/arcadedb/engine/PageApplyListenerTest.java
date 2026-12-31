@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -193,6 +194,51 @@ class PageApplyListenerTest extends TestHelper {
     }
     assertThat(postings).as("the sparse index has a posting log").isNotEqualTo(Integer.MIN_VALUE);
     assertThat(vectors).isGreaterThan(postings);
+  }
+
+  /** The applied image is final, so the read cache shares its array: a copy of the whole page per page of every replicated entry otherwise. */
+  @Test
+  void readersShareTheAppliedImageInsteadOfACopy() throws Exception {
+    final MutablePage[] applied = new MutablePage[1];
+    final RecordedComponent file = component("a", new PageApplyListener() {
+      @Override
+      public void pageApplied(final MutablePage page, final boolean sameVersion) {
+        applied[0] = page;
+      }
+    }, false);
+
+    apply(page(file, 0, 1));
+
+    final ImmutablePage read = ((DatabaseInternal) database).getPageManager().getImmutablePage(applied[0].getPageId(), PAGE_SIZE, false, true);
+    assertThat(read.getContent().array()).isSameAs(applied[0].getContent().array());
+    assertThatThrownBy(() -> applied[0].writeByte(0, (byte) 1)).as("a shared image cannot be written any more")
+        .isInstanceOf(IllegalStateException.class);
+
+    // The next entry on the page works on its own copy: a reader that holds the former image keeps it
+    final byte[] former = read.getContent().array().clone();
+    final WALFile.WALPage next = page(file, 0, 2);
+    next.currentContent = new Binary(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 });
+    apply(next);
+    assertThat(read.getContent().array()).isEqualTo(former);
+  }
+
+  /** The delta of a replicated page is a view of the entry it came with, not an array of its own. */
+  @Test
+  void aDeltaThatIsAViewOfALargerArrayWritesOnlyItsOwnBytes() throws Exception {
+    final RecordedComponent file = component("a", null, false);
+    final byte[] entry = new byte[2 * PAGE_SIZE];
+    for (int i = 0; i < entry.length; i++)
+      entry[i] = (byte) (i % 100 + 1);
+
+    final WALFile.WALPage page = page(file, 0, 1);
+    page.currentContent = new Binary(ByteBuffer.wrap(entry).slice(50, 8));
+    apply(page);
+
+    final ImmutablePage read = ((DatabaseInternal) database).getPageManager()
+        .getImmutablePage(new PageId(database, file.getFileId(), 0), PAGE_SIZE, false, true);
+    final byte[] written = new byte[10];
+    read.readByteArray(0, written);
+    assertThat(written).containsExactly(51, 52, 53, 54, 55, 56, 57, 58, 0, 0);
   }
 
   private RecordedComponent component(final String name, final PageApplyListener listener, final boolean announces) throws IOException {

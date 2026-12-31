@@ -108,11 +108,18 @@ public class BackupSettings {
     }
 
     // THE NAME FullBackupFormat PUBLISHES UNDER: java.io.File DROPS A TRAILING SEPARATOR, SO "weekly.partial/" BECOMES "weekly.partial"
-    if (file != null && new File(file.startsWith("file://") ? file.substring("file://".length()) : file).getName()
-        .endsWith(FullBackupFormat.PARTIAL_SUFFIX))
-      throw new IllegalArgumentException(
-          "Backup file name cannot end in '%s': that suffix marks an incomplete backup, which is deleted when stale".formatted(
-              FullBackupFormat.PARTIAL_SUFFIX));
+    if (file != null) {
+      final String name = new File(file.startsWith("file://") ? file.substring("file://".length()) : file).getName();
+      if (name.endsWith(FullBackupFormat.PARTIAL_SUFFIX))
+        throw new IllegalArgumentException(
+            "Backup file name cannot end in '%s': that suffix marks an incomplete backup, which is deleted when stale".formatted(
+                FullBackupFormat.PARTIAL_SUFFIX));
+      // THE BACKUP OF "x" WRITES "x.sha256": AN ARCHIVE OF THAT NAME WOULD BE REPLACED BY IT (ISSUE #15629)
+      if (name.endsWith(FullBackupFormat.DIGEST_SUFFIX))
+        throw new IllegalArgumentException(
+            "Backup file name cannot end in '%s': that suffix marks the file with the digest of a backup".formatted(
+                FullBackupFormat.DIGEST_SUFFIX));
+    }
 
     if (file == null)
       // ASSIGN DEFAULT FILENAME. THE SERVER REPEATS THIS "<db>-backup-<timestamp>.zip" CONVENTION IN BackupCoordinator -
