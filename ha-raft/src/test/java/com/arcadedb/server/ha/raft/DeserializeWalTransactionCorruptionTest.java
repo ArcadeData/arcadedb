@@ -18,10 +18,12 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.engine.WALFile;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -66,6 +68,23 @@ class DeserializeWalTransactionCorruptionTest {
     assertThatThrownBy(() -> CommittedEntryDecoding.deserializeWalTransaction(buf.array()))
         .isInstanceOf(ReplicationException.class)
         .hasMessageContaining("invalid page count");
+  }
+
+  @Test
+  void theDeltasAreViewsOfTheEntryAndNotCopies() {
+    final ByteBuffer buf = ByteBuffer.allocate(2 * Long.BYTES + 2 * Integer.BYTES + 2 * (6 * Integer.BYTES + 3));
+    buf.putLong(1L).putLong(0L).putInt(2).putInt(0);
+    buf.putInt(7).putInt(0).putInt(100).putInt(102).putInt(1).putInt(0).put(new byte[] { 1, 2, 3 });
+    buf.putInt(7).putInt(1).putInt(200).putInt(202).putInt(1).putInt(0).put(new byte[] { 4, 5, 6 });
+
+    final WALFile.WALTransaction tx = CommittedEntryDecoding.deserializeWalTransaction(buf.array());
+
+    assertThat(tx.pages).hasSize(2);
+    assertThat(tx.pages[0].currentContent.toByteArray()).containsExactly(1, 2, 3);
+    assertThat(tx.pages[1].currentContent.toByteArray()).containsExactly(4, 5, 6);
+    assertThat(tx.pages[1].pageNumber).isEqualTo(1);
+    for (final WALFile.WALPage page : tx.pages)
+      assertThat(page.currentContent.getContent()).isSameAs(buf.array());
   }
 
   /**

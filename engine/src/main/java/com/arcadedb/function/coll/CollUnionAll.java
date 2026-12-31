@@ -19,6 +19,7 @@
 package com.arcadedb.function.coll;
 
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -52,6 +53,9 @@ public class CollUnionAll extends AbstractCollFunction {
     checkArity(args);
     final List<Object> list1 = asList(args[0]);
     final List<Object> list2 = asList(args[1]);
+
+    ExpressionHeapLimit.checkElements(context, getName() + "()",
+        (list1 == null ? 0L : list1.size()) + (list2 == null ? 0L : list2.size()));
 
     final List<Object> result = new ArrayList<>();
     if (list1 != null)

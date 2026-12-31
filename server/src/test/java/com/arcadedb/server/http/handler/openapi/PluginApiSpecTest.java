@@ -200,6 +200,20 @@ class PluginApiSpecTest {
     assertThat(schema.getRequired()).contains("bootstrapDeciding", "securityConvergence");
   }
 
+  /**
+   * Issue #15679: GetClusterHandler writes the replication round-trip times as doubles (ReplicationLatency carries
+   * {@code double meanMs, double p99Ms}), so the contract must declare them as numbers. Declared as integers, every
+   * generated client failed to decode a leader answer carrying a fractional sample such as {@code 1.73}.
+   */
+  @Test
+  void clusterStatusPeerReplicationRttIsANumber() {
+    final Schema<?> schema = openAPI.getComponents().getSchemas().get("ClusterStatus");
+    final Map<String, Schema> peerProperties = schema.getProperties().get("peers").getItems().getProperties();
+
+    assertThat(peerProperties.get("replicationRttMs").getType()).isEqualTo("number");
+    assertThat(peerProperties.get("replicationRttP99Ms").getType()).isEqualTo("number");
+  }
+
   @Test
   void clusterStatusPeerFieldsDocumentAbsenceForLeaderAndBeforeHealthSample() {
     // Correction (round 2): GetClusterHandler only writes matchIndex, nextIndex, replicationLag,
@@ -317,6 +331,14 @@ class PluginApiSpecTest {
     assertThat(post.getOperationId()).isEqualTo("transferClusterLeadership");
     assertThat(openAPI.getComponents().getSchemas().get("ClusterActionResponse")
         .getProperties().keySet()).contains("result", "leaderId");
+  }
+
+  @Test
+  void transferLeaderDeclaresTheRefusalOfATargetTheLeaderDoesNotReach() {
+    // Issue #15637: a named target the leader has no recent contact with is refused 503 with nothing sent.
+    final Operation post = openAPI.getPaths().get("/api/v1/cluster/leader").getPost();
+    assertThat(post.getResponses().keySet()).contains("409", "503");
+    assertThat(post.getDescription()).contains("503");
   }
 
   @Test

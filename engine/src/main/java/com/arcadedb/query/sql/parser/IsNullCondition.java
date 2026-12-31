@@ -53,6 +53,12 @@ public class IsNullCondition extends BooleanExpression {
     this.expression = expression;
   }
 
+  /** A null or definedness test of a {@link Expression#isPlainMemberRead() plain member read} (issue #13962). */
+  @Override
+  public boolean isCheapAndInfallible() {
+    return expression != null && expression.isPlainMemberRead();
+  }
+
   public void toString(final Map<String, Object> params, final StringBuilder builder) {
     expression.toString(params, builder);
     builder.append(" is null");
@@ -69,7 +75,9 @@ public class IsNullCondition extends BooleanExpression {
   public boolean isIndexAware(IndexSearchInfo info) {
     if (expression.isBaseIdentifier()) {
       if (info.getField().equals(expression.getDefaultAlias().getStringValue())) {
-        return info.isSupportNull();
+        // A BY ITEM / BY KEY / BY VALUE index holds an entry per element and none for a null or missing collection, so its
+        // null key does not name the records whose collection is null (issue #15025)
+        return info.isSupportNull() && !info.isIndexByItem() && !info.isIndexByKey() && !info.isIndexByValue();
       }
     }
     return false;

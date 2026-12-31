@@ -21,6 +21,7 @@ package com.arcadedb.index.vector;
 import com.arcadedb.utility.VectorApiSupport;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
@@ -255,7 +256,7 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
    * {@link FlatVectorCache}, with no vector materialized; one that is not is read as {@link #getVector} reads it, cached, and
    * scored by the same kernel, so the walk ranks every node on the same numbers wherever its vector came from.
    */
-  float similarity(final int ordinal, final VectorFloat<?> query, final VectorSimilarityFunction function) {
+  float similarity(final int ordinal, final FlatVectorCache.Query query, final VectorSimilarityFunction function) {
     if (ordinal < 0 || ordinalToVectorId == null || ordinal >= ordinalToVectorId.length)
       return Float.NaN;
 
@@ -268,7 +269,7 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
     }
 
     final VectorFloat<?> vector = getVector(ordinal);
-    return vector == deletedSentinelVector ? Float.NaN : function.compare(query, vector);
+    return vector == deletedSentinelVector ? Float.NaN : FlatVectorCache.similarity(function, query, vector);
   }
 
   /**
@@ -433,7 +434,7 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
         }
       }
 
-      final Record record = database.lookupByRID(rid, false);
+      final Record record = graphBuilding ? IndexMaintenanceReads.lookupByRID(database, rid) : database.lookupByRID(rid, false);
 
       final Document doc = (Document) record;
       final Object vectorObj = doc.get(vectorPropertyName);

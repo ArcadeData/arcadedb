@@ -23,6 +23,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -1174,7 +1175,7 @@ class OpenCypherTemporalFunctionsComprehensiveTest {
 
   @Test
   void dateComponentsFromCurrentDate() {
-    final LocalDate today = LocalDate.now();
+    final LocalDate today = LocalDate.now(ZoneOffset.UTC);
     final ResultSet result = database.command("opencypher", "RETURN date().year AS y, date().month AS m, date().day AS d");
     assertThat(result.hasNext()).isTrue();
     final var row = result.next();
@@ -1199,7 +1200,7 @@ class OpenCypherTemporalFunctionsComprehensiveTest {
 
   @Test
   void datetimeYearFromCurrentDatetime() {
-    final ZonedDateTime now = ZonedDateTime.now();
+    final ZonedDateTime now = ZonedDateTime.now(ZoneOffset.UTC);
     final ResultSet result = database.command("opencypher", "RETURN datetime().year AS y");
     assertThat(result.hasNext()).isTrue();
     assertThat(((Number) result.next().getProperty("y")).longValue()).isEqualTo((long) now.getYear());

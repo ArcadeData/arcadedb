@@ -755,4 +755,128 @@ class TimeSeriesAggregationPushDownTest extends TestHelper {
     assertThatThrownBy(() -> engine().aggregateMulti(Long.MIN_VALUE, Long.MAX_VALUE, List.of(MultiColumnAggregationRequest.count("c")), 0, 0,
         null, filter, null, 0)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("zz");
   }
+
+  /*
+   * Regression for #12799: a method chained on {@code ts.timeBucket()} or on an aggregate is not a bare bucket or aggregate,
+   * so the TIMESERIES push-down must leave it to the generic path instead of dropping the method.
+   */
+  private void createSeriesX() {
+    database.command("sql", "CREATE TIMESERIES TYPE X TIMESTAMP ts TAGS (h STRING) FIELDS (v DOUBLE) SHARDS 1");
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO X SET ts = 36000000, h = 'a', v = 1.0");
+      database.command("sql", "INSERT INTO X SET ts = 122400000, h = 'a', v = 2.0");
+      database.command("sql", "INSERT INTO X SET ts = 39600000, h = 'a', v = 3.0");
+    });
+  }
+
+  // Regression: #12799
+  @Test
+  void formatOnBucketGroupsByTheFormattedValue() {
+    createSeriesX();
+    final String sql = "SELECT ts.timeBucket('1h', ts).format('HH') AS hod, count(*) AS c FROM X GROUP BY hod";
+    final Map<String, Long> counts = new TreeMap<>();
+    for (final Result r : query(sql))
+      counts.put(r.getProperty("hod"), ((Number) r.getProperty("c")).longValue());
+    assertThat(counts).isEqualTo(Map.of("10", 2L, "11", 1L));
+    assertThat(planModifier(sql)).doesNotContain("AGGREGATE FROM TIMESERIES");
+  }
+
+  // Regression: #12799
+  @Test
+  void asLongOnBucketAnswersEpochMillis() {
+    createSeriesX();
+    final List<Long> buckets = new ArrayList<>();
+    for (final Result r : query("SELECT ts.timeBucket('1h', ts).asLong() AS b, count(*) AS c FROM X GROUP BY b"))
+      buckets.add(r.getProperty("b"));
+    assertThat(buckets).containsExactlyInAnyOrder(36000000L, 39600000L, 122400000L);
+  }
+
+  // Regression: #12799
+  @Test
+  void asStringOnAggregateAnswersAString() {
+    createSeriesX();
+    final List<Result> rows = query("SELECT ts.timeBucket('1h', ts) AS b, max(v).asString() AS m FROM X GROUP BY b");
+    assertThat(rows).hasSize(3);
+    for (final Result r : rows)
+      assertThat((Object) r.getProperty("m")).isInstanceOf(String.class);
+  }
+
+  // Regression: #12799
+  @Test
+  void asStringOnLastPointAnswersAString() {
+    createSeriesX();
+    final String sql = "SELECT ts.last(v, ts).asString() AS l FROM X";
+    final List<Result> rows = query(sql);
+    assertThat(rows).hasSize(1);
+    assertThat((Object) rows.get(0).getProperty("l")).isEqualTo("2.0");
+    // The method reshapes the aggregated value only: the newest row alone still answers, so the fetch stays newest-first
+    // and stops at one row instead of reading the whole series
+    assertThat(planModifier(sql)).contains("FETCH FROM TIMESERIES DESC X").contains("TOP 1");
+  }
+
+  // Regression: #12799
+  @Test
+  void chainedMethodsOnLastPointKeepTheOneRowRead() {
+    createSeriesX();
+    final String sql = "SELECT ts.last(v, ts).asString().substring(0, 1) AS l FROM X";
+    final List<Result> rows = query(sql);
+    assertThat(rows).hasSize(1);
+    assertThat((Object) rows.get(0).getProperty("l")).isEqualTo("2");
+    assertThat(planModifier(sql)).contains("FETCH FROM TIMESERIES DESC X").contains("TOP 1");
+  }
+
+  // Regression: #12799
+  @Test
+  void aggregateInsideTheLastPointModifierReadsEveryRow() {
+    createSeriesX();
+    // An aggregate in the method argument is about the whole input, so nothing proves the newest row alone answers it
+    assertThat(planModifier("SELECT ts.last(v, ts).append(count(*)) AS l FROM X")).doesNotContain("TOP 1");
+  }
+
+  // Regression: #12799
+  @Test
+  void indexOrFieldModifierOnBucketOrAggregateAnswersAsTheParenthesisedSpelling() {
+    createSeriesX();
+    final String[][] spellings = {
+        { "SELECT ts.timeBucket('1h', ts) AS b, max(v)[0] AS m FROM X GROUP BY b",
+            "SELECT ts.timeBucket('1h', ts) AS b, (max(v))[0] AS m FROM X GROUP BY b" },
+        { "SELECT ts.timeBucket('1h', ts).time AS b, count(*) AS c FROM X GROUP BY b",
+            "SELECT (ts.timeBucket('1h', ts)).time AS b, count(*) AS c FROM X GROUP BY b" } };
+    for (final String[] pair : spellings) {
+      assertThat(planModifier(pair[0])).doesNotContain("AGGREGATE FROM TIMESERIES");
+      assertThat(rowsAsStrings(pair[0])).isEqualTo(rowsAsStrings(pair[1]));
+    }
+  }
+
+  // Regression: #12799
+  @Test
+  void bareBucketAndAggregateStillPushDown() {
+    createSeriesX();
+    final String sql = "SELECT ts.timeBucket('1h', ts) AS b, max(v) AS m FROM X GROUP BY b";
+    assertThat(planModifier(sql)).contains("AGGREGATE FROM TIMESERIES");
+    assertThat(query(sql)).hasSize(3);
+  }
+
+  private List<Result> query(final String sql) {
+    final List<Result> rows = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", sql)) {
+      while (rs.hasNext())
+        rows.add(rs.next());
+    }
+    return rows;
+  }
+
+  private List<String> rowsAsStrings(final String sql) {
+    final List<String> rows = new ArrayList<>();
+    for (final Result r : query(sql))
+      rows.add(new TreeMap<>(r.toMap()).toString());
+    rows.sort(null);
+    return rows;
+  }
+
+  private String planModifier(final String sql) {
+    try (final ResultSet rs = database.query("sql", sql)) {
+      return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+    }
+  }
 }

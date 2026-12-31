@@ -340,4 +340,20 @@ class MaterializedViewTest extends TestHelper {
       assertThat(rs.stream().count()).isEqualTo(0);
     }
   }
+
+  @Test
+  void theCreatorIsAnOptionalFieldOfTheDefinition() {
+    final MaterializedViewImpl view = new MaterializedViewImpl(database, "V", "SELECT FROM S", "V", List.of("S"),
+        MaterializedViewRefreshMode.MANUAL, true, 0);
+    assertThat(view.toJSON().has("creator")).isFalse();
+    assertThat(MaterializedViewImpl.fromJSON(database, view.toJSON()).getCreator()).isNull();
+    view.setCreator("bob");
+    assertThat(MaterializedViewImpl.fromJSON(database, view.toJSON()).getCreator()).isEqualTo("bob");
+
+    final ContinuousAggregateImpl aggregate = new ContinuousAggregateImpl(database, "A", "SELECT FROM S", "A", "S", 1000, "hr", "ts");
+    assertThat(aggregate.toJSON().has("creator")).isFalse();
+    assertThat(ContinuousAggregateImpl.fromJSON(database, aggregate.toJSON()).getCreator()).isNull();
+    aggregate.setCreator("bob");
+    assertThat(ContinuousAggregateImpl.fromJSON(database, aggregate.toJSON()).getCreator()).isEqualTo("bob");
+  }
 }

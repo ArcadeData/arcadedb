@@ -25,8 +25,10 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -38,6 +40,7 @@ import java.util.zip.ZipOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /**
  * Regression tests for issue #4831: a snapshot download truncated at a ZIP-entry boundary
@@ -111,6 +114,26 @@ class SnapshotManifestVerificationTest {
 
     // The manifest is metadata: it must never be written into the staging directory.
     assertThat(Files.exists(dir.resolve(SnapshotManager.MANIFEST_ENTRY_NAME))).isFalse();
+  }
+
+  /** Issue #15541: configuration.json is private when it can hold a secret, and as readable as any new file otherwise. */
+  @Test
+  void theConfigurationFileIsSharedOnlyWhenItHoldsNoSecret(@TempDir final Path dir) throws Exception {
+    assumeThat(FileSystems.getDefault().supportedFileAttributeViews()).contains("posix");
+    final Map<String, byte[]> files = sampleFiles();
+
+    files.put("configuration.json", "{\"configuration\":{\"ssl.keyStorePassword\":\"s\"}}".getBytes(StandardCharsets.UTF_8));
+    final Path secret = Files.createDirectory(dir.resolve("secret"));
+    extract(buildSnapshotZip(files, true), secret, true);
+    assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(secret.resolve("configuration.json"))))
+        .isEqualTo("rw-------");
+
+    files.put("configuration.json", "{\"configuration\":{\"txRetries\":7}}".getBytes(StandardCharsets.UTF_8));
+    final Path harmless = Files.createDirectory(dir.resolve("harmless"));
+    extract(buildSnapshotZip(files, true), harmless, true);
+    assertThat(Files.getPosixFilePermissions(harmless.resolve("configuration.json")))
+        .isEqualTo(Files.getPosixFilePermissions(harmless.resolve("schema.json")));
+    assertThat(Files.readAllBytes(harmless.resolve("configuration.json"))).isEqualTo(files.get("configuration.json"));
   }
 
   // -- core regression: truncation at an entry boundary --

@@ -36,6 +36,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.executor.DistinctSemiJoin;
 import com.arcadedb.query.opencypher.parser.FunctionValidator;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -44,6 +45,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -1116,10 +1119,13 @@ class CypherQueryPlanningTest {
 
     private static final String BASE = "MATCH (h:Host) WITH h MATCH (h)-[:HAS]-(p:Port) RETURN DISTINCT h.name AS v";
 
-    @Test
-    void writeQueriesAreNotAffected() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+    void writeQueriesAreNotAffected(final String clauseBefore) {
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.transaction(() -> {
-        final String write = "MATCH (h:Host) WITH h MATCH (h)-[:HAS]-(p:Port) SET h.seen = true RETURN DISTINCT h.name AS v";
+        final String write = clauseBefore
+            + "MATCH (h:Host) WITH h MATCH (h)-[:HAS]-(p:Port) SET h.seen = true RETURN DISTINCT h.name AS v";
         assertThat(column(write, Map.of(), "v")).hasSize(
             sortedDistinct(column(BASE.replace("DISTINCT ", ""), Map.of(), "v")).size());
       });

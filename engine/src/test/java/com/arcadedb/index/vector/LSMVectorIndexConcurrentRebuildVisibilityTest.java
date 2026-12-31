@@ -161,17 +161,13 @@ class LSMVectorIndexConcurrentRebuildVisibilityTest extends TestHelper {
       final VectorLocationIndex locations = readField(index, "residentLocations");
       final int[] vectorIds = locations.getVectorIdsForRid(rid);
 
-      // DeltaVectorEntry is a private nested class, so its elements are inspected reflectively too.
-      final List<?> delta = readField(index, "deltaVectors");
+      final List<LSMVectorIndex.DeltaVectorEntry> delta = index.deltaBuffer().deltaEntries();
       boolean inDelta = false;
-      for (final Object entry : delta) {
-        final Field ridField = entry.getClass().getDeclaredField("rid");
-        ridField.setAccessible(true);
-        if (rid.equals(ridField.get(entry))) {
+      for (final LSMVectorIndex.DeltaVectorEntry entry : delta)
+        if (rid.equals(entry.rid)) {
           inDelta = true;
           break;
         }
-      }
 
       final int[] ordinalMap = readField(index, "ordinalToVectorId");
       int ordinal = -1;

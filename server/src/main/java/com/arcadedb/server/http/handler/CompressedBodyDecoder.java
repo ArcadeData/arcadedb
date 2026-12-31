@@ -21,6 +21,7 @@ package com.arcadedb.server.http.handler;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.server.http.RequestBodyTooLargeException;
+import com.arcadedb.server.http.RequestRefusedBeforeExecutionException;
 import org.xerial.snappy.Snappy;
 
 import java.io.ByteArrayInputStream;
@@ -92,13 +93,16 @@ public final class CompressedBodyDecoder {
    *
    * @throws RequestBodyTooLargeException when the body decodes past the budget
    * @throws IOException                  when the body is not valid gzip
+   * @throws RequestRefusedBeforeExecutionException when the decoded bytes are not valid text in {@code charset}
    */
   public static String gunzip(final byte[] compressed, final long maxSize, final Charset charset) throws IOException {
     try (final InputStream in = boundedGzipStream(compressed, maxSize)) {
       // readAllBytes and then one String: with compact strings an ASCII line-protocol body ends up in a byte[] of
       // the same size, so this is two copies of the decoded body. Reading through a Reader into a StringBuilder
       // would be three, because the intermediate char[] is two bytes per character.
-      return new String(in.readAllBytes(), charset);
+      // Decoded strictly: a decompressed body that is not valid text in the charset is refused rather than returned with
+      // U+FFFD in place of what the client wrote (issue #14602).
+      return AbstractServerHttpHandler.decodeRequestBody(in.readAllBytes(), charset);
     }
   }
 

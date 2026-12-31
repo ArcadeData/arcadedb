@@ -240,6 +240,9 @@ class GraphBatchRegressionTest {
       database.command("sql", "CREATE EDGE TYPE E BUCKETS 1");
       database.async().setParallelLevel(PARALLEL_LEVEL);
 
+      // One task per slot whatever the heap of the JVM: a small budget cuts the drain into more
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(0L);
+
       final int edgeCount = PARALLEL_LEVEL * GraphBatch.MIN_EDGES_PER_CONNECT_TASK * 2;
       final int[][] edges = new int[edgeCount][];
       final Random rnd = new Random(105470);
@@ -271,6 +274,7 @@ class GraphBatchRegressionTest {
         }).hasMessageContaining("simulated commit failure");
       } finally {
         batch.close();
+        GlobalConfiguration.QUERY_MAX_HEAP_RAM.reset();
       }
 
       assertThat(calls.get()).as("%d incoming tasks, one failed and was run again alone", PARALLEL_LEVEL)

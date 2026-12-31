@@ -92,6 +92,32 @@ public class GraphDatabaseChecker {
   private long             progressTotal;
   private int              lastReportedPct;
 
+  /** Null when the database has no links (#15819). */
+  private LinkedEdgesCheck linkedEdges;
+
+  /** Makes the scans collect the edges between this database and its linked ones, for {@link #finishLinkedEdges()}. */
+  public GraphDatabaseChecker collectLinkedEdges(final boolean fix, final Consumer<String> warnings) {
+    linkedEdges = new LinkedEdgesCheck(database, fix, warnings);
+    return this;
+  }
+
+  /** @param collector the checker that collects for all the scans of a run, null for none */
+  public GraphDatabaseChecker setLinkedEdgesCollector(final GraphDatabaseChecker collector) {
+    linkedEdges = collector != null ? collector.linkedEdges : null;
+    return this;
+  }
+
+  /**
+   * To be called on the collector once the scans, and their repairs, are over: compares the edges that did not match again, and repairs them.
+   *
+   * @return the counters for the result of the check
+   */
+  public Map<String, Long> finishLinkedEdges() {
+    linkedEdges.finish();
+    return Map.of("linkedEdgesChecked", linkedEdges.getChecked(), "linkedEdgesNotChecked", linkedEdges.getUnchecked(), "brokenLinkedEdges",
+        linkedEdges.getBroken(), "repairedLinkedEdges", linkedEdges.getRepaired());
+  }
+
   public GraphDatabaseChecker(DatabaseInternal database) {
     this.database = database;
     this.graphEngine = database.getGraphEngine();
@@ -823,6 +849,9 @@ public class GraphDatabaseChecker {
     if (report.salvagedLightEdges > 0)
       report.warn("carried over " + report.salvagedLightEdges + " lightweight edges from the edge lists that were rebuilt");
 
+    if (plan.carriedOverLinkedEdges > 0)
+      report.warn("carried over " + plan.carriedOverLinkedEdges + " edges stored in linked databases from the edge lists that were rebuilt");
+
     // #10406: THE LIGHTWEIGHT EDGES OF THE UNREADABLE PARTS, REBUILT FROM THEIR COPIES IN THE FAR ENDPOINTS' LISTS
     report.recoveredLightEdges = applyPendingLinks(plan.recoveredOutLinks, Vertex.DIRECTION.OUT, null, report)
         + applyPendingLinks(plan.recoveredInLinks, Vertex.DIRECTION.IN, null, report);
@@ -883,10 +912,9 @@ public class GraphDatabaseChecker {
    * two writes land on the same page - the merge would buy a map allocation and no page.
    */
   private void applyPendingChainResets(final RepairPlan plan, final CheckReport report) {
-    for (final RID rid : plan.reconnectOutEdges)
-      resetChain(rid, Vertex.DIRECTION.OUT, plan, report);
-    for (final RID rid : plan.reconnectInEdges)
-      resetChain(rid, Vertex.DIRECTION.IN, plan, report);
+    // A LIST THAT KEEPS ITS HEAD IS NOT REBUILT: WHAT IS STILL IN IT WOULD BE THERE TWICE
+    plan.reconnectOutEdges.removeIf(rid -> !resetChain(rid, Vertex.DIRECTION.OUT, plan, report));
+    plan.reconnectInEdges.removeIf(rid -> !resetChain(rid, Vertex.DIRECTION.IN, plan, report));
   }
 
   /**
@@ -1066,11 +1094,14 @@ public class GraphDatabaseChecker {
    * <p>
    * Asked of the bucket, as {@link GhostEdgeReporter#edgeRecordExists} does, and not of {@code Database.existsRecord}: the vertex
    * is never handed out, so the probe must not need a READ_RECORD grant that the check itself does not need, and a grant
-   * refusal must not read as a damaged list. A bucket that no longer exists answers "gone".
+   * refusal must not read as a damaged list. A bucket that no longer exists answers "gone". A vertex of a linked database (issue #15819)
+   * is asked of that database, and is not missing when it cannot be asked.
    */
   private boolean isLightEdgeEndpointMissing(final RID edgeRID, final RID endpoint) {
     if (edgeRID.getPosition() >= 0)
       return false;
+    if (RID.linkOf(endpoint.getBucketId()) > 0)
+      return linkedEdges != null && linkedEdges.isLightEdgeDestinationMissing(endpoint);
     final Bucket bucket = database.getSchema().getBucketByIdIfExists(endpoint.getBucketId());
     if (bucket == null)
       return true;
@@ -1199,6 +1230,11 @@ public class GraphDatabaseChecker {
               report.corrupt(edgeRID);
               removeEntry = true;
               ++report.invalidLinks;
+            } else if (RID.linkOf(edgeRID.getBucketId()) > 0) {
+              // #15819: AN EDGE OF A LINKED DATABASE
+              if (linkedEdges != null)
+                linkedEdges.pointer(edgeRID, vertexIdentity);
+              continue;
             } else if (isStaleLightweightEntry(edgeRID)) {
               reportStaleLightweightEntry(report, edgeRID, vertexIdentity);
               removeEntry = true;
@@ -1444,6 +1480,9 @@ public class GraphDatabaseChecker {
               report.corrupt(edgeRID);
               removeEntry = true;
               ++report.invalidLinks;
+            } else if (RID.linkOf(edgeRID.getBucketId()) > 0) {
+              // #15819: AN EDGE OF A LINKED DATABASE. NONE STARTS FROM A VERTEX OF THIS ONE
+              continue;
             } else if (isStaleLightweightEntry(edgeRID)) {
               reportStaleLightweightEntry(report, edgeRID, vertexIdentity);
               removeEntry = true;
@@ -1487,7 +1526,7 @@ public class GraphDatabaseChecker {
                   report.corrupt(edgeRID);
                   removeEntry = true;
                   ++report.invalidLinks;
-                } else {
+                } else if (RID.linkOf(edge.getIn().getBucketId()) == 0) {
                   // #5777: the twin of the checkIncomingEdges arm, now the same code rather than a copy of it.
                   outVertex = loadEndpointVertex(edge, edgeRID, Vertex.DIRECTION.IN, report, missingReferences,
                       missingReferenceErrors);
@@ -1639,28 +1678,77 @@ public class GraphDatabaseChecker {
    * Takes a RID and re-loads: since #6136 this only ever runs AFTER the scan that decided on it, so there is no
    * live vertex object to hand it. Loaded with content - {@code modify()} copies whatever the immutable holds, so
    * a lazily-loaded one would save the properties away.
+   *
+   * @return false when the list was given back its head, because the entries nothing else in this database has could not be carried over.
+   *     When the head cannot be given back either the error is raised, and the pass rolls the batch back with the drop of the list
    */
-  private void resetChain(final RID vertexRID, final Vertex.DIRECTION direction, final RepairPlan plan,
+  private boolean resetChain(final RID vertexRID, final Vertex.DIRECTION direction, final RepairPlan plan,
       final CheckReport report) {
+    final boolean out = direction == Vertex.DIRECTION.OUT;
+    final PendingLinks lightLinks = new PendingLinks(database);
+    final PendingLinks linkedInLinks = new PendingLinks(database);
+    RID inHead = null;
+    boolean dropped = false;
     try {
       final Vertex vertex = database.lookupByRID(vertexRID, true).asVertex(true);
-      final boolean out = direction == Vertex.DIRECTION.OUT;
-      if (!(out ? plan.foreignOutLists : plan.foreignInLists).contains(vertexRID))
-        salvageLightEdges((VertexInternal) vertex, direction, out ? plan.salvagedOutLinks : plan.salvagedInLinks, report);
+      final boolean readInFull = !(out ? plan.foreignOutLists : plan.foreignInLists).contains(vertexRID)
+          && salvageLightEdges((VertexInternal) vertex, direction, lightLinks, linkedInLinks, report);
+      if (!out && !readInFull && linkedEdges != null)
+        linkedEdges.incomingListLost(vertexRID);
 
+      inHead = ((VertexInternal) vertex).getInEdgesHeadChunk();
       final MutableVertex mutable = vertex.modify();
       if (direction == Vertex.DIRECTION.OUT)
         mutable.setOutEdgesHeadChunk(null);
       else
         mutable.setInEdgesHeadChunk(null);
       mutable.save();
+      dropped = true;
     } catch (final RecordNotFoundException e) {
       // The vertex is gone - another arm of this same run deleted it - so there is no chain left to drop.
     } catch (final Exception e) {
       report.warn("vertex " + vertexRID + " " + direction + " edge list could not be dropped for rebuild (error: "
           + describe(e) + ")");
     }
+
+    boolean rebuild = true;
+    if (dropped) {
+      // #15819: IN THE BATCH THAT DROPS THE LIST. NOTHING ELSE IN THIS DATABASE HAS THEM, SO A CHECK STOPPED IN BETWEEN WOULD LOSE THEM
+      rebuild = carryOverLinkedEdges(vertexRID, inHead, linkedInLinks, plan, report);
+      if (rebuild) {
+        final PendingLinks salvaged = out ? plan.salvagedOutLinks : plan.salvagedInLinks;
+        for (int i = 0; i < lightLinks.size(); i++)
+          salvaged.add(lightLinks.vertex(i), lightLinks.edge(i), lightLinks.other(i));
+      }
+    }
     commitRepairBatchIfFull();
+    return rebuild;
+  }
+
+  /**
+   * Links the entries of {@code links} into the incoming list of the vertex, that was just emptied. When one cannot be, the list gets
+   * {@code head}, the one it had, back in the same batch: the next check finds it as this one did.
+   */
+  private boolean carryOverLinkedEdges(final RID vertexRID, final RID head, final PendingLinks links, final RepairPlan plan,
+      final CheckReport report) {
+    try {
+      long carried = 0;
+      for (int i = 0; i < links.size(); i++) {
+        if (report.corruptedRecords.contains(vertexRID))
+          break;
+        graphEngine.relinkEdgeListEntry(database.lookupByRID(vertexRID, true).asVertex(true), Vertex.DIRECTION.IN, links.edge(i), links.other(i));
+        ++carried;
+      }
+      plan.carriedOverLinkedEdges += carried;
+      return true;
+    } catch (final RuntimeException e) {
+      report.warn("vertex " + vertexRID + " IN edge list is not rebuilt: an edge stored in a linked database could not be carried over (error: "
+          + describe(e) + ")");
+      final MutableVertex mutable = database.lookupByRID(vertexRID, true).asVertex(true).modify();
+      mutable.setInEdgesHeadChunk(head);
+      mutable.save();
+      return false;
+    }
   }
 
   /**
@@ -1674,14 +1762,21 @@ public class GraphDatabaseChecker {
    * <p>
    * An entry whose lightweight type no longer exists is not carried over: it is the stale entry the walk would have
    * pruned anyway.
+   * <p>
+   * #15819: so are the entries of the incoming list whose edge is stored in a linked database, into {@code linkedTarget}: the rebuild scans
+   * the edge records of this database only.
+   *
+   * @return whether the list could be read in full
    */
-  private void salvageLightEdges(final VertexInternal vertex, final Vertex.DIRECTION direction, final PendingLinks target,
-      final CheckReport report) {
+  private boolean salvageLightEdges(final VertexInternal vertex, final Vertex.DIRECTION direction, final PendingLinks target,
+      final PendingLinks linkedTarget, final CheckReport report) {
     final RID vertexRID = vertex.getIdentity();
     final Schema schema = database.getSchema();
     // THE FIRST FAILURE IS KEPT FOR THE WARNING: IT NAMES THE CHUNK OR STRIPE THAT COULD NOT BE READ
     final Exception firstError = graphEngine.readEdgeListEntries(vertex, direction, (edgeRID, other) -> {
-      if (edgeRID != null && other != null && edgeRID.getPosition() < 0 && schema.getTypeByBucketId(edgeRID.getBucketId()) != null)
+      if (edgeRID != null && other != null && RID.linkOf(edgeRID.getBucketId()) > 0)
+        linkedTarget.add(vertexRID, edgeRID, other);
+      else if (edgeRID != null && other != null && edgeRID.getPosition() < 0 && schema.getTypeByBucketId(edgeRID.getBucketId()) != null)
         target.add(vertexRID, edgeRID, other);
     });
 
@@ -1692,6 +1787,7 @@ public class GraphDatabaseChecker {
           + describe(firstError) + "): a lightweight edge of a unidirectional type stored in its unreadable part has no record "
           + "nor any other copy to rebuild it from and is lost");
     }
+    return firstError == null;
   }
 
   /**
@@ -1921,8 +2017,13 @@ public class GraphDatabaseChecker {
             // #5777: BOTH endpoints go through the same arm, so the two sides cannot report the same finding
             // differently again. This one used to flag the missing IN vertex corrupted where the OUT arm below
             // flagged only the edge - see loadEndpointVertex for which of the two was right and why.
-            final VertexInternal inVertex = loadEndpointVertex(edge, edgeRID, Vertex.DIRECTION.IN, report,
-                missingReferences, missingReferenceErrors);
+            // A vertex of a linked database (issue #15819) is compared apart: that database may be unavailable, and a fix must not
+            // delete the edges into it for that
+            final boolean linkedDestination = RID.linkOf(edge.getIn().getBucketId()) > 0;
+            if (linkedDestination && linkedEdges != null)
+              linkedEdges.edge(edge);
+            final VertexInternal inVertex = linkedDestination ? null :
+                loadEndpointVertex(edge, edgeRID, Vertex.DIRECTION.IN, report, missingReferences, missingReferenceErrors);
 
             if (inVertex != null)
               try {
@@ -2162,7 +2263,7 @@ public class GraphDatabaseChecker {
    * How many orphan edge records one {@code FIX} run relinks (#10741): what a tenth of the heap holds at the 72 bytes a
    * bidirectional orphan takes in the plan, and never less than 100,000.
    */
-  private static long orphanRelinkBudget() {
+  static long orphanRelinkBudget() {
     final long forTesting = orphanRelinkBudgetForTesting;
     if (forTesting > 0)
       return forTesting;
@@ -2359,6 +2460,9 @@ public class GraphDatabaseChecker {
     final PendingLinks salvagedOutLinks;
     /** #10377: LIGHTWEIGHT edges read out of the IN lists about to be dropped. */
     final PendingLinks salvagedInLinks;
+    /** The entries of the dropped incoming lists whose edge is stored in a linked database (#15819) */
+    /** #15819: edges of linked databases carried over from a dropped list, written back as it is dropped. */
+    long               carriedOverLinkedEdges;
     /**
      * #10406: LIGHTWEIGHT edges of the dropped OUT lists that the readable part could not carry over, rebuilt from their
      * copies in the far endpoints' IN lists.

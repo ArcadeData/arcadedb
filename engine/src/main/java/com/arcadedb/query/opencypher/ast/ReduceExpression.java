@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.VariableOverlayResult;
@@ -81,6 +82,9 @@ public class ReduceExpression implements Expression {
       // A byte[] (BINARY) is deliberately excluded: it is one opaque value everywhere in openCypher, the same
       // rule UNWIND already applies, not a sequence to explode one byte at a time (issue #8098).
       iterable = arrayToList(listValue);
+    else if (InExpression.isReadAsOneElementList(listExpression, listValue))
+      // A scalar stored in n.p is a one-element list, as for x IN n.p (issues #13563, #13851)
+      iterable = List.of(listValue);
     else
       throw new IllegalArgumentException("reduce() requires a list, got: " + listValue.getClass().getSimpleName());
 
@@ -91,12 +95,19 @@ public class ReduceExpression implements Expression {
     // here too. The check at the first element keeps a list nested in another one answerable as well, whatever its length
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     int walked = 0;
-    for (final Object item : iterable) {
-      guard.checkPeriodically(walked++);
-      iterResult.bind(item, accumulator);
+    final ExpressionHeapLimit limit = ExpressionHeapLimit.of(context, "reduce()");
+    try {
+      limit.hold(accumulator);
+      for (final Object item : iterable) {
+        guard.checkPeriodically(walked++);
+        iterResult.bind(item, accumulator);
 
-      // Evaluate the reduce expression with the current accumulator and item
-      accumulator = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(reduceExpression, iterResult, context);
+        // Evaluate the reduce expression with the current accumulator and item
+        accumulator = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(reduceExpression, iterResult, context);
+        limit.hold(accumulator);
+      }
+    } finally {
+      limit.release();
     }
 
     return accumulator;

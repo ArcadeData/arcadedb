@@ -19,6 +19,9 @@ grpc.host=0.0.0.0
 # Max message size in MB (default: 100)
 grpc.maxMessageSize=100
 
+# Max calls open at the same time on one connection, 0 for no limit (default: 1000)
+grpc.maxConcurrentCallsPerConnection=1000
+
 # Enable gRPC reflection for debugging with grpcurl (default: true)
 grpc.reflection.enabled=true
 

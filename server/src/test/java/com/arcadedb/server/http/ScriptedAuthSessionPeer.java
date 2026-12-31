@@ -42,6 +42,8 @@ public final class ScriptedAuthSessionPeer implements HAServerPlugin {
   private final    List<Lookup>    lookups = new CopyOnWriteArrayList<>();
   private volatile PeerAuthSession answer;
   private volatile Runnable        whenAsked;
+  private volatile boolean         confirmsLogout = true;
+  private final    List<String>    revocations    = new CopyOnWriteArrayList<>();
 
   /** The issuer vouches for the session of {@code userName} from now on. */
   public ScriptedAuthSessionPeer vouchesFor(final String userName) {
@@ -62,6 +64,23 @@ public final class ScriptedAuthSessionPeer implements HAServerPlugin {
   public ScriptedAuthSessionPeer whenAsked(final Runnable action) {
     whenAsked = action;
     return this;
+  }
+
+  /** Whether the issuer confirms a logout from now on. */
+  public ScriptedAuthSessionPeer confirmsLogout(final boolean confirms) {
+    confirmsLogout = confirms;
+    return this;
+  }
+
+  /** The tokens a logout was asked for. */
+  public List<String> revocations() {
+    return revocations;
+  }
+
+  @Override
+  public boolean revokeAuthSession(final String token) {
+    revocations.add(token);
+    return confirmsLogout;
   }
 
   public List<Lookup> lookups() {

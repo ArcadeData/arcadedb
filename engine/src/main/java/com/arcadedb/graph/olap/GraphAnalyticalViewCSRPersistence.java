@@ -91,7 +91,9 @@ class GraphAnalyticalViewCSRPersistence {
   // 4: the header carries the scan's coverage of the edge types (issue #10214)
   // 5: the payload is a sequence of frames, each encrypted on its own, so neither side holds it whole (issue #11011)
   // 6: the header carries the buckets each scanned edge type owned, which tell a slice from a type that took its name (issue #12507)
-  private static final int    FORMAT_VERSION   = 6;
+  // 7: an edge slice holds no column of a property whose values the column cannot hand back as they are (issue #13188), so a file
+  //    written before holds columns with truncated weights and is not reused
+  private static final int    FORMAT_VERSION   = 7;
   private static final int    FRAME_SIZE       = 1 << 20;
   private static final int    ARRAY_CHUNK_SIZE = 1 << 16;
   private static final int    IO_BUFFER_SIZE   = 1 << 16;

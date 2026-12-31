@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.LongRangeList;
 import com.arcadedb.utility.StallAwareStopwatch;
@@ -30,9 +31,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression test for issue #6353: {@code range()} is lazy since advisory GHSA-xmjm-8q85-g778, but several
@@ -196,6 +199,97 @@ class CypherLazyRangeOperationsTest {
     try (final ResultSet rs = database.query("opencypher", query)) {
       assertThat(rs.hasNext()).isTrue();
       return rs.next().getProperty("r");
+    }
+  }
+
+  /*
+   * Issue #13830: {@code range()} refused every FLOAT argument, so a whole float passed as a parameter - which a JavaScript driver
+   * sends for any plain number - was an error where Neo4j 5.26 answers it. Neo4j refuses a FLOAT <em>literal</em> before the query
+   * runs, from the type of the expression, and accepts a whole one that arrives at run time; the literal is now refused at parse
+   * time (issue #5477) and the run-time value follows the whole-number rule of issue #10850: a whole float is read as the integer
+   * it is, a fraction stays refused.
+   */
+
+  // Regression: #13830
+  @Test
+  void aWholeFloatParameterIsAcceptedAsTheEnd() {
+    assertThat(rangeResult("RETURN range(1, $f) AS r", Map.of("f", 3.0))).isEqualTo(List.of(1L, 2L, 3L));
+  }
+
+  // Regression: #13830
+  @Test
+  void aWholeFloatParameterIsAcceptedAsTheStart() {
+    assertThat(rangeResult("RETURN range($f, 3) AS r", Map.of("f", 1.0))).isEqualTo(List.of(1L, 2L, 3L));
+  }
+
+  // Regression: #13830
+  @Test
+  void aWholeFloatParameterIsAcceptedAsTheStep() {
+    assertThat(rangeResult("RETURN range(1, 10, $f) AS r", Map.of("f", 3.0))).isEqualTo(List.of(1L, 4L, 7L, 10L));
+  }
+
+  // Regression: #13830
+  @Test
+  void aFractionalParameterIsStillRefused() {
+    // Neo4j truncates 3.5; ArcadeDB keeps the decision of issue #10850 and refuses what is not a whole number.
+    assertThatThrownBy(() -> consume("RETURN range(1, $f) AS r", Map.of("f", 3.5)))
+        .isInstanceOf(CommandSemanticException.class);
+  }
+
+  // Regression: #13830
+  @Test
+  void aNotANumberParameterIsRefusedNotAnswered() {
+    assertThatThrownBy(() -> consume("RETURN range(1, $f) AS r", Map.of("f", Double.NaN)))
+        .isInstanceOf(CommandSemanticException.class);
+  }
+
+  // Regression: #13830
+  @Test
+  void aFloatLiteralIsStillRefusedBeforeTheQueryRuns() {
+    for (final String call : new String[] { "range(1.5, 3)", "range(1, 3.0)", "range(1, 10, 2.0)" })
+      assertThatThrownBy(() -> consume("RETURN " + call + " AS r", Map.of()))
+          .as(call)
+          .isInstanceOf(CommandSemanticException.class);
+  }
+
+  // Regression: #13830
+  @Test
+  void aSignedFloatLiteralIsRefusedToo() {
+    // the builder reads -3.0 as 0 - 3.0: still a FLOAT written in the query text (review of this change)
+    for (final String call : new String[] { "range(-3.0, -1)", "range(1, -3.0)", "range(1, 10, -2.0)", "range(1, -(-3.0))" })
+      assertThatThrownBy(() -> consume("RETURN " + call + " AS r", Map.of()))
+          .as(call)
+          .isInstanceOf(CommandSemanticException.class);
+  }
+
+  // Regression: #13830
+  @Test
+  void aFloatLiteralIsRefusedEvenWhenNoRowMatches() {
+    // The refusal is a property of the statement, not of a row: nothing matches, and the projection never runs.
+    assertThatThrownBy(() -> consume("MATCH (n:Issue13830Nothing) RETURN range(1, 3.0) AS r", Map.of()))
+        .isInstanceOf(CommandSemanticException.class);
+  }
+
+  // Regression: #13830
+  @Test
+  void integersAndNullKeepTheirBehaviour() {
+    assertThat(rangeResult("RETURN range(1, 3) AS r", Map.of())).isEqualTo(List.of(1L, 2L, 3L));
+    assertThat(rangeResult("RETURN range(1, $n) AS r", Map.of("n", 3))).isEqualTo(List.of(1L, 2L, 3L));
+    assertThatThrownBy(() -> consume("RETURN range(1, null) AS r", Map.of()))
+        .isInstanceOf(CommandSemanticException.class);
+  }
+
+  private Object rangeResult(final String query, final Map<String, Object> params) {
+    try (final ResultSet rs = database.query("opencypher", query, params)) {
+      assertThat(rs.hasNext()).isTrue();
+      return rs.next().getProperty("r");
+    }
+  }
+
+  private void consume(final String query, final Map<String, Object> params) {
+    try (final ResultSet rs = database.query("opencypher", query, params)) {
+      while (rs.hasNext())
+        rs.next();
     }
   }
 }

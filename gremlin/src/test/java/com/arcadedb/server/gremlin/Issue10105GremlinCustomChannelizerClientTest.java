@@ -28,7 +28,6 @@ import com.arcadedb.server.BaseGraphServerTest;
 import org.apache.tinkerpop.gremlin.driver.Client;
 import org.apache.tinkerpop.gremlin.driver.Cluster;
 import org.apache.tinkerpop.gremlin.driver.Result;
-import org.apache.tinkerpop.gremlin.server.channel.WsAndHttpChannelizer;
 import org.apache.tinkerpop.gremlin.structure.io.binary.TypeSerializerRegistry;
 import org.apache.tinkerpop.gremlin.util.ser.GraphBinaryMessageSerializerV1;
 import org.junit.jupiter.api.AfterEach;
@@ -66,7 +65,7 @@ class Issue10105GremlinCustomChannelizerClientTest extends AbstractGremlinServer
   protected void onServerConfiguration(final ContextConfiguration config) {
     super.onServerConfiguration(config);
     config.setValue(GlobalConfiguration.SERVER_MODE, "development");
-    config.setValue("gremlin.channelizer", WsAndHttpChannelizer.class.getName());
+    config.setValue("gremlin.channelizer", CustomWebSocketChannelizer.class.getName());
   }
 
   @BeforeEach

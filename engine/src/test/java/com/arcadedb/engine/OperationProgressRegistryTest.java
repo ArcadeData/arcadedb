@@ -35,6 +35,30 @@ import static org.assertj.core.api.Assertions.assertThat;
 class OperationProgressRegistryTest {
 
   @Test
+  void theCopyWithoutStepDetailKeepsEverythingElse() {
+    final OperationProgressRegistry registry = OperationProgressRegistry.instance();
+    final OperationProgress op = registry.register("testdb-progress-copy", "rebuild index");
+    try {
+      op.onProgress("Rebuilding index 'Account[id]'", 2, 7, 421, 1000);
+
+      final OperationProgress copy = op.withoutStepDetail();
+      assertThat(copy.getStepName()).isEmpty();
+      assertThat(copy.getDone()).isZero();
+      assertThat(copy.getTotal()).isEqualTo(-1L);
+      assertThat(copy.getPercentage()).isEqualTo(-1);
+      assertThat(copy.getId()).isEqualTo(op.getId());
+      assertThat(copy.getOperation()).isEqualTo("rebuild index");
+      assertThat(copy.getDatabaseName()).isEqualTo("testdb-progress-copy");
+      assertThat(copy.getStepIndex()).isEqualTo(2);
+      assertThat(copy.getTotalSteps()).isEqualTo(7);
+      assertThat(copy.getStartedOn()).isEqualTo(op.getStartedOn());
+      assertThat(op.getTotal()).isEqualTo(1000L);
+    } finally {
+      registry.unregister(op);
+    }
+  }
+
+  @Test
   void registerUpdateSnapshotUnregister() {
     final OperationProgressRegistry registry = OperationProgressRegistry.instance();
     final int initialSize = registry.size();

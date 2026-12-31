@@ -100,7 +100,7 @@ class RedisPreAuthDeadlineTest extends BaseRedisServerTest {
   }
 
   @Test
-  void connectionsHoldingTheSlotsCannotLockOutALegitimateClient() throws Exception {
+  void aClientIsServedWhileOtherConnectionsHoldTheSlots() throws Exception {
     // both pre-authentication slots taken by connections that never authenticate but are never idle either
     final List<Socket> holders = new ArrayList<>();
     try {
@@ -111,20 +111,13 @@ class RedisPreAuthDeadlineTest extends BaseRedisServerTest {
         holders.add(holder);
       }
 
-      // a third client is refused while they hold them...
-      try (final Socket refused = connect()) {
-        assertThat(isClosedByServer(refused)).as("the listener is full").isTrue();
-      }
-
-      // ...and gets in once the deadline has reclaimed them, whatever they keep sending
-      for (final Socket holder : holders)
-        assertClosedWhileSending(holder, "PING\r\n");
-
+      // a third client is served all the same, in the place of the oldest of them
       try (final Socket client = connect()) {
         send(client, "AUTH root " + DEFAULT_PASSWORD_FOR_TESTS + "\r\nPING\r\n");
         assertThat(readLine(client)).isEqualTo("+OK");
         assertThat(readLine(client)).isEqualTo("+PONG");
       }
+      assertThat(isClosedByServer(holders.get(0))).as("the oldest gave its slot").isTrue();
     } finally {
       for (final Socket holder : holders)
         holder.close();

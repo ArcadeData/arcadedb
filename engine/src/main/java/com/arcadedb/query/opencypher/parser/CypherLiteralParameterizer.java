@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.parser;
 
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.literal.LiteralScan;
 import com.arcadedb.query.opencypher.ast.CypherAdminStatement;
@@ -77,6 +78,11 @@ public class CypherLiteralParameterizer extends LiteralParameterizer<ParsedQuery
   public CypherLiteralParameterizer(final Cypher25AntlrParser parser, final int size) {
     super(size);
     this.parser = parser;
+  }
+
+  @Override
+  protected void checkLength(final String text) {
+    StatementLengthLimit.checkCypher(parser.getDatabase(), text);
   }
 
   @Override

@@ -19,6 +19,7 @@
 package com.arcadedb.database;
 
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.JavaBinarySerializer;
@@ -41,7 +42,8 @@ import java.util.List;
 import java.util.Map;
 
 public abstract class BaseDocument extends BaseRecord implements Document, DocumentInternal, Serializable, Externalizable {
-  protected final DocumentType type;
+  // replaced by useCurrentType() alone
+  protected       DocumentType type;
   protected       int          propertiesStartingPosition = 1;
 
   protected BaseDocument(final Database database, final DocumentType type, final RID rid, final Binary buffer) {
@@ -168,6 +170,20 @@ public abstract class BaseDocument extends BaseRecord implements Document, Docum
 
   public DocumentType getType() {
     return type;
+  }
+
+  /**
+   * Called before a write asks the type anything. A schema load, which is how a follower gets the changes of its leader, publishes new
+   * type instances, and a record loaded or created before keeps the one it has: its constraints, triggers and defaults would be the ones
+   * of then (issue #16329). One volatile read when the type was not replaced. For the engine: an application has no need to call it.
+   */
+  public void useCurrentType() {
+    if (type instanceof LocalDocumentType local) {
+      final LocalDocumentType current = local.getCurrent(rid);
+      // written only when it changes: an immutable record can be shared between threads
+      if (current != local)
+        type = current;
+    }
   }
 
   @Override

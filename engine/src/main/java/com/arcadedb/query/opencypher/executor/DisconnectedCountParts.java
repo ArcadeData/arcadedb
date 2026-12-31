@@ -189,7 +189,7 @@ final class DisconnectedCountParts {
         entries.add(new ClauseEntry(ClauseEntry.ClauseType.MATCH, partClause, entries.size()));
       }
       parts.add(new SimpleCypherStatement(simple.getOriginalQuery(), partClauses, null, null, null, null, null, null, null,
-          null, null, null, null, null, null, entries, false, false, false, false));
+          null, null, null, null, null, null, entries, false, false, false, false).withTextLength(simple.getTextLength()));
     }
     return parts;
   }

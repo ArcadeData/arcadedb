@@ -22,6 +22,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.BinaryComparator;
 
+import java.time.DateTimeException;
 import java.util.*;
 
 public class CollectionUtils {
@@ -40,6 +41,38 @@ public class CollectionUtils {
     else if (l1.size() < l2.size())
       return -1;
     return 0;
+  }
+
+  /**
+   * {@link #compare(List, List)} as the order of the keys of a whole-value LIST index, which has to be total: two elements
+   * {@link BinaryComparator#compareTo(Object, Object)} refuses to order (a date against a string that is no date, a number against a
+   * string that is no number) are ordered by the name of their class instead, as {@link #compareKeys(Object, Object)} orders map keys
+   * of unrelated classes. Such elements are never equal, so a lookup list holding one matches no stored list, as the scan answers,
+   * instead of failing the query on the first stored key the search meets (issue #13425). Elements of the same class still throw:
+   * that is a value that cannot be ordered at all. The comparison operators keep {@link #compare(List, List)}, which reports the
+   * refusal as "not comparable".
+   */
+  public static int compareIndexKeys(final List<?> l1, final List<?> l2) {
+    final int length = Math.min(l1.size(), l2.size());
+
+    for (int j = 0; j < length; j++) {
+      final int cmp = compareIndexKeyElements(l1.get(j), l2.get(j));
+      if (cmp != 0)
+        return cmp;
+    }
+
+    return Integer.compare(l1.size(), l2.size());
+  }
+
+  private static int compareIndexKeyElements(final Object e1, final Object e2) {
+    try {
+      return BinaryComparator.compareTo(e1, e2);
+    } catch (final IllegalArgumentException | DateTimeException | ClassCastException e) {
+      // compareTo() answers a null element before it can throw, so both are set here
+      if (e1.getClass() == e2.getClass())
+        throw e;
+      return e1.getClass().getName().compareTo(e2.getClass().getName());
+    }
   }
 
   /**

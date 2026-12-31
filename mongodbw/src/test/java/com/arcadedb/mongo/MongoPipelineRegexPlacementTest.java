@@ -32,10 +32,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Where a regular expression may sit in the {@code $match} of an aggregation pipeline. The {@code $match} stages the plugin runs
- * itself (the top-level ones) read a document that carries {@code $regex} next to other fields as a plain value to compare with. The
- * ones the library runs (inside {@code $facet} and {@code $lookup} sub-pipelines, after a {@code $changeStream}) read it as a
- * pattern, so there the regular expressions must all be the ones {@link MongoFilter} bounds: a {@code $regex} anywhere else is
- * refused before the pipeline runs.
+ * itself (the top-level ones and, since issue #15101, the ones of the branches of a {@code $facet}) read a document that carries
+ * {@code $regex} next to other fields as a plain value to compare with. The ones the library runs (inside {@code $lookup} and
+ * {@code $unionWith} sub-pipelines, after a {@code $changeStream}) read it as a pattern, so there the regular expressions must all be
+ * the ones {@link MongoFilter} bounds: a {@code $regex} anywhere else is refused before the pipeline runs.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -116,10 +116,22 @@ class MongoPipelineRegexPlacementTest {
     assertThatThrownBy(() -> bound(pipeline)).as(shape.toString()).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("$regex");
   }
 
+  /** The plugin runs the branches of a {@code $facet} with its own matcher (issue #15101): they take what a top-level stage takes. */
   @Test
-  void aFacetBranchRefusesARegexThatIsNotBounded() {
-    for (final Document shape : UNBOUNDED_SHAPES)
-      assertRefused(shape, facet(match(shape)));
+  void aFacetBranchReadsTheShapeAsAValueToCompareWithAsATopLevelMatchDoes() {
+    for (final Document shape : UNBOUNDED_SHAPES) {
+      assertThatCode(() -> bound(facet(match(shape)))).as(shape.toString()).doesNotThrowAnyException();
+      assertThatCode(() -> bound(facet(facet(match(shape))))).as(shape.toString()).doesNotThrowAnyException();
+    }
+  }
+
+  /** The library runs the {@code $facet} of a pipeline it runs, and the branches with it. */
+  @Test
+  void aFacetBranchTheLibraryRunsRefusesARegexThatIsNotBounded() {
+    for (final Document shape : UNBOUNDED_SHAPES) {
+      assertRefused(shape, new Document("$changeStream", new Document()), facet(match(shape)));
+      assertRefused(shape, unionWith(facet(match(shape))));
+    }
   }
 
   @Test
@@ -178,9 +190,9 @@ class MongoPipelineRegexPlacementTest {
 
   @Test
   void theRefusalSaysWhereTheConditionIs() {
-    assertThatThrownBy(() -> bound(facet(match(doc("n", 1, "s", doc("x", 1, "$regex", "a")))))).isInstanceOf(IllegalArgumentException.class)
+    assertThatThrownBy(() -> bound(lookup(match(doc("n", 1, "s", doc("x", 1, "$regex", "a")))))).isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("under 's'");
-    assertThatThrownBy(() -> bound(facet(match(doc("s", doc("$in", List.of(doc("$regex", "a")))))))).isInstanceOf(
+    assertThatThrownBy(() -> bound(lookup(match(doc("s", doc("$in", List.of(doc("$regex", "a")))))))).isInstanceOf(
         IllegalArgumentException.class).hasMessageContaining("under '$in'");
   }
 
@@ -194,7 +206,7 @@ class MongoPipelineRegexPlacementTest {
         .doesNotThrowAnyException();
 
     // next to a condition that is refused, the expression changes nothing
-    assertThatThrownBy(() -> MongoFilter.boundPipeline(List.of(facet(match(expression.append("s", doc("x", 1, "$regex", "a"))))),
+    assertThatThrownBy(() -> MongoFilter.boundPipeline(List.of(lookup(match(expression.append("s", doc("x", 1, "$regex", "a"))))),
         MongoFilter.RegexBudget.ofAggregation(null))).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("$regex");
   }
 

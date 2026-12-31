@@ -36,17 +36,29 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.nio.file.Path;
+import java.util.Locale;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #9639: production-mode concealment on the Gremlin Server is installed by swapping the default WebSocket channelizer
- * for {@link ConcealingWebSocketChannelizer}. Any other channelizer (WsAndHttp, Http, the deprecated Unified one, a custom
- * class) answers with the engine's own text, stored key values included, so in production mode it now fails the start
- * instead of logging a WARNING and serving the leak.
+ * for {@link ConcealingWebSocketChannelizer}. A custom WebSocket channelizer answers with the engine's own text, stored key
+ * values included, so in production mode it fails the start.
+ * <p>
+ * The port of the Gremlin Server serves WebSocket only: a channelizer that is not a {@link WebSocketChannelizer}, such as
+ * TinkerPop's WsAndHttp, Http and Unified ones, fails the start in every mode.
  */
 class Issue9639GremlinChannelizerProductionModeTest {
+  private static final String HTTP_ENDPOINT = "/api/v1/command/";
+
+  /** A class of the user's own is told by what it extends, not by its name. */
+  public static class CustomHttpChannelizer extends HttpChannelizer {
+  }
+
+  public static class CustomWsAndHttpChannelizer extends WsAndHttpChannelizer {
+  }
+
   @TempDir
   Path root;
 
@@ -75,34 +87,49 @@ class Issue9639GremlinChannelizerProductionModeTest {
   }
 
   @ParameterizedTest
-  @ValueSource(classes = { WsAndHttpChannelizer.class, HttpChannelizer.class, UnifiedChannelizer.class })
-  void aChannelizerThatCannotConcealFailsTheStartInProductionMode(final Class<?> channelizer) {
-    assertThatThrownBy(() -> GremlinServerPlugin.resolveChannelizer(channelizer.getName(), true))
-        .isInstanceOf(ServerException.class)
-        .hasMessageContaining(channelizer.getName())
-        .hasMessageContaining("production")
-        .hasMessageContaining("gremlin.channelizer");
+  @ValueSource(classes = { WsAndHttpChannelizer.class, HttpChannelizer.class, UnifiedChannelizer.class, CustomHttpChannelizer.class,
+      CustomWsAndHttpChannelizer.class, String.class })
+  void aChannelizerThatIsNotAWebSocketOneFailsTheStartInEveryMode(final Class<?> channelizer) {
+    for (final boolean productionMode : new boolean[] { true, false })
+      // The name is used trimmed, so spaces around it make no difference
+      for (final String name : new String[] { channelizer.getName(), " " + channelizer.getName() + "\n" })
+        assertThatThrownBy(() -> GremlinServerPlugin.resolveChannelizer(name, productionMode))
+            .as("'%s', production mode %s", name, productionMode)
+            .isInstanceOf(ServerException.class)
+            .hasMessageContaining("'" + channelizer.getName() + "'")
+            .hasMessageContaining("gremlin.channelizer")
+            .hasMessageContaining(WebSocketChannelizer.class.getName())
+            .hasMessageContaining(HTTP_ENDPOINT);
   }
 
   @Test
-  void aCustomChannelizerFailsTheStartInProductionMode() {
-    assertThatThrownBy(() -> GremlinServerPlugin.resolveChannelizer("com.example.MyChannelizer", true))
+  void aChannelizerThatCannotBeLoadedFailsTheStartInEveryMode() {
+    for (final boolean productionMode : new boolean[] { true, false })
+      // The second one differs from TinkerPop's in case only
+      for (final String name : new String[] { "com.example.MyChannelizer", HttpChannelizer.class.getName().toLowerCase(Locale.ENGLISH) })
+        assertThatThrownBy(() -> GremlinServerPlugin.resolveChannelizer(name, productionMode))
+            .isInstanceOf(ServerException.class)
+            .hasMessageContaining(name)
+            .hasMessageContaining("gremlin.channelizer");
+  }
+
+  @Test
+  void aCustomWebSocketChannelizerFailsTheStartInProductionModeOnly() {
+    final String custom = CustomWebSocketChannelizer.class.getName();
+    assertThatThrownBy(() -> GremlinServerPlugin.resolveChannelizer(custom, true))
         .isInstanceOf(ServerException.class)
-        .hasMessageContaining("com.example.MyChannelizer");
+        .hasMessageContaining(custom)
+        .hasMessageContaining("production")
+        .hasMessageContaining("gremlin.channelizer");
+    assertThat(GremlinServerPlugin.resolveChannelizer(custom, false)).isEqualTo(custom);
   }
 
   @Test
   void aChannelizerNameIsTrimmed() {
     assertThat(GremlinServerPlugin.resolveChannelizer(" " + WebSocketChannelizer.class.getName() + " ", true))
         .isEqualTo(ConcealingWebSocketChannelizer.class.getName());
-    assertThat(GremlinServerPlugin.resolveChannelizer(" " + HttpChannelizer.class.getName() + " ", false))
-        .isEqualTo(HttpChannelizer.class.getName());
-  }
-
-  @ParameterizedTest
-  @ValueSource(classes = { WsAndHttpChannelizer.class, HttpChannelizer.class, UnifiedChannelizer.class })
-  void aChannelizerThatCannotConcealIsKeptOutsideProductionMode(final Class<?> channelizer) {
-    assertThat(GremlinServerPlugin.resolveChannelizer(channelizer.getName(), false)).isEqualTo(channelizer.getName());
+    assertThat(GremlinServerPlugin.resolveChannelizer(" " + CustomWebSocketChannelizer.class.getName() + " ", false))
+        .isEqualTo(CustomWebSocketChannelizer.class.getName());
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -123,7 +150,7 @@ class Issue9639GremlinChannelizerProductionModeTest {
     // stopService() on a plugin whose start was refused must be a no-op: the PluginManager stops a failed plugin too
     try {
       assertThatThrownBy(plugin::startService).isInstanceOf(ServerException.class).hasMessageContaining(channelizer)
-          .hasMessageContaining("production");
+          .hasMessageContaining(HTTP_ENDPOINT);
       assertThat(plugin.isActive()).as("a refused start leaves the plugin inactive").isFalse();
       assertThat(plugin.getAdvertisedPorts()).as("nothing listens, so nothing is advertised").isEmpty();
     } finally {
@@ -131,23 +158,25 @@ class Issue9639GremlinChannelizerProductionModeTest {
     }
   }
 
-  @Test
-  void aChannelizerFromTheServerSettingFailsTheStartInProductionMode() {
+  @ParameterizedTest
+  @ValueSource(strings = { "production", "development", "test" })
+  void anHttpChannelizerFromTheServerSettingFailsTheStart(final String mode) {
     final ContextConfiguration configuration = new ContextConfiguration();
-    configuration.setValue(GlobalConfiguration.SERVER_MODE, "production");
+    configuration.setValue(GlobalConfiguration.SERVER_MODE, mode);
     configuration.setValue("gremlin.channelizer", WsAndHttpChannelizer.class.getName());
 
     assertRefused(newPlugin(configuration), WsAndHttpChannelizer.class.getName());
   }
 
-  @Test
-  void aChannelizerFromGremlinServerYamlFailsTheStartInProductionMode() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = { "production", "development", "test" })
+  void anHttpChannelizerFromGremlinServerYamlFailsTheStart(final String mode) throws Exception {
     final File configDir = root.resolve("config9639").toFile();
     configDir.mkdirs();
     FileUtils.writeFile(new File(configDir, "gremlin-server.yaml"), "channelizer: " + HttpChannelizer.class.getName() + "\n");
 
     final ContextConfiguration configuration = new ContextConfiguration();
-    configuration.setValue(GlobalConfiguration.SERVER_MODE, "production");
+    configuration.setValue(GlobalConfiguration.SERVER_MODE, mode);
     configuration.setValue(GlobalConfiguration.SERVER_CONFIG_DIRECTORY, configDir.getPath());
 
     assertRefused(newPlugin(configuration), HttpChannelizer.class.getName());
@@ -180,10 +209,10 @@ class Issue9639GremlinChannelizerProductionModeTest {
   }
 
   @Test
-  void aChannelizerThatCannotConcealStillStartsInDevelopmentMode() {
+  void aCustomWebSocketChannelizerStillStartsInDevelopmentMode() {
     final ContextConfiguration configuration = new ContextConfiguration();
     configuration.setValue(GlobalConfiguration.SERVER_MODE, "development");
-    configuration.setValue("gremlin.channelizer", WsAndHttpChannelizer.class.getName());
+    configuration.setValue("gremlin.channelizer", CustomWebSocketChannelizer.class.getName());
     assertStarts(newPlugin(configuration));
   }
 }

@@ -36,10 +36,12 @@ import com.arcadedb.utility.Pair;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
+import java.util.Collections;
+import java.util.Map;
+import java.util.Random;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -331,11 +333,8 @@ class LSMVectorIndexBruteForceScanTest extends TestHelper {
 
     try {
       final List<Pair<RID, Float>> results = new ArrayList<>();
-      final Method bruteForceScan = LSMVectorIndex.class.getDeclaredMethod("bruteForceScan",
-          VectorFloat.class, int.class, Set.class, List.class, RandomAccessVectorValues.class, int[].class);
-      bruteForceScan.setAccessible(true);
       // Pass snapshot A together with vectorsFromA - they must stay consistent regardless of the live field.
-      bruteForceScan.invoke(index, query, 5, null, results, vectorsFromA, ordinalA);
+      index.exactScan().bruteForceScan(query, 5, null, results, vectorsFromA, ordinalA);
 
       assertThat(results).isNotEmpty();
       final Pair<RID, Float> top = results.getFirst();
@@ -445,6 +444,74 @@ class LSMVectorIndexBruteForceScanTest extends TestHelper {
     @Override
     public void flush() {
       delegate.flush();
+    }
+  }
+
+  /*
+   * On a small index the default-beam graph walk left exact copies of the query vector (distance 0)
+   * out of the top-k while farther vectors filled the rows. A small index is answered by an exact scan.
+   */
+
+  private static final int EXACT_COPIES_DIMENSIONS = 32;
+
+  // Regression: #14272
+  @Test
+  void euclideanReturnsEveryExactCopy() {
+    assertEveryCopyReturned("EUCLIDEAN", 3000, 80, 1);
+  }
+
+  // Regression: #14272
+  @Test
+  void cosineReturnsEveryExactCopy() {
+    assertEveryCopyReturned("COSINE", 3000, 80, 2);
+  }
+
+  // Regression: #14272
+  @Test
+  void dotProductReturnsEveryExactCopy() {
+    assertEveryCopyReturned("DOT_PRODUCT", 2000, 80, 3);
+  }
+
+  private void assertEveryCopyReturned(final String similarity, final int n, final int copies, final long seed) {
+    database.command("sql", "create vertex type D" + similarity);
+    database.command("sql", "create property D" + similarity + ".v ARRAY_OF_FLOATS");
+    database.command("sql", "create property D" + similarity + ".k INTEGER");
+    database.command("sql",
+        "create index on D" + similarity + " (v) LSM_VECTOR METADATA {dimensions:" + EXACT_COPIES_DIMENSIONS + ", similarity:'" + similarity + "'}");
+
+    final Random random = new Random(seed);
+    final float[] copy = new float[EXACT_COPIES_DIMENSIONS];
+    for (int j = 0; j < EXACT_COPIES_DIMENSIONS; j++)
+      copy[j] = (float) random.nextGaussian();
+    final List<Integer> positions = new ArrayList<>();
+    for (int i = 0; i < n; i++)
+      positions.add(i);
+    Collections.shuffle(positions, random);
+    final Set<Integer> duplicated = new HashSet<>(positions.subList(0, copies));
+
+    database.begin();
+    for (int i = 0; i < n; i++) {
+      final float[] v = new float[EXACT_COPIES_DIMENSIONS];
+      if (duplicated.contains(i))
+        System.arraycopy(copy, 0, v, 0, EXACT_COPIES_DIMENSIONS);
+      else
+        for (int j = 0; j < EXACT_COPIES_DIMENSIONS; j++)
+          v[j] = (float) random.nextGaussian();
+      database.newVertex("D" + similarity).set("k", i).set("v", v).save();
+    }
+    database.commit();
+
+    for (final int k : new int[] { copies, copies + 5, 100 }) {
+      final Set<Integer> got = new HashSet<>();
+      try (final ResultSet rs = database.query("sql",
+          "select k from (select expand(vector.neighbors('D" + similarity + "[v]', :q, " + k + ")))", Map.of("q", copy))) {
+        while (rs.hasNext())
+          got.add(rs.next().<Number>getProperty("k").intValue());
+      }
+      final Set<Integer> missing = new HashSet<>(duplicated);
+      missing.removeAll(got);
+      assertThat(missing).as(similarity + " k=" + k + ": exact copies missing").isEmpty();
+      assertThat(got).hasSize(Math.min(k, n));
     }
   }
 }
