@@ -22,12 +22,17 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.BinaryTypes;
+import com.arcadedb.utility.DateUtils;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -138,6 +143,44 @@ class DateImplementationIndexKeyTest extends TestHelper {
     assertThat(entries()).isEqualTo(1);
   }
 
+  /**
+   * A partitioned type places a record by the value it was written with, time of day included, while the index holds the day: a lookup
+   * pruned to the bucket of the day missed the record, and the uniqueness check with it.
+   */
+  @ParameterizedTest(name = "{0} {1}")
+  @CsvSource({ "java.util.Date, UNIQUE", "java.util.Date, UNIQUE_HASH", "java.util.Calendar, UNIQUE", "java.util.Calendar, UNIQUE_HASH",
+      "java.time.LocalDateTime, UNIQUE", "java.time.LocalDateTime, UNIQUE_HASH" })
+  void aPartitionedUniqueIndexTakesADayOnce(final String implementation, final String index) throws Exception {
+    declare("java.time.LocalDate", index, "v");
+    // with 7 buckets the hash of 14:00 picks another one than that of midnight; with 8, or at 10:00, it picks the same
+    for (int i = database.getSchema().getType("Indexed").getBuckets(false).size(); i < 7; i++)
+      database.command("sql", "ALTER TYPE Indexed BUCKET +partition_" + i).close();
+    assertThat(database.getSchema().getType("Indexed").getBuckets(false)).hasSize(7);
+    // a type partitioned under the default keeps the strategy when the setting changes
+    database.getSchema().getType("Indexed").setBucketSelectionStrategy("partitioned", "v");
+    use(implementation);
+
+    for (int day = 1; day <= 9; day++) {
+      final String date = "2026-02-0" + day;
+      final int id = day;
+      database.transaction(() -> insert(id, valueOf(implementation, date + "T14:00:00Z")));
+      assertCounts("v = ?", 1, valueOf(implementation, date + "T00:00:00Z"));
+      for (final String hour : List.of("T10:00:00Z", "T14:00:00Z", "T00:00:00Z"))
+        assertThatThrownBy(() -> database.transaction(() -> insert(id + 100, valueOf(implementation, date + hour))))
+            .as(date + hour).isInstanceOf(DuplicatedKeyException.class);
+    }
+    assertThat(entries()).isEqualTo(9);
+  }
+
+  /** Such a type is not partitioned on the DATE in the first place. */
+  @ParameterizedTest(name = "{0}")
+  @CsvSource({ "java.util.Date", "java.util.Calendar", "java.time.LocalDateTime" })
+  void aDateThatKeepsATimeOfDayIsNoPartitionKey(final String implementation) throws Exception {
+    declare(implementation, "UNIQUE", "v");
+    assertThatThrownBy(() -> database.getSchema().getType("Indexed").setBucketSelectionStrategy("partitioned", "v"))
+        .hasMessageContaining("DATE");
+  }
+
   /** The key of a lookup keeps its time of day: a value that is no midnight equals no DATE, with an index as without one. */
   @ParameterizedTest(name = "{0} {1}")
   @MethodSource("implementationsAndIndexes")
@@ -183,6 +226,27 @@ class DateImplementationIndexKeyTest extends TestHelper {
     assertThat(value).isEqualTo(valueOf(implementation, "2026-02-01T10:00:00Z"));
   }
 
+  @Test
+  void theWrittenKeyIsAPlainMidnight() {
+    final Date midnight = Date.from(Instant.parse("2026-02-01T00:00:00Z"));
+    assertThat(LSMTreeIndexAbstract.toWrittenKey(midnight, BinaryTypes.TYPE_DATE)).isSameAs(midnight);
+    assertThat(LSMTreeIndexAbstract.toWrittenKey(midnight, BinaryTypes.TYPE_DATETIME)).isSameAs(midnight);
+    assertThat(LSMTreeIndexAbstract.toWrittenKey(null, BinaryTypes.TYPE_DATE)).isNull();
+    // a Timestamp never equals a Date, whatever its instant
+    final Object fromTimestamp = LSMTreeIndexAbstract.toWrittenKey(new Timestamp(midnight.getTime()), BinaryTypes.TYPE_DATE);
+    assertThat(fromTimestamp).isExactlyInstanceOf(Date.class).isEqualTo(midnight);
+    // the midnight of this day is before the first instant a Date holds: the product would overflow
+    final Date first = new Date(Long.MIN_VALUE);
+    assertThat(LSMTreeIndexAbstract.toWrittenKey(first, BinaryTypes.TYPE_DATE)).isSameAs(first);
+    assertThat(LSMTreeIndexAbstract.toWrittenKey(new Date(Long.MAX_VALUE), BinaryTypes.TYPE_DATE))
+        .isEqualTo(new Date(DateUtils.MAX_DATE_DAY_COUNT * DateUtils.MS_IN_A_DAY));
+
+    assertThat(LSMTreeIndexAbstract.hasTimeOfDay(midnight)).isFalse();
+    assertThat(LSMTreeIndexAbstract.hasTimeOfDay(new Date(-1))).isTrue();
+    assertThat(LSMTreeIndexAbstract.hasTimeOfDay(LocalDate.EPOCH)).isFalse();
+    assertThat(LSMTreeIndexAbstract.hasTimeOfDay(null)).isFalse();
+  }
+
   /** A value of the class the setting names, at {@code instant}; a Calendar in a zone where that is another day at midnight UTC. */
   private static Object valueOf(final String implementation, final String instant) {
     final Instant at = Instant.parse(instant);
@@ -199,9 +263,7 @@ class DateImplementationIndexKeyTest extends TestHelper {
   }
 
   private void declare(final String implementation, final String index, final String properties) throws ClassNotFoundException {
-    final Class<?> javaClass = Class.forName(implementation);
-    GlobalConfiguration.DATE_IMPLEMENTATION.setValue(javaClass);
-    ((DatabaseInternal) database).getSerializer().setDateImplementation(javaClass);
+    use(implementation);
     database.getSchema().setTimeZone(TimeZone.getTimeZone("America/New_York"));
     for (final String name : List.of("Indexed", "Plain")) {
       database.command("sql", "CREATE VERTEX TYPE " + name).close();
@@ -209,6 +271,12 @@ class DateImplementationIndexKeyTest extends TestHelper {
       database.command("sql", "CREATE PROPERTY " + name + ".v DATE").close();
     }
     database.command("sql", "CREATE INDEX ON Indexed (" + properties + ") " + index).close();
+  }
+
+  private void use(final String implementation) throws ClassNotFoundException {
+    final Class<?> javaClass = Class.forName(implementation);
+    GlobalConfiguration.DATE_IMPLEMENTATION.setValue(javaClass);
+    ((DatabaseInternal) database).getSerializer().setDateImplementation(javaClass);
   }
 
   private void insert(final int id, final Object value) {
