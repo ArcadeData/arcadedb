@@ -50,6 +50,14 @@ The last three are slower in the prototype, for two reasons. Points 3 and 4 of t
 6. **Names of the group** are known to the planner as names of the pattern: a filter that reads `size(r)` waits for the group, and a relationship the group walked is not walked again by another hop of the same `MATCH`.
 7. **Gate:** `QUANTIFIED_PATH` goes away.
 
+## What changed while it was built
+- **The steps are fixed too**, not only the plans: both sort the conditions with the same class. Besides the other end, a condition could not read a later name of its own repetition (`-[r:R {w: n.w}]->(n)`), nor could a name be written twice in a group. Both are fixed.
+- **Point 4, no upper bound:** when the walk has to start from the left and only the right end is bound, the left end is found on its own and crossed with it.
+- **Point 4, with a bound:** when a walk goes on without some of its conditions, the plans that start from the other nodes of the pattern are built too, and the cheapest is taken.
+- **Commits:** the search and the operator come with one test class for both paths, so the tests go in with the operator.
+
+The last three lines of the table, on the final code: 184 ms for `{1,12} LIMIT 5` (steps 185), 39 ms for `{w: a.w0}` with `{1,10}` (steps 43), and 39 ms for `+` (steps 45), measured in one session.
+
 ## Main risks
 - **Postponed conditions** (point 4) can make a search explode. Each shape of the table is a benchmark, and the `+` line must not be slower than the steps.
 - **Changed answers.** Where the steps lose rows today, users get more rows. Tests pin each case against the condition written outside the group.
