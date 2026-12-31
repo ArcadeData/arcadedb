@@ -294,7 +294,7 @@ public class RDFImporterFormat extends CSVImporterFormat {
         // "skipping it" message and the begin() below would never run - turning one infrastructure failure into
         // one more for every remaining row, all misreported as bad data. Left to escape, it reaches the finally
         // below instead, which corrects the counter and lets the real cause propagate.
-        if (resolvesTransaction && txCount >= settings.commitEvery) {
+        if (resolvesTransaction && (txCount >= settings.commitEvery || ImporterTransactions.isBatchLarge(ownTx[0]))) {
           // DatabaseContext#popIfNotLastTransaction() does NOT pop the outermost transaction off the stack, only a
           // nested one, so a commit() that fails on THIS transaction (the common case: nothing predates it when
           // resolvesTransaction is true) can leave it still active rather than popped: the shared protocol restores

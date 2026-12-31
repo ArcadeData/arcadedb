@@ -35,10 +35,11 @@ options {
 // ============================================================================
 
 /**
- * Main entry point - parses a single SQL statement
+ * Main entry point - parses a single SQL statement, or no statement at all: an empty text, a lone ';' and a text that holds
+ * only comments (which the lexer hides) are an empty statement, as they are in PostgreSQL and MySQL
  */
 parse
-    : statement SEMICOLON? EOF
+    : statement? SEMICOLON? EOF
     ;
 
 /**
@@ -98,6 +99,7 @@ statement
     | CREATE TIMESERIES TYPE createTimeSeriesTypeBody       # createTimeSeriesTypeStmt
     | CREATE CONTINUOUS AGGREGATE createContinuousAggregateBody  # createContinuousAggregateStmt
     | CREATE GRAPH ANALYTICAL VIEW createGraphAnalyticalViewBody  # createGraphAnalyticalViewStmt
+    | CREATE DATABASE LINK createDatabaseLinkBody    # createDatabaseLinkStmt
 
     // DDL Statements - ALTER variants
     | ALTER TYPE alterTypeBody                       # alterTypeStmt
@@ -118,6 +120,7 @@ statement
     | DROP MATERIALIZED VIEW dropMaterializedViewBody       # dropMaterializedViewStmt
     | DROP CONTINUOUS AGGREGATE dropContinuousAggregateBody # dropContinuousAggregateStmt
     | DROP GRAPH ANALYTICAL VIEW dropGraphAnalyticalViewBody   # dropGraphAnalyticalViewStmt
+    | DROP DATABASE LINK dropDatabaseLinkBody        # dropDatabaseLinkStmt
 
     // DDL Statements - TRUNCATE variants
     | TRUNCATE TYPE truncateTypeBody                 # truncateTypeStmt
@@ -442,6 +445,7 @@ deleteStatement
       (WHERE whereClause)?
       limit?
       (BATCH expression)?
+      timeout?
       UNSAFE?
       returningClause?
     ;
@@ -822,6 +826,22 @@ triggerAction
  */
 dropTriggerBody
     : (IF EXISTS)? identifier
+    ;
+
+/**
+ * CREATE DATABASE LINK statement
+ * Syntax: CREATE DATABASE LINK [IF NOT EXISTS] TO database [UNIDIRECTIONAL]
+ */
+createDatabaseLinkBody
+    : (IF NOT EXISTS)? TO identifier UNIDIRECTIONAL?
+    ;
+
+/**
+ * DROP DATABASE LINK statement
+ * Syntax: DROP DATABASE LINK [IF EXISTS] TO database
+ */
+dropDatabaseLinkBody
+    : (IF EXISTS)? TO identifier
     ;
 
 // ============================================================================
@@ -1535,9 +1555,14 @@ expression
  * 5. &
  * 6. ^
  * 7. |
+ * The cast x::type binds tighter than all of them, as in PostgreSQL ('-x::int' is '-(x::int)'). It is two adjacent COLON tokens, not
+ * a token of its own, so the lexer reads every existing text as before (bucket::x is still one token, {a::x} still a map entry
+ * whose value is the parameter :x): no existing rule can be followed by two colons.
  */
 mathExpression
-    : (PLUS | MINUS) mathExpression                                    # unary
+    : mathExpression COLON COLON {_input.LT(-2).getStopIndex() + 1 == _input.LT(-1).getStartIndex()}? identifier
+      ({_input.LT(-1).getText().equalsIgnoreCase("DOUBLE") && _input.LT(1).getText().equalsIgnoreCase("PRECISION")}? identifier)? # castSuffix
+    | (PLUS | MINUS) mathExpression                                    # unary
     | mathExpression (STAR | SLASH | REM) mathExpression               # multiplicative
     | mathExpression (PLUS | MINUS) mathExpression                     # additive
     | mathExpression (LSHIFT | RSHIFT | RUNSIGNEDSHIFT) mathExpression # shift
@@ -1559,6 +1584,8 @@ baseExpression
     | ELLIPSIS_INTEGER_RANGE                                            # ellipsisIntegerRange
     | THIS                                                              # thisLiteral
     | identifier (DOT propertyName)* methodCall* arraySelector* modifier* # identifierChain
+    | {_input.LT(1).getText().equalsIgnoreCase("cast") && _input.LA(2) == LPAREN}?
+      identifier LPAREN expression AS identifier identifier? RPAREN     # castFunction
     | functionCall                                                      # functionCallExpr
     | inputParameter modifier*                                          # inputParam
     | LPAREN statement RPAREN modifier*                                 # parenthesizedStmt
@@ -1723,13 +1750,16 @@ json
 // ============================================================================
 
 /**
- * Record ID: #bucket:position or {rid: expression}
+ * Record ID: #bucket:position, #link:bucket:position for a record of a linked database, or {rid: expression}
  * Supports negative cluster IDs: #-1:-1
+ * <p>
+ * The two numbers of a RID are tokens of the rule itself, not a rule each: a list of thousands of RIDs is the FROM target of a
+ * statement that is parsed on every execution (issue #13239), and a rule context per number is more than the number costs.
  */
 rid
     : LBRACE (RID_ATTR | RID_STRING) COLON expression RBRACE
-    | integer COLON integer
-    | HASH integer COLON integer
+    | HASH? bucketSign=MINUS? bucket=INTEGER_LITERAL COLON positionSign=MINUS? position=INTEGER_LITERAL
+    | HASH link=INTEGER_LITERAL COLON bucket=INTEGER_LITERAL COLON positionSign=MINUS? position=INTEGER_LITERAL
     ;
 
 /**
@@ -1737,13 +1767,6 @@ rid
  */
 pInteger
     : INTEGER_LITERAL
-    ;
-
-/**
- * Integer (positive or negative)
- */
-integer
-    : MINUS? INTEGER_LITERAL
     ;
 
 /**

@@ -165,7 +165,7 @@ public class ProjectedExpressionSubstituter extends ExpressionRewriter {
     }
     if (operand == expr.getExpression() && rewrittenList == null)
       return expr;
-    return new InExpression(operand, rewrittenList != null ? rewrittenList : list);
+    return expr.withOperands(operand, rewrittenList != null ? rewrittenList : list);
   }
 
   @Override

@@ -38,12 +38,17 @@ import java.util.function.Predicate;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class RunningQueryRegistry {
+  /** Who terminated the statements of a user that was removed, as {@link RunningQuery#getTerminatedBy()} answers it. */
+  public static final String USER_REMOVAL = "user removal";
+
   private final AtomicLong                            lastId      = new AtomicLong();
   // Random per registry: part of every id this registry hands out, so an id never resolves on a node that did not issue it
   private final String                                instanceTag = Integer.toHexString(ThreadLocalRandom.current().nextInt() | 0x10000000);
   private final ConcurrentHashMap<Long, RunningQuery> running = new ConcurrentHashMap<>();
   // Who sees and stops every statement rather than only their own: nobody until the server says who administers it
   private volatile Predicate<String>                  administrator = user -> false;
+  // The users that were removed: nobody until the server says so
+  private volatile Predicate<String>                  removedUsers  = user -> false;
 
   /**
    * Opens the entry of a statement about to run on the calling thread and publishes it there
@@ -76,7 +81,36 @@ public final class RunningQueryRegistry {
     // Before the entry is listed, so no listing sees it without its client. Never null: a surface with no client says so
     query.setClient(Objects.requireNonNull(client, "client: pass RunningQuery.Client.NONE for work that comes from no connection"));
     running.put(query.getNumericId(), query);
+    // Asked once the entry is listed: a removal that did not find it in the registry is one this sees, and the other way round.
+    // The request may have waited a long time since its user was read (for its body, for an admission slot)
+    if (user != null && removedUsers.test(user))
+      query.terminateForUserRemoval();
     return query;
+  }
+
+  /**
+   * Which users were removed: a statement opened for one of them is terminated from the start. Asked for every statement, so
+   * it must be cheap.
+   */
+  public void setRemovedUsers(final Predicate<String> removedUsers) {
+    this.removedUsers = removedUsers != null ? removedUsers : user -> false;
+  }
+
+  /**
+   * Asks every statement of {@code user}, running or queued, to stop, without waiting for any of them. For a user that was
+   * removed: {@link #setRemovedUsers} covers the statements opened after {@code openedBefore}, which are left alone here
+   * because they may belong to a user created since under the same name.
+   *
+   * @param openedBefore a reading of {@link System#nanoTime()} taken once the user was removed
+   *
+   * @return how many statements were asked to stop
+   */
+  public int terminateStatementsOf(final String user, final long openedBefore) {
+    int terminated = 0;
+    for (final RunningQuery query : running.values())
+      if (user.equals(query.getUser()) && !query.isOpenedAfter(openedBefore) && query.terminateForUserRemoval())
+        ++terminated;
+    return terminated;
   }
 
   /** Who sees and stops every statement running here; anybody else sees and stops only their own. */

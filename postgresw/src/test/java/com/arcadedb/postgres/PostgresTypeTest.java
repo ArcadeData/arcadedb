@@ -850,6 +850,24 @@ class PostgresTypeTest {
   }
 
   @Test
+  void numericTextOfAScaleBeyondTheDecimalBoundIsRefusedAndTheRestIsRead() {
+    for (final String text : new String[] { "1e999999999", "-1E+999999999", "1e-999999999", "1e100000000", "1e2001", "1e-2001" }) {
+      assertThatThrownBy(() -> PostgresType.deserialize(PostgresType.NUMERIC.code, 0, text.getBytes(StandardCharsets.UTF_8))).as(text)
+          .isInstanceOf(NumberFormatException.class);
+      assertThatThrownBy(
+          () -> PostgresType.deserialize(PostgresType.ARRAY_NUMERIC.code, 0, ("{1.5," + text + "}").getBytes(StandardCharsets.UTF_8)))
+          .as("array of " + text).isInstanceOf(NumberFormatException.class);
+    }
+
+    assertThat(PostgresType.deserialize(PostgresType.NUMERIC.code, 0, "12.50".getBytes(StandardCharsets.UTF_8)))
+        .isEqualTo(new BigDecimal("12.50"));
+    assertThat(PostgresType.deserialize(PostgresType.NUMERIC.code, 0, "1e2000".getBytes(StandardCharsets.UTF_8)))
+        .isEqualTo(new BigDecimal("1e2000"));
+    assertThat(PostgresType.deserialize(PostgresType.ARRAY_NUMERIC.code, 0, "{1.5,-3}".getBytes(StandardCharsets.UTF_8)))
+        .isEqualTo(List.of(new BigDecimal("1.5"), new BigDecimal("-3")));
+  }
+
+  @Test
   void serializeAsBinaryNumericMatchesKnownEncoding() {
     // Hand-computed against PostgreSQL's own numeric.c layout: header of four int16s (ndigits, weight, sign,
     // dscale) then ndigits base-10000 digits, most significant first.
@@ -2288,6 +2306,28 @@ class PostgresTypeTest {
     f.flip();
     assertThat(f.getInt()).isEqualTo(1);
     assertThat(f.getByte()).isEqualTo((byte) 0);
+  }
+
+  /**
+   * A number is false only when it is 0: intValue() kept the low 32 bits of a LONG and truncated the fraction of a
+   * DOUBLE, so 4294967296 and 0.5 went out as false (issue #15241).
+   */
+  @Test
+  void serializeAsBinaryBooleanReadsAnyNonZeroNumberAsTrue() {
+    for (final Object value : new Object[] { 4294967296L, Long.MIN_VALUE, 0.5d, -0.5d, BigInteger.ONE.shiftLeft(32), new BigDecimal("0.1") }) {
+      final Binary buffer = new Binary();
+      PostgresType.BOOLEAN.serializeAsBinary(PostgresType.BOOLEAN, buffer, value);
+      buffer.flip();
+      assertThat(buffer.getInt()).isEqualTo(1);
+      assertThat(buffer.getByte()).as("binary bool of %s (%s)", value, value.getClass().getSimpleName()).isEqualTo((byte) 1);
+    }
+    for (final Object value : new Object[] { 0L, 0d, BigInteger.ZERO, new BigDecimal("0.00") }) {
+      final Binary buffer = new Binary();
+      PostgresType.BOOLEAN.serializeAsBinary(PostgresType.BOOLEAN, buffer, value);
+      buffer.flip();
+      assertThat(buffer.getInt()).isEqualTo(1);
+      assertThat(buffer.getByte()).as("binary bool of %s (%s)", value, value.getClass().getSimpleName()).isEqualTo((byte) 0);
+    }
   }
 
   @Test

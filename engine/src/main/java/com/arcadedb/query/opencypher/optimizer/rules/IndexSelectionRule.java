@@ -19,7 +19,10 @@
 package com.arcadedb.query.opencypher.optimizer.rules;
 
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.executor.operators.MultiTypeNodeSeek;
+import com.arcadedb.query.opencypher.executor.operators.NodeByIdSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelDisjunctionIndexSeek;
+import com.arcadedb.query.opencypher.executor.operators.AllNodesScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelDisjunctionScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
@@ -80,7 +83,7 @@ public class IndexSelectionRule implements OptimizationRule {
   @Override
   public boolean isApplicable(final LogicalPlan logicalPlan) {
     // Always applicable - we always need to choose scan vs seek for anchor
-    return !logicalPlan.getNodes().isEmpty();
+    return !logicalPlan.getPatternNodes().isEmpty();
   }
 
   @Override
@@ -107,6 +110,20 @@ public class IndexSelectionRule implements OptimizationRule {
    */
   public PhysicalOperator createAnchorOperator(final AnchorSelection anchor) {
     final List<String> labels = anchor.getNode().getLabels();
+
+    // A node pinned by id is fetched by RID, whatever its labels (issue #12134): the seek checks them, a disjunction included
+    if (anchor.isIdSeek())
+      return new NodeByIdSeek(anchor.getVariable(), labels, anchor.getNode().isLabelDisjunction(), anchor.getIds(),
+          anchor.getEstimatedCost(), anchor.getEstimatedCardinality());
+
+    // No label: any vertex satisfies the pattern (#15730)
+    if (anchor.isMultiTypeSeek()) {
+      final AnchorSelection.MultiTypeSeek seek = anchor.getMultiTypeSeek();
+      return new MultiTypeNodeSeek(anchor.getVariable(), seek.pinned(), seek.inList(), seek.inListProperty(), anchor.getEstimatedCost(),
+          anchor.getEstimatedCardinality());
+    }
+    if (labels.isEmpty())
+      return new AllNodesScan(anchor.getVariable(), anchor.getEstimatedCost(), anchor.getEstimatedCardinality());
 
     // Label disjunction (n:A|B) requires scanning each label type separately — a composite
     // type A~B would not exist in the schema, so NodeByLabelScan would return 0 rows.
@@ -176,16 +193,10 @@ public class IndexSelectionRule implements OptimizationRule {
 
     if (anchor.useIndex()) {
       if (anchor.isRangeScan()) {
-        return new NodeIndexRangeScan(
-            anchor.getVariable(),
-            labelToUse,
-            anchor.getPropertyName(),
-            anchor.getRangePredicates(),
-            anchor.getIndex().getIndexName(),
-            anchor.getIndex().getPropertyNames(),
-            anchor.getEstimatedCost(),
-            anchor.getEstimatedCardinality()
-        );
+        final NodeIndexRangeScan scan = createRangeScan(anchor, labelToUse);
+        for (final AnchorSelection alternative : anchor.getRangeAlternatives())
+          scan.addAlternative(createRangeScan(alternative, labelToUse));
+        return scan;
       } else {
         final Object propertyValue = anchor.getPropertyValue();
         return new NodeIndexSeek(
@@ -211,6 +222,11 @@ public class IndexSelectionRule implements OptimizationRule {
       scan.setPatternProperties(anchor.getNode().getProperties());
       return scan;
     }
+  }
+
+  private static NodeIndexRangeScan createRangeScan(final AnchorSelection range, final String label) {
+    return new NodeIndexRangeScan(range.getVariable(), label, range.getPropertyName(), range.getRangePredicates(),
+        range.getIndex().getIndexName(), range.getIndex().getPropertyNames(), range.getEstimatedCost(), range.getEstimatedCardinality());
   }
 
   /**

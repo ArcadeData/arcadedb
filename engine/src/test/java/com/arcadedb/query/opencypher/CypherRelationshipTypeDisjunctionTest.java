@@ -20,12 +20,17 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression tests for relationship-type disjunction patterns in Cypher MATCH clauses.
@@ -33,6 +38,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * Reproduces GitHub issue #4480 where MATCH (a)-[:R1|R2]->(b) returned 0 rows even when
  * a relationship of type R1 (or R2) existed.
+ * <p>
+ * The nested class covers the conjunction {@code [r:R&S]} / {@code r:R&S} of relationship types.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -149,5 +156,107 @@ class CypherRelationshipTypeDisjunctionTest {
         database.command("opencypher", "CREATE (a:Z {k:'a'})-[:RX]->(b:Z {k:'b'})"));
     // Order-independent: undeclared type listed first.
     assertThat(count("MATCH (a:Z)-[:RY|RX]->(b:Z {k:'b'}) RETURN count(*) AS c")).isEqualTo(1);
+  }
+
+  /**
+   * Issue #12339: a conjunction of relationship types was true in a pattern ({@code [r:R&R]}) and false in a WHERE
+   * ({@code r:R&R}), because the WHERE answered "an edge has one type" without testing the operands. A conjunction holds when
+   * the edge type is (polymorphically, #9124) an instance of every operand. {@code [r:R&$('R')]} was refused with a message that
+   * named operators the expression does not contain.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class RelationshipTypeConjunction {
+    // Own database rather than a TestHelper: a nested TestHelper force-closes the database of the outer fixture.
+    private Database database;
+
+    @BeforeEach
+    void setUpGraph() {
+      final DatabaseFactory factory = new DatabaseFactory("./target/databases/cypher-rel-type-conjunction");
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+      database.transaction(() -> {
+        database.command("sql", "CREATE EDGE TYPE A").close();
+        database.command("sql", "CREATE EDGE TYPE B").close();
+        // C extends both A and B, so a C relationship is an instance of A and of B
+        database.command("sql", "CREATE EDGE TYPE C EXTENDS A, B").close();
+        database.command("opencypher", "CREATE (a)-[:R]->(b), (c)-[:A]->(d), (e)-[:C]->(f)").close();
+      });
+    }
+
+    @AfterEach
+    void dropGraph() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    private long count(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+
+    // Regression: #12339
+    @Test
+    void conjunctionInWhereAgreesWithThePattern() {
+      assertThat(count("MATCH ()-[r:R&R]->() RETURN count(r) AS c")).isEqualTo(1);
+      assertThat(count("MATCH ()-[r]->() WHERE r:R&R RETURN count(r) AS c")).isEqualTo(1);
+      assertThat(count("MATCH ()-[r]->() WHERE r:R:R RETURN count(r) AS c")).isEqualTo(1);
+      assertThat(count("MATCH ()-[r]->() WHERE r:R&A RETURN count(r) AS c")).isZero();
+      assertThat(count("MATCH ()-[r:R&A]->() RETURN count(r) AS c")).isZero();
+    }
+
+    // Regression: #12339
+    @Test
+    void conjunctionIsPolymorphic() {
+      assertThat(count("MATCH ()-[r]->() WHERE r:A&B RETURN count(r) AS c")).isEqualTo(1);
+      assertThat(count("MATCH ()-[r:A&B]->() RETURN count(r) AS c")).isEqualTo(1);
+      assertThat(count("MATCH ()-[r]->() WHERE r:A RETURN count(r) AS c")).isEqualTo(2);
+    }
+
+    // Regression: #12339
+    @Test
+    void conjunctionWithADynamicType() {
+      assertThat(count("MATCH ()-[r]->() WHERE r:R&$('R') RETURN count(r) AS c")).isEqualTo(1);
+      assertThat(count("MATCH ()-[r]->() WHERE r:A&$('B') RETURN count(r) AS c")).isEqualTo(1);
+      assertThat(count("MATCH ()-[r]->() WHERE r:$(['A', 'B']) RETURN count(r) AS c")).isEqualTo(1);
+      assertThat(count("MATCH ()-[r:R&$('R')]->() RETURN count(r) AS c")).isEqualTo(1);
+      assertThat(count("MATCH ()-[r:A&$('B')]->() RETURN count(r) AS c")).isEqualTo(1);
+      assertThat(count("MATCH ()-[r:R&$('A')]->() RETURN count(r) AS c")).isZero();
+    }
+
+    // Regression: #12339
+    /** A dynamic type under '!', '%' or a mix of '&' and '|' is evaluated per relationship instead of refused. */
+    @Test
+    void aDynamicTypeCombinesWithEveryOperator() {
+      assertThat(count("MATCH ()-[r:!$('R')]->() RETURN count(r) AS c")).isEqualTo(2);
+      assertThat(count("MATCH ()-[r]->() WHERE r:!$('R') RETURN count(r) AS c")).isEqualTo(2);
+      assertThat(count("MATCH ()-[r:(R|$('A'))&!$('B')]->() RETURN count(r) AS c")).isEqualTo(2);
+      assertThat(count("MATCH ()-[r:%&$('A')]->() RETURN count(r) AS c")).isEqualTo(2);
+      assertThat(count("MATCH ()-[r:R|$('A')&$('B')]->() RETURN count(r) AS c")).isEqualTo(2);
+    }
+
+    // Regression: #12339
+    @Test
+    void aDynamicLabelCombinesWithEveryOperatorOnANode() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:X), (:Y), (:X:Y)").close());
+      assertThat(count("MATCH (n:!$('X')) WHERE n:X OR n:Y RETURN count(n) AS c")).isEqualTo(1);
+      assertThat(count("MATCH (n:$('X')&!$('Y')) RETURN count(n) AS c")).isEqualTo(1);
+      assertThat(count("MATCH (n:($('X')|$('Y'))&!X) RETURN count(n) AS c")).isEqualTo(1);
+      assertThat(count("MATCH (n) WHERE n:$('X')&!$(['X', 'Y']) RETURN count(n) AS c")).isEqualTo(1);
+    }
+
+    // Regression: #12339
+    @Test
+    void aDynamicLabelInAWriteClauseUnderAnOperatorIsRefused() {
+      assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", "CREATE (n:!$('X'))").close()))
+          .isInstanceOf(CommandParsingException.class);
+      assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", "CREATE (n:$any(['X']))").close()))
+          .isInstanceOf(CommandParsingException.class);
+    }
   }
 }

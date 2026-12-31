@@ -16,21 +16,22 @@ would be a real inconsistency, not a formatting nit.
    every client on connection:
 
    ```java
-   metadata.put("server", "Neo4j/5.26.0 compatible (ArcadeDB " + Constants.getRawVersion() + ")");
+   metadata.put("server", "Neo4j/" + DbmsComponents.NEO4J_COMPATIBLE_VERSION + " compatible (ArcadeDB " + Constants.getRawVersion() + ")");
    ```
 
    `bolt/src/main/java/com/arcadedb/bolt/BoltNetworkExecutor.java:422`
    (`handleHello`).
 
-2. **Synthetic `CALL dbms.components()` response** - intercepted and
-   answered without touching the query engine:
+2. **`CALL dbms.components()` response** - the registry procedure
+   `DbmsComponents`, which answers in every position a `CALL` may stand in and
+   over every protocol; the Bolt executor serves a standalone call from it:
 
    ```java
-   syntheticResults.add(List.of("Neo4j Kernel", List.of("5.26.0"), "community"));
+   result.setProperty("versions", List.of(NEO4J_COMPATIBLE_VERSION)); // "5.26.0"
    ```
 
-   `bolt/src/main/java/com/arcadedb/bolt/BoltNetworkExecutor.java:1016-1021`
-   (`handleSystemQuery`).
+   `engine/src/main/java/com/arcadedb/query/opencypher/procedures/dbms/DbmsComponents.java`
+   (`NEO4J_COMPATIBLE_VERSION` is also the version in the HELLO `server` field).
 
 ## Why `5.26.0`
 

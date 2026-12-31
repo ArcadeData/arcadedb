@@ -24,14 +24,9 @@ import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerException;
 import com.arcadedb.server.StaticBaseServerTest;
 import com.arcadedb.server.TestServerHelper;
-import org.apache.tinkerpop.gremlin.server.channel.HttpChannelizer;
-import org.apache.tinkerpop.gremlin.server.channel.UnifiedChannelizer;
 import org.apache.tinkerpop.gremlin.server.channel.WebSocketChannelizer;
-import org.apache.tinkerpop.gremlin.server.channel.WsAndHttpChannelizer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -68,16 +63,15 @@ class Issue9749GremlinRuntimeProductionModeTest {
     return plugin;
   }
 
-  @ParameterizedTest
-  @ValueSource(classes = { WsAndHttpChannelizer.class, HttpChannelizer.class, UnifiedChannelizer.class })
-  void aRunningChannelizerThatCannotConcealRefusesTheSwitchToProduction(final Class<?> channelizer) {
-    final GremlinServerPlugin plugin = newPlugin(channelizer.getName());
+  @Test
+  void aRunningChannelizerThatCannotConcealRefusesTheSwitchToProduction() {
+    final GremlinServerPlugin plugin = newPlugin(CustomWebSocketChannelizer.class.getName());
     try {
       plugin.startService();
 
       assertThatThrownBy(() -> plugin.checkServerSettingChange(GlobalConfiguration.SERVER_MODE, "production"))
           .isInstanceOf(IllegalArgumentException.class)
-          .hasMessageContaining(channelizer.getName())
+          .hasMessageContaining(CustomWebSocketChannelizer.class.getName())
           .hasMessageContaining(GlobalConfiguration.SERVER_MODE.getKey())
           .hasMessageContaining(WebSocketChannelizer.class.getName());
     } finally {
@@ -87,7 +81,7 @@ class Issue9749GremlinRuntimeProductionModeTest {
 
   @Test
   void aRunningChannelizerThatCannotConcealAcceptsEveryOtherChange() {
-    final GremlinServerPlugin plugin = newPlugin(WsAndHttpChannelizer.class.getName());
+    final GremlinServerPlugin plugin = newPlugin(CustomWebSocketChannelizer.class.getName());
     try {
       plugin.startService();
 
@@ -117,7 +111,7 @@ class Issue9749GremlinRuntimeProductionModeTest {
 
   @Test
   void aStoppedPluginNoLongerRefusesTheSwitch() {
-    final GremlinServerPlugin plugin = newPlugin(HttpChannelizer.class.getName());
+    final GremlinServerPlugin plugin = newPlugin(CustomWebSocketChannelizer.class.getName());
     plugin.startService();
     plugin.stopService();
 
@@ -128,7 +122,7 @@ class Issue9749GremlinRuntimeProductionModeTest {
   void aStartThatFailedToBindNoLongerRefusesTheSwitch() throws Exception {
     // The channelizer is recorded before the server is built, so a failed start must release it with the server
     final int port = StaticBaseServerTest.allocateFreePorts(1)[0];
-    final GremlinServerPlugin plugin = newPlugin(WsAndHttpChannelizer.class.getName(), port);
+    final GremlinServerPlugin plugin = newPlugin(CustomWebSocketChannelizer.class.getName(), port);
     try (final ServerSocket holder = new ServerSocket()) {
       holder.setReuseAddress(false);
       holder.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port));
@@ -144,7 +138,7 @@ class Issue9749GremlinRuntimeProductionModeTest {
 
   @Test
   void aPluginThatNeverStartedDoesNotRefuseTheSwitch() {
-    assertThatCode(() -> newPlugin(HttpChannelizer.class.getName()).checkServerSettingChange(GlobalConfiguration.SERVER_MODE,
+    assertThatCode(() -> newPlugin(CustomWebSocketChannelizer.class.getName()).checkServerSettingChange(GlobalConfiguration.SERVER_MODE,
         "production")).doesNotThrowAnyException();
   }
 }

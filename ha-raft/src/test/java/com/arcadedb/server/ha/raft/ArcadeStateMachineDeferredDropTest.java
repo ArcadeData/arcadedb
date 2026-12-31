@@ -23,6 +23,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.BootstrapFingerprint;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.schema.Type;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -158,6 +159,35 @@ class ArcadeStateMachineDeferredDropTest {
 
     gate.countDown();
     awaitGone(staged);
+  }
+
+  /**
+   * Issue #16272: the external buckets kept on another path are set aside with the directory, so the name is free for a database that
+   * keeps its own there, and they are deleted with it.
+   */
+  @Test
+  void theExternalBucketsOnAnotherPathAreDroppedToo(@TempDir final Path root) throws Exception {
+    GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue(root.toString());
+    try {
+      localDatabase.transaction(() -> localDatabase.getSchema().getType("Doc").createProperty("payload", Type.STRING).setExternal(true));
+      localDatabase.transaction(() -> localDatabase.newDocument("Doc").set("payload", "tiered").save());
+      assertThat(root.resolve(DB_NAME).toFile().list()).isNotEmpty();
+
+      final CountDownLatch gate = new CountDownLatch(1);
+      executor.submit(() -> gate.await(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS));
+
+      applyDrop(newStateMachine());
+
+      final Path staged = findStagingDirectory();
+      assertThat(root.resolve(DB_NAME)).as("the name is free for a new database").doesNotExist();
+      assertThat(root.resolve(staged.getFileName()).toFile().list()).as("the physical delete must still be pending").isNotEmpty();
+
+      gate.countDown();
+      awaitGone(staged);
+      assertThat(root).isEmptyDirectory();
+    } finally {
+      GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.reset();
+    }
   }
 
   /**

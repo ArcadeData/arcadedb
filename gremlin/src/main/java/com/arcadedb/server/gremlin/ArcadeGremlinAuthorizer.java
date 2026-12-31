@@ -18,6 +18,9 @@
  */
 package com.arcadedb.server.gremlin;
 
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.gremlin.GremlinTailLimit;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -84,6 +87,8 @@ public class ArcadeGremlinAuthorizer implements Authorizer {
   private static final Set<String> SOURCE_OPERATORS = sourceOperators();
 
   private static final Rule LAMBDA                  = value -> value instanceof Lambda;
+  private static final Rule LARGE_TAIL              = value -> value instanceof Bytecode bytecode && isPastElementLimit(
+      GremlinTailLimit.largestTail(bytecode));
   private static final Rule UNSUPPORTED_INSTRUCTION = value -> value instanceof Bytecode bytecode && unsupportedOperator(bytecode) != null;
 
   private ArcadeDBServer server;
@@ -117,6 +122,10 @@ public class ArcadeGremlinAuthorizer implements Authorizer {
     if (!ServerSecurityUser.isServerAdministrator(securityUser.getName()) && containsLambda(bytecode, 0))
       throw new AuthorizationException(
           "User '" + securityUser.getName() + "' is not authorized to use lambdas: they are evaluated as Groovy code, which is reserved to the server administrator");
+
+    if (scan(bytecode, 0, LARGE_TAIL) != null)
+      throw new AuthorizationException("The limit of allowed elements for in-heap tail() is exceeded. You can set "
+          + GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey() + " to increase this limit");
     return bytecode;
   }
 
@@ -143,6 +152,14 @@ public class ArcadeGremlinAuthorizer implements Authorizer {
           + GREMLIN_LANG + "' or send a bytecode traversal");
 
     checkTraversalSources(securityUser, msg.getArgs().get(Tokens.ARGS_ALIASES));
+
+    // THE DATABASE OF THE REQUEST IS NOT KNOWN YET: THIS READS THE GLOBAL LIMIT, AND THE ONE OF THE DATABASE APPLIES WHEN THE STEP RUNS
+    if (GREMLIN_LANG.equals(language) && msg.getArgs().get(Tokens.ARGS_GREMLIN) instanceof String script)
+      try {
+        GremlinTailLimit.check(null, script, msg.getArgs().get(Tokens.ARGS_BINDINGS) instanceof Map<?, ?> bindings ? bindings : null);
+      } catch (final HeapLimitExceededException e) {
+        throw new AuthorizationException(e.getMessage(), e);
+      }
   }
 
   /**
@@ -277,6 +294,11 @@ public class ArcadeGremlinAuthorizer implements Authorizer {
         return refused;
     }
     return null;
+  }
+
+  private static boolean isPastElementLimit(final long elements) {
+    final long limit = GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getValueAsLong();
+    return limit > 0 && elements > limit;
   }
 
   /** The first operator of the bytecode that a client driver does not record, or {@code null} when there is none. */

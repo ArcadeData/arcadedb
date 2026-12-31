@@ -9,6 +9,7 @@ import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.FunctionLibraryDefinition;
 import com.arcadedb.function.FunctionLibraryFactory;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.DDLExecutionPlan;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -57,6 +58,14 @@ public class DefineFunctionStatement extends SimpleExecStatement {
           "DEFINE FUNCTION " + libraryName.getStringValue() + "." + functionName.getStringValue()
               + " requires a LANGUAGE (sql, js or opencypher)");
 
+    // A call by the name of a built-in always runs the built-in: the definition is refused before anything is built. The schema
+    // checks it again, as it does the language below
+    try {
+      FunctionLibraryFactory.checkNotBuiltInName(libraryName.getStringValue(), functionName.getStringValue());
+    } catch (final IllegalArgumentException e) {
+      throw new CommandSQLParsingException(e.getMessage());
+    }
+
     // Only built here, so an unknown language is reported as a parse error. It is registered by the schema, and
     // only once the function has been accepted into it.
     final FunctionLibraryDefinition newLibrary;
@@ -99,7 +108,13 @@ public class DefineFunctionStatement extends SimpleExecStatement {
     // Registered through the schema, which persists the definition so it survives a restart (issue #5121) and, under
     // HA, replicates it to every node (issue #8404). A definition the library rejects is neither persisted nor
     // replicated.
-    ((LocalSchema) database.getSchema()).defineFunction(libraryName.getStringValue(), newLibrary, f);
+    final long schemaChanges = DDLExecutionPlan.schemaChangesOf(database);
+    try {
+      ((LocalSchema) database.getSchema()).defineFunction(libraryName.getStringValue(), newLibrary, f);
+    } finally {
+      // The definition is a schema save no rollback takes back, so a retry must not replay the block (issue #15233, as #14550)
+      DDLExecutionPlan.reportSchemaChangeSince(database, schemaChanges);
+    }
 
     return new InternalResultSet().add(
         new ResultInternal(context.getDatabase()).setProperty("operation", "create function").setProperty("libraryName", libraryName.getStringValue())

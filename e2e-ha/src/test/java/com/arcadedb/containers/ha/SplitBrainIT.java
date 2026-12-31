@@ -601,8 +601,10 @@ class SplitBrainIT extends ContainersTestTemplate {
         .until(() -> findLeaderIndex(quorumLostServers) < 0);
 
     // Note: addUserAndPhotos swallows all exceptions, so we cannot detect Raft rejections here.
+    // One write only: a node with no leader answers a retryable 503 after waiting for one (issue #14300), and the client
+    // tries again, so each refused write takes over a minute of the method timeout.
     logger.info("Attempting write without quorum (should be rejected by Raft - leader stepped down)");
-    db0.addUserAndPhotos(10, 10);
+    db0.addUserAndPhotos(1, 0);
     logger.info("Write attempt without quorum completed (errors swallowed internally by addUserAndPhotos)");
 
     // After Docker network disconnect, gRPC channels on the disconnected nodes AND on node 0

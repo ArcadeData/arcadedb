@@ -166,4 +166,18 @@ public class ShowCommandTailBoundsIT extends BaseBoltServerTest {
    */
   private static final String LONG_TAIL = "CALL dbms.components() YIELD name UNWIND range(1, 5000) AS a UNWIND range(1, 5000) AS b "
       + "WITH a, b WHERE (a + b) % 7 = 0 RETURN count(*) AS c";
+
+  @Test
+  void aCommandOverTheMaximumLengthIsRefused() {
+    getServerDatabase(0, getDatabaseName()).getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_STATEMENT_LENGTH, 1000L);
+    try (final Driver driver = getDriver(); final Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
+      final String comment = " /*" + "x".repeat(1000) + "*/";
+      for (final String query : List.of("SHOW DATABASES" + comment, "SHOW DATABASES YIELD name" + comment, "RETURN 1 AS v" + comment))
+        assertThatThrownBy(() -> session.run(query).list()).as(query.substring(0, 25)).isInstanceOf(ClientException.class)
+            .hasMessageContaining("arcadedb.queryMaxStatementLength");
+
+      // The connection answers the next statement
+      assertThat(session.run("SHOW DATABASES YIELD name").list()).isNotEmpty();
+    }
+  }
 }

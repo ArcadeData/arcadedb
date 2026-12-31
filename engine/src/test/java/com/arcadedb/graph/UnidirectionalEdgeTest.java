@@ -278,8 +278,9 @@ class UnidirectionalEdgeTest {
       loadWithNewEdge();
       database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 100L);
       try {
+        // WITH pins the walk to the tag: without it the plan starts from the sources and needs no lookup (issue #15730)
         assertThatThrownBy(() -> sum("opencypher",
-            "MATCH (t:Tag) WHERE t.name = 't3' MATCH (t)<-[:TAGGED_WITH]-(q) RETURN count(q) AS n"))
+            "MATCH (t:Tag) WHERE t.name = 't3' WITH t MATCH (t)<-[:TAGGED_WITH]-(q) RETURN count(q) AS n"))
             .hasMessageContaining("incoming-edge lookup over the unidirectional edge type TAGGED_WITH")
             .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey());
       } finally {
@@ -526,8 +527,9 @@ class UnidirectionalEdgeTest {
       final RID tag = database.query("sql", "SELECT FROM Tag WHERE name = 't3'").next().getIdentity().get();
       final long scansBefore = IncomingEdgeLookup.getScansTaken();
       long rows = 0;
+      // WITH pins the walk to the tag: without it the plan starts from the sources and needs no lookup (issue #15730)
       try (final ResultSet rs = database.query("opencypher",
-          "MATCH (t:Tag) MATCH (t)<-[:TAGGED_WITH]-(q) RETURN t.name AS tag, q.qid AS qid")) {
+          "MATCH (t:Tag) WITH t MATCH (t)<-[:TAGGED_WITH]-(q) RETURN t.name AS tag, q.qid AS qid")) {
         while (rs.hasNext()) {
           rs.next();
           if (++rows == 1) {
@@ -559,15 +561,16 @@ class UnidirectionalEdgeTest {
       database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 100L);
       try {
         // FOLLOWS_ONE_WAY (5 edges) fits, TAGGED_WITH (800) does not: the whole walk fails, loudly
+        // WITH pins the walk to the tag: without it the plan starts from the sources and needs no lookup (issue #15730)
         assertThatThrownBy(() -> sum("opencypher",
-            "MATCH (t:Tag) WHERE t.name = 't3' MATCH (t)<-[:FOLLOWS_ONE_WAY|TAGGED_WITH]-(q) RETURN count(q) AS n"))
+            "MATCH (t:Tag) WHERE t.name = 't3' WITH t MATCH (t)<-[:FOLLOWS_ONE_WAY|TAGGED_WITH]-(q) RETURN count(q) AS n"))
             .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey());
       } finally {
         database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, -1L);
       }
       // And the next query, with no cap, answers both types
       assertThat(sum("opencypher",
-          "MATCH (t:Tag) WHERE t.name = 't3' MATCH (t)<-[:FOLLOWS_ONE_WAY|TAGGED_WITH]-(q) RETURN count(q) AS n"))
+          "MATCH (t:Tag) WHERE t.name = 't3' WITH t MATCH (t)<-[:FOLLOWS_ONE_WAY|TAGGED_WITH]-(q) RETURN count(q) AS n"))
           .isEqualTo(tagDegree("t3") + 5);
     }
 

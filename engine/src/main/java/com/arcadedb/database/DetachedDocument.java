@@ -24,6 +24,7 @@ import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONObject;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -39,10 +40,13 @@ import static com.arcadedb.schema.Property.RID_PROPERTY;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class DetachedDocument extends BaseDocument {
-  protected Map<String, Object> map;
+  protected     Map<String, Object> map;
+  /** Whether the source is an embedded document or a copy of one: such a copy has no identity and is equal by content (#15280). */
+  private final boolean             embeddedContent;
 
   protected DetachedDocument(final Document source) {
     super(null, source.getType(), source.getIdentity(), null);
+    this.embeddedContent = isEmbeddedContent(source);
     init(source);
   }
 
@@ -53,7 +57,17 @@ public class DetachedDocument extends BaseDocument {
    */
   protected DetachedDocument(final Document source, final Map<String, Object> properties) {
     super(null, source.getType(), source.getIdentity(), null);
+    this.embeddedContent = isEmbeddedContent(source);
     this.map = properties;
+  }
+
+  private static boolean isEmbeddedContent(final Document source) {
+    return source.getIdentity() == null && source instanceof BaseRecord record && record.isEmbeddedContent();
+  }
+
+  @Override
+  protected boolean isEmbeddedContent() {
+    return embeddedContent;
   }
 
   private void init(final Document sourceDocument) {
@@ -63,26 +77,36 @@ public class DetachedDocument extends BaseDocument {
 
       Object value = entry.getValue();
 
-      if (value instanceof List list) {
-        for (int i = 0; i < list.size(); i++) {
-          final Object embValue = list.get(i);
-          if (embValue instanceof EmbeddedDocument document)
-            ((List) value).set(i, document.detach());
-        }
-      } else if (value instanceof Map) {
-        final Map<String, Object> map = (Map<String, Object>) value;
-
-        for (final Map.Entry<String, Object> subentry : map.entrySet()) {
-          final Object embValue = subentry.getValue();
-          if (embValue instanceof EmbeddedDocument document)
-            map.put(subentry.getKey(), document.detach());
-        }
-
-      } else if (value instanceof EmbeddedDocument document)
+      if (value instanceof List<?> list)
+        value = detachEmbeddedItems(list);
+      else if (value instanceof Map<?, ?> subMap)
+        value = detachEmbeddedValues(subMap);
+      else if (value instanceof EmbeddedDocument document)
         value = document.detach();
 
       this.map.put(entry.getKey(), value);
     }
+  }
+
+  /**
+   * A copy of the list with its embedded documents detached. The list may be the source's own (a {@link MutableDocument} hands out its
+   * values): detaching into it left the source holding the detached copies instead of its embedded documents, and sharing it let a later
+   * change of the source change the copy, and so the content hash code of a detached embedded document (found with issue #15280). The
+   * copy is one level deep, as {@link DocumentIndexer}'s snapshot is.
+   */
+  private static List<Object> detachEmbeddedItems(final List<?> list) {
+    final List<Object> copy = new ArrayList<>(list.size());
+    for (final Object item : list)
+      copy.add(item instanceof EmbeddedDocument document ? document.detach() : item);
+    return copy;
+  }
+
+  /** The map counterpart of {@link #detachEmbeddedItems(List)}. */
+  private static Map<Object, Object> detachEmbeddedValues(final Map<?, ?> map) {
+    final Map<Object, Object> copy = new LinkedHashMap<>(map.size());
+    for (final Map.Entry<?, ?> entry : map.entrySet())
+      copy.put(entry.getKey(), entry.getValue() instanceof EmbeddedDocument document ? document.detach() : entry.getValue());
+    return copy;
   }
 
   @Override
@@ -125,11 +149,12 @@ public class DetachedDocument extends BaseDocument {
   }
 
   /**
-   * @return
+   * The properties this copy holds, as {@link #toMap(boolean)} without the metadata. It used to answer an empty map, so a detached copy
+   * of a detached document had no property at all (found with issue #15280).
    */
   @Override
-  public Map<String, Object> propertiesAsMap() {
-    return Map.of();
+  public synchronized Map<String, Object> propertiesAsMap() {
+    return map != null ? Collections.unmodifiableMap(map) : Map.of();
   }
 
   @Override

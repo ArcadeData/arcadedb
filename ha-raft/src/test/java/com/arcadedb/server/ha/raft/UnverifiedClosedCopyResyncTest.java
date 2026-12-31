@@ -232,7 +232,7 @@ class UnverifiedClosedCopyResyncTest {
       closeLocally(DB_NAME);
       final DatabaseReconciler reconciler = new DatabaseReconciler() {
         @Override
-        LeaderDatabaseQuery.BootstrapState fetchBootstrapState(final String leaderPeerId, final String leaderHttpAddr, final String leaderHttpsAddr,
+        LeaderDatabaseQuery.BootstrapState fetchLeaderDatabases(final String leaderPeerId, final String leaderHttpAddr, final String leaderHttpsAddr,
             final String clusterToken) {
           return new LeaderDatabaseQuery.BootstrapState(List.of(), TermIndex.valueOf(3L, 40L));
         }

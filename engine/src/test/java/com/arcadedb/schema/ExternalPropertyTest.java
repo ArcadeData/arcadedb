@@ -31,6 +31,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.Result;
@@ -42,6 +43,9 @@ import com.arcadedb.utility.FileUtils;
 
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -54,6 +58,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -822,7 +827,7 @@ class ExternalPropertyTest extends TestHelper {
     final List<Object> readBack = loaded.getList("tags");
     assertThat(readBack).containsExactlyElementsOf(tags);
 
-    // Update the list in-place: only the external blob changes; the main record's pointer stays valid.
+    // Update the list in-place: the external blob is rewritten and the main record's pointer stays valid.
     final List<Object> updated = new ArrayList<>(tags);
     updated.add("appended");
     database.transaction(() -> {
@@ -1293,5 +1298,193 @@ class ExternalPropertyTest extends TestHelper {
 
     assertThat(externalBucket.count()).as("serializeForRead must not write to the external bucket")
         .isEqualTo(extCountBefore);
+  }
+
+  /**
+   * Issue #15897: a concurrent change of an EXTERNAL property must conflict like a normal property. The blob
+   * used to be updated in place behind the same TYPE_EXTERNAL pointer, so the main record stayed byte-for-byte
+   * identical and the second commit silently overwrote the first change (and a delete went through the same
+   * way).
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  @Timeout(30)
+  void concurrentChangeOfExternalPropertyIsAConflict(final boolean external) throws Exception {
+    database.getSchema().createDocumentType("Doc").createProperty("v", Type.STRING).setExternal(external);
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("Doc").set("v", "old").save().getIdentity());
+
+    database.begin();
+    try {
+      final Document doc = database.lookupByRID(rid[0], true).asDocument();
+      final String v = doc.getString("v");
+
+      // another transaction changes the property and commits
+      final Thread other = new Thread(() -> database.transaction(
+          () -> database.lookupByRID(rid[0], true).asDocument().modify().set("v", "new").save()));
+      other.start();
+      other.join();
+
+      assertThatThrownBy(() -> {
+        doc.modify().set("v", v + "+").save();
+        database.commit();
+      }).isInstanceOf(ConcurrentModificationException.class);
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+
+    // the first change is the one that survives, and the external bucket holds exactly one blob for it
+    database.transaction(() ->
+        assertThat(database.lookupByRID(rid[0], true).asDocument().getString("v")).isEqualTo("new"));
+    if (external) {
+      final DocumentType type = database.getSchema().getType("Doc");
+      final Integer extBucketId = ((LocalDocumentType) type).getExternalBucketIdFor(rid[0].getBucketId());
+      final LocalBucket externalBucket = ((LocalSchema) database.getSchema().getEmbedded()).getBucketById(extBucketId);
+      assertThat(externalBucket.count()).as("one blob per value, none orphaned").isEqualTo(1L);
+    }
+  }
+
+  /** Issue #15897, delete arm: deleting a record whose EXTERNAL value changed concurrently is a conflict too. */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  @Timeout(30)
+  void concurrentChangeOfExternalPropertyConflictsWithDelete(final boolean external) throws Exception {
+    database.getSchema().createDocumentType("Doc").createProperty("v", Type.STRING).setExternal(external);
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("Doc").set("v", "old").save().getIdentity());
+
+    database.begin();
+    try {
+      final Document doc = database.lookupByRID(rid[0], true).asDocument();
+      assertThat(doc.getString("v")).isEqualTo("old");
+
+      final Thread other = new Thread(() -> database.transaction(
+          () -> database.lookupByRID(rid[0], true).asDocument().modify().set("v", "new").save()));
+      other.start();
+      other.join();
+
+      assertThatThrownBy(() -> {
+        doc.delete();
+        database.commit();
+      }).isInstanceOf(ConcurrentModificationException.class);
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+  }
+
+  /** Issue #15897: the concurrent change lands after our save() but before commit - still a conflict. */
+  @Test
+  @Timeout(30)
+  void externalChangeBetweenSaveAndCommitIsAConflict() throws Exception {
+    database.getSchema().createDocumentType("Doc").createProperty("v", Type.STRING).setExternal(true);
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("Doc").set("v", "old").save().getIdentity());
+
+    database.begin();
+    try {
+      database.lookupByRID(rid[0], true).asDocument().modify().set("v", "mine").save();
+
+      final Thread other = new Thread(() -> database.transaction(
+          () -> database.lookupByRID(rid[0], true).asDocument().modify().set("v", "new").save()));
+      other.start();
+      other.join();
+
+      assertThatThrownBy(() -> database.commit()).isInstanceOf(ConcurrentModificationException.class);
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+    database.transaction(() ->
+        assertThat(database.lookupByRID(rid[0], true).asDocument().getString("v")).isEqualTo("new"));
+  }
+
+  /** Issue #15897: saving the same EXTERNAL record twice in one transaction leaves one blob. */
+  @Test
+  @Timeout(30)
+  void savingExternalRecordTwiceInOneTransaction() {
+    database.getSchema().createDocumentType("Doc").createProperty("v", Type.STRING).setExternal(true);
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("Doc").set("v", "old").save().getIdentity());
+
+    database.transaction(() -> {
+      final Document doc = database.lookupByRID(rid[0], true).asDocument();
+      doc.modify().set("v", "second").save();
+      doc.modify().set("v", "third").save();
+    });
+
+    database.transaction(() ->
+        assertThat(database.lookupByRID(rid[0], true).asDocument().getString("v")).isEqualTo("third"));
+    final DocumentType type = database.getSchema().getType("Doc");
+    final Integer extBucketId = ((LocalDocumentType) type).getExternalBucketIdFor(rid[0].getBucketId());
+    final LocalBucket externalBucket = ((LocalSchema) database.getSchema().getEmbedded()).getBucketById(extBucketId);
+    assertThat(externalBucket.count()).as("exactly one live blob").isEqualTo(1L);
+  }
+
+  /** Issue #15897: an update that does not touch the EXTERNAL property keeps its value and its single blob. */
+  @Test
+  @Timeout(30)
+  void updateNotTouchingExternalPropertyKeepsBlob() {
+    final DocumentType type = database.getSchema().createDocumentType("Doc");
+    type.createProperty("v", Type.STRING).setExternal(true);
+    type.createProperty("n", Type.INTEGER);
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("Doc").set("v", "keep").set("n", 1).save().getIdentity());
+
+    database.transaction(() -> database.lookupByRID(rid[0], true).asDocument().modify().set("n", 2).save());
+
+    database.transaction(() -> {
+      final Document doc = database.lookupByRID(rid[0], true).asDocument();
+      assertThat(doc.getString("v")).isEqualTo("keep");
+      assertThat(doc.getInteger("n")).isEqualTo(2);
+    });
+    final Integer extBucketId = ((LocalDocumentType) type).getExternalBucketIdFor(rid[0].getBucketId());
+    final LocalBucket externalBucket = ((LocalSchema) database.getSchema().getEmbedded()).getBucketById(extBucketId);
+    assertThat(externalBucket.count()).isEqualTo(1L);
+  }
+
+  /**
+   * Issue #15897: a reader holding an image older than a concurrent change resolves the EXTERNAL value through the slot that image
+   * names. The slot stays the one of the property, so the reader never gets nothing, nor the value of another record stored in a slot
+   * the change freed.
+   */
+  @Test
+  @Timeout(30)
+  void aReaderOfAnOlderImageNeverReadsTheValueOfAnotherRecord() throws Exception {
+    database.getSchema().createDocumentType("Doc", 1).createProperty("v", Type.STRING).setExternal(true);
+    final RID rid = insertDoc("old");
+
+    database.begin();
+    try {
+      final Document doc = database.lookupByRID(rid, true).asDocument();
+      inOtherThread(() -> {
+        updateDoc(rid, "new");
+        for (int i = 0; i < 10; i++)
+          insertDoc("foreign");
+      });
+      assertThat(doc.getString("v")).isEqualTo("new");
+    } finally {
+      database.rollback();
+    }
+  }
+
+  private RID insertDoc(final String v) {
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("Doc").set("v", v).save().getIdentity());
+    return rid[0];
+  }
+
+  private void updateDoc(final RID rid, final Object v) {
+    database.transaction(() -> database.lookupByRID(rid, true).asDocument().modify().set("v", v).save());
+  }
+
+  private static void inOtherThread(final Runnable work) throws InterruptedException {
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread other = new Thread(work);
+    other.setUncaughtExceptionHandler((t, e) -> failure.set(e));
+    other.start();
+    other.join();
+    assertThat(failure.get()).isNull();
   }
 }

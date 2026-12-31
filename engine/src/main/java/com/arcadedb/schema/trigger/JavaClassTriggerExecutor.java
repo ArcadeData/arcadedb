@@ -21,20 +21,22 @@ package com.arcadedb.schema.trigger;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.log.LogManager;
-
-import java.util.logging.Level;
+import com.arcadedb.schema.CreatorScope;
+import com.arcadedb.schema.Trigger;
 
 /**
  * Executor for Java class-based triggers.
  * <p>
  * This executor loads a user-provided Java class that implements the {@link JavaTrigger} interface
  * and delegates execution to it. This is the fastest trigger option as it executes native Java code
- * without any parsing or interpretation overhead.
+ * without any parsing or interpretation overhead. It runs as the creator of the trigger, whoever fired it, see {@link CreatorScope}.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class JavaClassTriggerExecutor implements TriggerExecutor {
+  private final Trigger trigger;
   private final String triggerName;
   private final String className;
   private final JavaTrigger instance;
@@ -42,17 +44,17 @@ public class JavaClassTriggerExecutor implements TriggerExecutor {
   /**
    * Create a new Java class trigger executor.
    *
-   * @param triggerName The name of the trigger (for logging)
-   * @param className   The fully qualified class name to instantiate
+   * @param trigger The trigger, whose action is the fully qualified name of the class to instantiate
    * @throws TriggerExecutionException if the class cannot be loaded or instantiated
    */
-  public JavaClassTriggerExecutor(final String triggerName, final String className) {
-    this.triggerName = triggerName;
-    this.className = className;
+  public JavaClassTriggerExecutor(final Trigger trigger) {
+    this.trigger = trigger;
+    this.triggerName = trigger.getName();
+    this.className = trigger.getActionCode();
 
     try {
-      // Load the class
-      final Class<?> clazz = Class.forName(className);
+      // Load the class without initializing it: only a JavaTrigger runs its static initializer
+      final Class<?> clazz = Class.forName(className, false, JavaClassTriggerExecutor.class.getClassLoader());
 
       // Verify it implements JavaTrigger
       if (!JavaTrigger.class.isAssignableFrom(clazz)) {
@@ -71,7 +73,7 @@ public class JavaClassTriggerExecutor implements TriggerExecutor {
           "Trigger class '" + className + "' must have a public no-argument constructor", e);
     } catch (final TriggerExecutionException e) {
       throw e;
-    } catch (final Exception e) {
+    } catch (final Exception | LinkageError e) {
       throw new TriggerExecutionException(
           "Failed to instantiate trigger class '" + className + "': " + e.getMessage(), e);
     }
@@ -79,13 +81,20 @@ public class JavaClassTriggerExecutor implements TriggerExecutor {
 
   @Override
   public boolean execute(final Database database, final Record record, final Record oldRecord) {
-    try {
+    final int outerNesting = UserCodeNesting.enter(database, "Java trigger", triggerName);
+    try (final CreatorScope scope = CreatorScope.openForTrigger(database, trigger.getCreator(), triggerName, true)) {
+      scope.checkMayReceive(record);
+      scope.checkMayReceive(oldRecord);
       return instance.execute(database, record, oldRecord);
+    } catch (final UserCodeNesting.UserCodeNestingException e) {
+      throw e;
     } catch (final Exception e) {
-      LogManager.instance().log(this, Level.SEVERE,
+      LogManager.instance().log(this, TriggerFailures.logLevel(e),
           "Error executing Java trigger '%s' (class: %s): %s", e, triggerName, className, e.getMessage());
       throw new TriggerExecutionException(
           "Java trigger '" + triggerName + "' (class: " + className + ") failed: " + e.getMessage(), e);
+    } finally {
+      UserCodeNesting.exit(outerNesting);
     }
   }
 
@@ -95,13 +104,19 @@ public class JavaClassTriggerExecutor implements TriggerExecutor {
    */
   @Override
   public boolean executeBeforeRead(final Database database, final RID rid) {
-    try {
+    final int outerNesting = UserCodeNesting.enter(database, "Java trigger", triggerName);
+    // No record was read yet, so there is none to check the creator for: the class receives the RID alone
+    try (final CreatorScope ignored = CreatorScope.openForTrigger(database, trigger.getCreator(), triggerName, true)) {
       return instance.executeBeforeRead(database, rid);
+    } catch (final UserCodeNesting.UserCodeNestingException e) {
+      throw e;
     } catch (final Exception e) {
-      LogManager.instance().log(this, Level.SEVERE,
+      LogManager.instance().log(this, TriggerFailures.logLevel(e),
           "Error executing Java trigger '%s' (class: %s): %s", e, triggerName, className, e.getMessage());
       throw new TriggerExecutionException(
           "Java trigger '" + triggerName + "' (class: " + className + ") failed: " + e.getMessage(), e);
+    } finally {
+      UserCodeNesting.exit(outerNesting);
     }
   }
 

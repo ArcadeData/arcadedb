@@ -70,11 +70,15 @@ public class AuthApiSpec implements OpenApiContributor {
   private PathItem createLogoutPath() {
     final Operation post = SpecBuilders.operation("logout", "Auth",
         "Invalidate the current authentication session",
-        "Invalidates the session token presented on the Authorization header. Answers 204 with no body.");
+        """
+            Invalidates the session token presented on the Authorization header. Answers 204 with no body. \
+            In a cluster, answers 503 with Retry-After when the server that issued the session did not confirm: \
+            the logout is not complete and is to be repeated with the same token.""");
     final ApiResponses responses = new ApiResponses();
     responses.addApiResponse("204", SpecBuilders.emptyResponse("Session invalidated"));
     responses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
     responses.addApiResponse("500", SpecBuilders.errorResponse("Internal server error"));
+    responses.addApiResponse("503", SpecBuilders.errorResponse("The logout is not complete yet, retry"));
     post.setResponses(responses);
 
     final PathItem pathItem = new PathItem();

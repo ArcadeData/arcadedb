@@ -45,7 +45,7 @@ concurrency:
 jobs:
   no-tracked-file-ignored:
     name: No tracked file matches .gitignore
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim   # a small job: a separate runner pool, so it never queues behind the full CI
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

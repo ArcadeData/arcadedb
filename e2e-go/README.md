@@ -53,6 +53,8 @@ Requirements:
   `ARCADEDB_DOCKER_IMAGE` to the image to test. In CI the branch-built image is
   `docker load`ed under the tag passed via `ARCADEDB_DOCKER_IMAGE`. To build the
   branch image locally: `./mvnw install -Pdocker -DskipTests -pl bolt,package -am`.
+- Access to GitHub, where the server imports the OpenBeer dataset from when it starts,
+  or `ARCADEDB_E2E_DATASET` set to the path of a local copy of `OpenBeer.gz`, as in CI.
 - Docker (the suite uses [`testcontainers-go`](https://golang.testcontainers.org/)).
 - For the TLS scenarios (`CONN-002`, `CONN-005`): a JDK `keytool` on `PATH` and
   `docker build` (a throwaway self-signed keystore/truststore is generated and

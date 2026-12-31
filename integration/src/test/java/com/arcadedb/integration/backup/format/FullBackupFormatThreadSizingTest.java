@@ -18,6 +18,12 @@
  */
 package com.arcadedb.integration.backup.format;
 
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.integration.backup.BackupSettings;
+import com.arcadedb.integration.importer.ConsoleLogger;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -52,5 +58,21 @@ class FullBackupFormatThreadSizingTest {
   @ValueSource(ints = {0, -1})
   void neverReturnsAnUnusableThreadCount(final int availableProcessors) {
     assertThat(FullBackupFormat.autoCompressionThreads(availableProcessors)).isEqualTo(1);
+  }
+
+  @Test
+  void databaseSettingIsBoundedByTheAvailableProcessors() {
+    try (final DatabaseFactory factory = new DatabaseFactory("target/databases/backup-thread-sizing")) {
+      final DatabaseInternal database = (DatabaseInternal) factory.create();
+      try {
+        database.getConfiguration().setValue(GlobalConfiguration.BACKUP_COMPRESSION_THREADS, 256);
+
+        final FullBackupFormat format = new FullBackupFormat(database, new BackupSettings(), new ConsoleLogger(0));
+
+        assertThat(format.resolveThreads()).isEqualTo(Math.min(256, Runtime.getRuntime().availableProcessors()));
+      } finally {
+        database.drop();
+      }
+    }
   }
 }
