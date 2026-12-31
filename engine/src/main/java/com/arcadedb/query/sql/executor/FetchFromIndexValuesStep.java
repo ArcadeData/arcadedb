@@ -40,9 +40,9 @@ public class FetchFromIndexValuesStep extends FetchFromIndexStep {
   @Override
   public String prettyPrint(final int depth, final int indent) {
     if (isOrderAsc()) {
-      return ExecutionStepInternal.getIndent(depth, indent) + "+ FETCH FROM INDEX VALUES ASC " + index.getName();
+      return ExecutionStepInternal.getIndent(depth, indent) + "+ FETCH FROM INDEX VALUES ASC " + indexName;
     } else {
-      return ExecutionStepInternal.getIndent(depth, indent) + "+ FETCH FROM INDEX VALUES DESC " + index.getName();
+      return ExecutionStepInternal.getIndent(depth, indent) + "+ FETCH FROM INDEX VALUES DESC " + indexName;
     }
   }
 

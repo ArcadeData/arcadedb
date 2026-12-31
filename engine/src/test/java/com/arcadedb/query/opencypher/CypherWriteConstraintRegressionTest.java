@@ -750,4 +750,157 @@ class CypherWriteConstraintRegressionTest {
       }
     }
   }
+
+  /**
+   * Issue #14509: a label item of a SET clause moves the node to the composite type of the new label at once, and that write ran the
+   * MANDATORY check of the new label on the node as it was before the items that follow the label item, so the order of the items
+   * decided whether the clause was accepted ({@code SET n:E, n.k = 1} refused, {@code SET n.k = 1, n:E} accepted) although the
+   * final record is the same. The check is made once the clause has applied every item, as it is for the items of a clause that
+   * creates the node. A clause that leaves the constraint unmet is still refused, and leaves the stored state as it was.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class LabelItemBeforeTheMandatoryProperty extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.command("opencypher", "CREATE (:E {k: 1}), (:X {id: 1}), (:X {id: 2}), (:X {id: 3}), (:X {id: 4}), (:X {id: 5})");
+      database.command("opencypher", "CREATE CONSTRAINT FOR (n:E) REQUIRE n.k IS NOT NULL");
+      database.command("opencypher", "CREATE CONSTRAINT FOR (n:F) REQUIRE n.m IS NOT NULL");
+    }
+
+    // Regression: #14509
+    @Test
+    void theLabelItemMayComeBeforeThePropertyItemThatSuppliesTheProperty() {
+      assertThat(labelsAfter("MATCH (n:X {id: 1}) SET n:E, n.k = 1 RETURN labels(n) AS l")).containsExactlyInAnyOrder("E", "X");
+      assertThat(storedK(1)).isEqualTo(1L);
+    }
+
+    // Regression: #14509
+    @Test
+    void bothOrdersOfTheItemsGiveTheSameRecord() {
+      assertThat(labelsAfter("MATCH (n:X {id: 2}) SET n.k = 2, n:E RETURN labels(n) AS l")).containsExactlyInAnyOrder("E", "X");
+      assertThat(labelsAfter("MATCH (n:X {id: 3}) SET n:E, n.k = 2 RETURN labels(n) AS l")).containsExactlyInAnyOrder("E", "X");
+      assertThat(storedK(2)).isEqualTo(2L);
+      assertThat(storedK(3)).isEqualTo(2L);
+    }
+
+    // Regression: #14509
+    @Test
+    void theNodeIsMovedOnceAndKeepsItsOtherProperties() {
+      database.command("opencypher", "MATCH (n:X {id: 4}) SET n.a = 'a'").close();
+      database.command("opencypher", "MATCH (n:X {id: 4}) SET n:E, n.k = 4, n.b = 'b'").close();
+
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:E:X {id: 4}) RETURN n.k AS k, n.a AS a, n.b AS b")) {
+        final Result row = rs.next();
+        assertThat(row.<Number>getProperty("k").longValue()).isEqualTo(4L);
+        assertThat(row.<String>getProperty("a")).isEqualTo("a");
+        assertThat(row.<String>getProperty("b")).isEqualTo("b");
+        assertThat(rs.hasNext()).isFalse();
+      }
+      assertThat(count("MATCH (n:X {id: 4}) RETURN count(n) AS c")).isEqualTo(1L);
+    }
+
+    // Regression: #14509
+    @Test
+    void aClauseThatMovesTheNodeUnderTwoConstrainedLabelsChecksBothAtTheEnd() {
+      assertThat(labelsAfter("MATCH (n:X {id: 5}) SET n:E, n.k = 5, n:F, n.m = 6 RETURN labels(n) AS l"))
+          .containsExactlyInAnyOrder("E", "F", "X");
+    }
+
+    // Regression: #14509
+    @Test
+    void theClauseOfACreateOrAMergeIsCheckedAtTheEndToo() {
+      database.command("opencypher", "CREATE (n:Y {id: 10}) SET n:E, n.k = 3").close();
+      database.command("opencypher", "MERGE (n:Y {id: 11}) ON CREATE SET n:E, n.k = 3").close();
+
+      assertThat(count("MATCH (n:E:Y) WHERE n.k = 3 RETURN count(n) AS c")).isEqualTo(2L);
+    }
+
+    // Regression: #14509
+    @Test
+    void aClauseThatNeverSuppliesThePropertyIsStillRefusedAndLeavesTheNodeAsItWas() {
+      for (final String statement : List.of("MATCH (n:X {id: 1}) SET n:E", "MATCH (n:X {id: 1}) SET n:E, n.z = 1",
+          "MATCH (n:X {id: 1}) SET n:E, n.k = null", "MATCH (n:X {id: 1}) SET n:E, n.k = 1, n.k = null",
+          "MATCH (n:X {id: 1}) SET n:E, n.k = 1, n:F")) {
+        final Throwable thrown = catchThrowable(() -> database.transaction(() -> database.command("opencypher", statement).close()));
+
+        assertThat(thrown).as(statement).isNotNull();
+        assertThat(rootValidation(thrown)).as("%s: %s", statement, thrown).isNotNull();
+        assertThat(count("MATCH (n:X {id: 1}) RETURN count(n) AS c")).as(statement).isEqualTo(1L);
+        assertThat(count("MATCH (n:E:X) RETURN count(n) AS c")).as(statement).isZero();
+        assertThat(count("MATCH (n:F:X) RETURN count(n) AS c")).as(statement).isZero();
+      }
+    }
+
+    // Regression: #14509
+    @Test
+    void aNodeWithRelationshipsKeepsThemWhenItIsMovedBeforeItsMandatoryProperty() {
+      database.command("opencypher", "MATCH (a:X {id: 1}), (b:X {id: 2}) CREATE (a)-[:R {w: 1}]->(b), (b)-[:R {w: 2}]->(a), (a)-[:S]->(a)")
+          .close();
+
+      database.command("opencypher", "MATCH (n:X {id: 1}) SET n:E, n.k = 7").close();
+
+      assertThat(count("MATCH (n:E:X {id: 1})-[r:R]->(:X {id: 2}) WHERE r.w = 1 RETURN count(r) AS c")).isEqualTo(1L);
+      assertThat(count("MATCH (:X {id: 2})-[r:R]->(n:E:X {id: 1}) WHERE r.w = 2 RETURN count(r) AS c")).isEqualTo(1L);
+      assertThat(count("MATCH (n:E:X {id: 1})-[r:S]->(n) RETURN count(r) AS c")).isEqualTo(1L);
+      assertThat(count("MATCH (n:X {id: 1}) RETURN count(n) AS c")).isEqualTo(1L);
+    }
+
+    // Regression: #14509
+    @Test
+    void aNodeWithRelationshipsIsLeftAsItWasWhenTheClauseIsRefused() {
+      database.command("opencypher", "MATCH (a:X {id: 1}), (b:X {id: 2}) CREATE (a)-[:R]->(b), (b)-[:R]->(a)").close();
+
+      final Throwable thrown = catchThrowable(
+          () -> database.transaction(() -> database.command("opencypher", "MATCH (n:X {id: 1}) SET n:E, n.z = 1").close()));
+
+      assertThat(rootValidation(thrown)).isNotNull();
+      assertThat(count("MATCH (n:X {id: 1})-[r:R]->(:X {id: 2}) RETURN count(r) AS c")).isEqualTo(1L);
+      assertThat(count("MATCH (:X {id: 2})-[r:R]->(n:X {id: 1}) RETURN count(r) AS c")).isEqualTo(1L);
+      assertThat(count("MATCH (n:E:X) RETURN count(n) AS c")).isZero();
+    }
+
+    // Regression: #14509
+    @Test
+    void aSecondRowOfTheSameClauseIsCheckedToo() {
+      final Throwable thrown = catchThrowable(() -> database.transaction(
+          () -> database.command("opencypher", "MATCH (n:X) WHERE n.id IN [1, 2] SET n:E, n.k = CASE n.id WHEN 1 THEN 1 ELSE null END")
+              .close()));
+
+      assertThat(rootValidation(thrown)).isNotNull();
+      assertThat(count("MATCH (n:E:X) RETURN count(n) AS c")).isZero();
+    }
+
+    private List<String> labelsAfter(final String statement) {
+      try (final ResultSet rs = database.command("opencypher", statement)) {
+        final Object labels = rs.next().getProperty("l");
+        final List<String> result = new ArrayList<>();
+        for (final Object label : (Iterable<?>) labels)
+          result.add(label.toString());
+        return result;
+      }
+    }
+
+    private Long storedK(final long id) {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:E:X {id: " + id + "}) RETURN n.k AS k")) {
+        return rs.next().<Number>getProperty("k").longValue();
+      }
+    }
+
+    private long count(final String statement) {
+      try (final ResultSet rs = database.query("opencypher", statement)) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+
+    private static ValidationException rootValidation(Throwable t) {
+      while (t != null) {
+        if (t instanceof ValidationException v)
+          return v;
+        t = t.getCause();
+      }
+      return null;
+    }
+  }
 }

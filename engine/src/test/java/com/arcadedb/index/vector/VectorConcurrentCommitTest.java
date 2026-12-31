@@ -194,7 +194,7 @@ class VectorConcurrentCommitTest {
       assertThat(failure.get()).isNull();
 
       // The rebuild has taken its snapshot and read the pages, which lack the commit: let the commit write them now, and publish
-      index.setAfterLiveSetReadForTest(() -> {
+      index.graphBuilder().setAfterLiveSetReadForTest(() -> {
         pagesRead.countDown();
         try {
           committer.join(TimeUnit.MINUTES.toMillis(1));
@@ -205,7 +205,7 @@ class VectorConcurrentCommitTest {
       try {
         index.buildVectorGraphNow();
       } finally {
-        index.setAfterLiveSetReadForTest(null);
+        index.graphBuilder().setAfterLiveSetReadForTest(null);
       }
       assertThat(committer.isAlive()).isFalse();
       assertThat(failure.get()).isNull();
@@ -272,7 +272,7 @@ class VectorConcurrentCommitTest {
   class RebuildRemovedRecord {
     private static final String DB_PATH    = "target/test-databases/Issue13148RebuildRemovedRecordTest";
     private static final int    DIMENSIONS = 8;
-    /** Records: the even ones carry a vector, so the pages hold half of the bucket and the rebuild always scans the records. */
+    /** Records: the even ones carry a vector, so the pages hold half of the bucket and a rebuild of a freshly armed index scans the records. */
     private static final int    BASE       = 100;
 
     private final Random    random     = new Random(13148);
@@ -566,13 +566,13 @@ class VectorConcurrentCommitTest {
      * {@code afterLiveSetRead} once it has read them all, which is before it publishes.
      */
     private static void rebuildWith(final LSMVectorIndex index, final Runnable afterPagesParsed, final Runnable afterLiveSetRead) {
-      index.setAfterPagesParsedForTest(afterPagesParsed);
-      index.setAfterLiveSetReadForTest(afterLiveSetRead);
+      index.graphBuilder().setAfterPagesParsedForTest(afterPagesParsed);
+      index.graphBuilder().setAfterLiveSetReadForTest(afterLiveSetRead);
       try {
         index.buildVectorGraphNow();
       } finally {
-        index.setAfterPagesParsedForTest(null);
-        index.setAfterLiveSetReadForTest(null);
+        index.graphBuilder().setAfterPagesParsedForTest(null);
+        index.graphBuilder().setAfterLiveSetReadForTest(null);
       }
     }
 
@@ -627,6 +627,9 @@ class VectorConcurrentCommitTest {
               .getIndexesOnBuckets()[0];
           index.buildVectorGraphNow();
           assertThat(index.countEntries()).as("precondition").isEqualTo(BASE / 2);
+          // The build above scanned the half-sparse bucket and recovered nothing, which turns the scan off until the index is
+          // loaded again (issue #11938). Every test here is about the scan, so it starts as a fresh load does: with it armed
+          index.rearmDocumentScanForTest();
           test.run(db, index);
         } finally {
           db.drop();
@@ -876,14 +879,18 @@ class VectorConcurrentCommitTest {
 
     // Regression: #13396
     /**
-     * The other read the cache must not keep: the commit of the re-embed has replayed its index operations (the new id is live)
-     * and not yet published its pages, so the record still reads as the version before.
+     * The other read the cache must not keep: the commit of the re-embed has replayed its index operations and not yet published
+     * its pages, so the record still reads as the version before. The replay holds the new id back until the commit concludes
+     * (issue #11962): no reader can pair it with the version before, and the committed id goes on standing for the record.
      */
     @Test
     @Timeout(value = 2, unit = TimeUnit.MINUTES)
     void aReadWhileTheCommitOfTheVectorIsInFlightIsNotCached() throws Exception {
       withIndex((db, index) -> {
         final RID reEmbedded = rids.get(7);
+        final int[] committedIds = index.residentLocationsForTest().getVectorIdsForRid(reEmbedded);
+        assertThat(committedIds).hasSize(1);
+        final int committedId = committedIds[0];
         final float[] newVector = vector();
         final CountDownLatch replayed = new CountDownLatch(1);
         final CountDownLatch read = new CountDownLatch(1);
@@ -909,22 +916,24 @@ class VectorConcurrentCommitTest {
         assertThat(replayed.await(1, TimeUnit.MINUTES)).isTrue();
         assertThat(failure.get()).isNull();
 
-        final int[] liveIds = index.residentLocationsForTest().getVectorIdsForRid(reEmbedded);
-        assertThat(liveIds).as("the replay made the new id live").hasSize(1);
-        final int newId = liveIds[0];
-        final FlatVectorCache cache = index.getSearchVectorCache();
+        final FlatVectorCache cache = index.searchCaches().getSearchVectorCache();
         assertThat(cache).isNotNull();
         try {
-          // A search reader over the new id, as a graph holding it would read it: the record is not published yet
-          final VectorFloat<?> inFlight = searchReaderOf(db, index, newId).getVector(0);
-          assertThat(inFlight).isNotNull();
-          assertThat(cache.get(newId)).as("a read made while the commit is in flight is not cached").isNull();
+          assertThat(index.residentLocationsForTest().getVectorIdsForRid(reEmbedded)).as("the replay holds the new id back")
+              .containsExactly(committedId);
+          // A search reader over the id that stands for the record: the version before, which is committed
+          assertThat(searchReaderOf(db, index, committedId).getVector(0)).isNotNull();
         } finally {
           read.countDown();
           committer.join(TimeUnit.MINUTES.toMillis(1));
         }
         assertThat(committer.isAlive()).isFalse();
         assertThat(failure.get()).isNull();
+
+        final int[] liveIds = index.residentLocationsForTest().getVectorIdsForRid(reEmbedded);
+        assertThat(liveIds).as("the commit published the new id").hasSize(1).doesNotContain(committedId);
+        final int newId = liveIds[0];
+        assertThat(cache.get(newId)).as("no read made while the commit was in flight is cached for the new id").isNull();
 
         // Concluded: the read is the version the id stands for, and is cached
         final VectorFloat<?> committed = searchReaderOf(db, index, newId).getVector(0);
@@ -939,7 +948,7 @@ class VectorConcurrentCommitTest {
 
     private static ArcadePageVectorValues searchReaderOf(final Database db, final LSMVectorIndex index, final int vectorId) {
       return ArcadePageVectorValues.forSearch((DatabaseInternal) db, DIMENSIONS, "vector", index.residentLocationsForTest(),
-          new int[] { vectorId }, index, index.getSearchVectorCache());
+          new int[] { vectorId }, index, index.searchCaches().getSearchVectorCache());
     }
 
     private void withIndex(final IndexTest test) throws Exception {

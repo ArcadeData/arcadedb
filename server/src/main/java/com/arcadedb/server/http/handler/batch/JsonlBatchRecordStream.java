@@ -18,14 +18,19 @@
  */
 package com.arcadedb.server.http.handler.batch;
 
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONHeapEstimator;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.http.JsonHeapReservation;
+import com.arcadedb.server.http.handler.AbstractQueryHandler;
+import com.arcadedb.serializer.json.NonFiniteNumbers;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -45,6 +50,11 @@ import java.util.Set;
  * a {@code properties} key carrying an object, which is the nested-form misreading the gRPC sibling's
  * {@code GraphBatchRecord.properties} map invites. Both used to be accepted and turned into a property, so a payload
  * built on the obvious guess loaded with the right counters and the wrong data (issue #7570).
+ * <p>
+ * JSON has no number for {@code NaN} and the infinities, and a bare {@code NaN} token would be read by the lenient reader as the
+ * STRING "NaN". A non-finite DOUBLE or FLOAT is therefore a typed marker, the one the command route reads for a parameter:
+ * {@code {"$double":"NaN"}}, {@code {"$float":"PosInfinity"}} (the spelling of {@link NonFiniteNumbers}), alone or as an item of a
+ * list or a map, and it becomes the non-finite {@link Double} or {@link Float} (issue #15232).
  * <p>
  * Parsing errors are surfaced as {@link IllegalArgumentException} so the HTTP layer maps them
  * to a 400 Bad Request with a clear message instead of a generic 500. A line that did not form a well-formed JSON
@@ -66,14 +76,23 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
    */
   private static final String NESTED_PROPERTIES_KEY = "properties";
 
-  private final BufferedReader reader;
-  private final BatchRecord    record;
-  private       int            lineNumber;
-  private       long           linesSkipped;
-  private       boolean        ready;
+  /** The typed markers of a non-finite DOUBLE and FLOAT, as the command route's parameters spell them (issue #15232). */
+  private static final String DOUBLE_MARKER = "$double";
+  private static final String FLOAT_MARKER  = "$float";
+
+  private final BufferedReader   reader;
+  private final BatchRecord      record;
+  private       int              lineNumber;
+  private       long             linesSkipped;
+  private       boolean          ready;
+  // The heap reserved for the large lines, created at the first one
+  private       QueryHeapTracker heap;
+  // Kept apart from the earlier ones: the record of the current line can still be held when those are written
+  private       long             currentCharge;
+  private       long             earlierCharge;
 
   public JsonlBatchRecordStream(final InputStream input) {
-    this.reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8), 65536);
+    this.reader = BatchInput.strictUtf8Reader(input);
     this.record = new BatchRecord();
   }
 
@@ -88,6 +107,7 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
         return false;
 
       lineNumber++;
+      BatchInput.requireValidUtf8(line, lineNumber);
 
       // Skip blank lines
       if (line.isBlank()) {
@@ -123,12 +143,25 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
   }
 
   @Override
+  public void releaseEarlierRecords() {
+    if (earlierCharge > 0) {
+      heap.release(earlierCharge);
+      earlierCharge = 0;
+    }
+  }
+
+  @Override
   public void close() throws IOException {
+    if (heap != null)
+      heap.close();
     reader.close();
   }
 
   private void parseLine(final String line) {
     record.reset();
+    // The record of the previous line is no longer the current one
+    earlierCharge += currentCharge;
+    currentCharge = 0;
 
     // A JSON array is a common mistake (the format used by INSERT INTO ... CONTENT [...]).
     // Detect it early and surface the JSONL requirement instead of a confusing parse error.
@@ -141,6 +174,9 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
     if (first != '{')
       throw new MalformedBatchRecordException("Malformed JSONL at line " + lineNumber
           + ": expected a JSON object starting with '{'");
+
+    if (line.length() > JsonHeapReservation.UNCOUNTED_CHARS)
+      reserveHeap(line);
 
     final JSONObject json;
     try {
@@ -179,14 +215,25 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
     // Extract all non-meta keys as properties.
     // JSON arrays/objects are unwrapped to java.util.List / java.util.Map so downstream
     // schema validation and Type.convert (which only recognise Collection/Map) accept
-    // them - issue #4069.
+    // them - issue #4069. A typed marker ({"$datetime": 1709212455123}) is decoded into the Java value it stands for, as it is in a
+    // query parameter - issue #13936.
     for (final String key : json.keySet()) {
       if (META_KEYS.contains(key))
         continue;
-      final Object value = unwrap(json.get(key));
+      final Object value = decodeTypedMarkers(key, decodeNonFiniteMarkers(unwrap(json.get(key))));
       rejectReservedKey(key, value);
       record.addProperty(key, value);
     }
+  }
+
+  private void reserveHeap(final String line) {
+    if (!QueryHeapBudget.isEnabled())
+      return;
+    final long bytes = JSONHeapEstimator.estimateBytes(line);
+    if (heap == null)
+      heap = new QueryHeapTracker();
+    JsonHeapReservation.charge(heap, bytes);
+    currentCharge = bytes;
   }
 
   /**
@@ -223,6 +270,74 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
     if (json.get(key) instanceof final String text && text.isEmpty())
       return;
     throw BatchControlKeys.misplaced(key, kind, lineNumber);
+  }
+
+  /**
+   * The typed markers the Java remote client writes for the values JSON cannot carry with their type (a date-time, a time of day, a
+   * decimal, a link) are decoded by the decoder the query parameters use, so a batch stores the value with the type the embedded API
+   * gives it. Before it, a {@code java.util.Date} sent as its text was refused by a DATETIME property and failed the whole load, and a
+   * {@code LocalDateTime} on an undeclared property was stored as a STRING (issue #13936). A marker that does not decode is refused
+   * with the line it is on, like any other malformed line.
+   */
+  private Object decodeTypedMarkers(final String key, final Object value) {
+    try {
+      return AbstractQueryHandler.decodeTypedJsonValue(value);
+    } catch (final IllegalArgumentException e) {
+      throw new IllegalArgumentException("Property '" + key + "' at line " + lineNumber + ": " + e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Replaces every {@code {"$double": ...}} and {@code {"$float": ...}} marker of an unwrapped value with the non-finite number it
+   * stands for. Only an object that is nothing but the marker is one: a map holding a {@code $double} key among others is data.
+   * <p>
+   * The value comes out of {@code toMap()} / {@code toList()}, which build a fresh {@link java.util.LinkedHashMap} and
+   * {@link java.util.ArrayList} per call, so the replacement is made in place and a line without a marker allocates nothing.
+   * The recursion is as deep as the document, which the JSON reader bounds (255 levels), and as the unwrapping before it.
+   */
+  @SuppressWarnings("unchecked")
+  private Object decodeNonFiniteMarkers(final Object value) {
+    if (value instanceof Map<?, ?> map) {
+      if (map.size() == 1) {
+        final Map.Entry<?, ?> only = map.entrySet().iterator().next();
+        if (DOUBLE_MARKER.equals(only.getKey()))
+          return decodeNonFinite(DOUBLE_MARKER, only.getValue());
+        if (FLOAT_MARKER.equals(only.getKey()))
+          return decodeNonFinite(FLOAT_MARKER, only.getValue()).floatValue();
+      }
+      for (final Map.Entry<Object, Object> entry : ((Map<Object, Object>) map).entrySet()) {
+        final Object item = entry.getValue();
+        // set() on an existing entry or index is not a structural change, and what comes back is the item itself unless it was a marker
+        if (item instanceof Map || item instanceof List)
+          entry.setValue(decodeNonFiniteMarkers(item));
+      }
+    } else if (value instanceof List<?> list) {
+      final List<Object> items = (List<Object>) list;
+      for (int i = 0; i < items.size(); i++) {
+        final Object item = items.get(i);
+        if (item instanceof Map || item instanceof List)
+          items.set(i, decodeNonFiniteMarkers(item));
+      }
+    }
+    return value;
+  }
+
+  private Double decodeNonFinite(final String marker, final Object payload) {
+    final Double decoded = payload instanceof String text ? NonFiniteNumbers.decode(text) : null;
+    if (decoded == null)
+      throw new IllegalArgumentException("Invalid '" + marker + "' marker at line " + lineNumber
+          + ": the value must be one of " + NonFiniteNumbers.NAN + ", " + NonFiniteNumbers.POSITIVE_INFINITY + ", "
+          + NonFiniteNumbers.NEGATIVE_INFINITY + ", found " + describePayload(payload));
+    return decoded;
+  }
+
+  /** A marker payload as it goes into an error message: the request is bounded, but the answer need not repeat all of it. */
+  private static String describePayload(final Object payload) {
+    if (payload == null)
+      return "null";
+    if (!(payload instanceof String text))
+      return payload.getClass().getSimpleName();
+    return text.length() <= 64 ? "'" + text + "'" : "'" + text.substring(0, 64) + "...' (" + text.length() + " characters)";
   }
 
   private static Object unwrap(final Object value) {

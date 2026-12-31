@@ -29,7 +29,6 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 /**
@@ -291,12 +290,13 @@ class OpenCypherConvertFunctionsTest {
   }
 
   @Test
-  void convertToSetRequiresCollection() {
+  void convertToSetWrapsASingleValue() {
     final ConvertToSet fn = new ConvertToSet();
 
-    assertThatThrownBy(() -> fn.execute(new Object[]{"not a collection"}, null))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("requires a list or collection");
+    // APOC reads a value that is not a list as the one-element list (issue #13988)
+    assertThat(fn.execute(new Object[]{"not a collection"}, null)).isEqualTo(List.of("not a collection"));
+    assertThat(fn.execute(new Object[]{5L}, null)).isEqualTo(List.of(5L));
+    assertThat(fn.execute(new Object[]{Map.of("a", 1)}, null)).isEqualTo(List.of(Map.of("a", 1)));
   }
 
   // ============ ConvertToMap tests ============
@@ -326,9 +326,10 @@ class OpenCypherConvertFunctionsTest {
   void convertToMapInvalidInput() {
     final ConvertToMap fn = new ConvertToMap();
 
-    assertThatThrownBy(() -> fn.execute(new Object[]{"not a map"}, null))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("cannot convert");
+    // APOC answers null for a value that is neither a map nor an entity (issue #13988)
+    assertThat(fn.execute(new Object[]{"not a map"}, null)).isNull();
+    assertThat(fn.execute(new Object[]{5L}, null)).isNull();
+    assertThat(fn.execute(new Object[]{List.of(1L)}, null)).isNull();
   }
 
   // ============ Metadata tests ============

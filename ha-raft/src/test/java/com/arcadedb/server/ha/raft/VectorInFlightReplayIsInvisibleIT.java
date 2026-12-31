@@ -139,7 +139,8 @@ class VectorInFlightReplayIsInvisibleIT extends BaseRaftHATest {
     final CountDownLatch commitPublished = new CountDownLatch(1);
     final AtomicReference<Throwable> buildFailure = new AtomicReference<>();
     final Thread[] builder = new Thread[1];
-    final Method afterLiveSetRead = LSMVectorIndex.class.getDeclaredMethod("setAfterLiveSetReadForTest", Runnable.class);
+    final Object graphBuilder = graphBuilderOf(index);
+    final Method afterLiveSetRead = graphBuilder.getClass().getDeclaredMethod("setAfterLiveSetReadForTest", Runnable.class);
     afterLiveSetRead.setAccessible(true);
 
     final AtomicBoolean armed = new AtomicBoolean(true);
@@ -149,7 +150,7 @@ class VectorInFlightReplayIsInvisibleIT extends BaseRaftHATest {
       // The rebuild starts once the replay has allocated, reads the pages, and is held before it publishes what it read
       builder[0] = new Thread(() -> {
         try {
-          afterLiveSetRead.invoke(index, (Runnable) () -> {
+          afterLiveSetRead.invoke(graphBuilder, (Runnable) () -> {
             pagesRead.countDown();
             try {
               commitPublished.await(60, TimeUnit.SECONDS);
@@ -180,7 +181,7 @@ class VectorInFlightReplayIsInvisibleIT extends BaseRaftHATest {
       commitPublished.countDown();
       if (builder[0] != null)
         builder[0].join(60_000);
-      afterLiveSetRead.invoke(index, (Runnable) null);
+      afterLiveSetRead.invoke(graphBuilder, (Runnable) null);
     }
 
     assertThat(builder[0]).as("precondition: a rebuild ran inside the commit window").isNotNull();
@@ -205,7 +206,8 @@ class VectorInFlightReplayIsInvisibleIT extends BaseRaftHATest {
     final CountDownLatch commitPublished = new CountDownLatch(1);
     final AtomicReference<Throwable> buildFailure = new AtomicReference<>();
     final Thread[] builder = new Thread[1];
-    final Method afterLiveSetRead = LSMVectorIndex.class.getDeclaredMethod("setAfterLiveSetReadForTest", Runnable.class);
+    final Object graphBuilder = graphBuilderOf(index);
+    final Method afterLiveSetRead = graphBuilder.getClass().getDeclaredMethod("setAfterLiveSetReadForTest", Runnable.class);
     afterLiveSetRead.setAccessible(true);
 
     final AtomicBoolean armed = new AtomicBoolean(true);
@@ -214,7 +216,7 @@ class VectorInFlightReplayIsInvisibleIT extends BaseRaftHATest {
         return;
       builder[0] = new Thread(() -> {
         try {
-          afterLiveSetRead.invoke(index, (Runnable) () -> {
+          afterLiveSetRead.invoke(graphBuilder, (Runnable) () -> {
             pagesRead.countDown();
             try {
               commitPublished.await(60, TimeUnit.SECONDS);
@@ -244,7 +246,7 @@ class VectorInFlightReplayIsInvisibleIT extends BaseRaftHATest {
       commitPublished.countDown();
       if (builder[0] != null)
         builder[0].join(60_000);
-      afterLiveSetRead.invoke(index, (Runnable) null);
+      afterLiveSetRead.invoke(graphBuilder, (Runnable) null);
     }
 
     assertThat(builder[0]).as("precondition: a rebuild ran inside the commit window").isNotNull();
@@ -318,6 +320,13 @@ class VectorInFlightReplayIsInvisibleIT extends BaseRaftHATest {
         throw new TransactionException("refused by the test after the replay");
     };
     return window;
+  }
+
+  /** The index's graph builder, which owns the hook between the read of the pages and the publish of a rebuild. */
+  private static Object graphBuilderOf(final LSMVectorIndex index) throws ReflectiveOperationException {
+    final Method graphBuilder = LSMVectorIndex.class.getDeclaredMethod("graphBuilder");
+    graphBuilder.setAccessible(true);
+    return graphBuilder.invoke(index);
   }
 
   /** A search in a transaction of its own, as a query on a connection runs, rolled back since it writes nothing. */

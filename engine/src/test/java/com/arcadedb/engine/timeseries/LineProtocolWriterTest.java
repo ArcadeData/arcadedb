@@ -95,6 +95,17 @@ class LineProtocolWriterTest {
   }
 
   @Test
+  void aBackslashSurvivesTheRoundTripWhereverItStands() {
+    for (final String text : new String[] { "C:\\Users\\foo", "ends in one\\", "\\\\server\\\\\\share", "a\\,b\\=c\\ d", "\\\"hi\\\"" }) {
+      final Sample sample = roundTrip(text, Map.of(text, text), Map.of(text, text), 1_000L);
+
+      assertThat(sample.getMeasurement()).isEqualTo(text);
+      assertThat(sample.getTags()).containsExactly(Map.entry(text, text));
+      assertThat(sample.getFields()).containsExactly(Map.entry(text, text));
+    }
+  }
+
+  @Test
   void charactersOnlyJavaTreatsAsLineEndsSurviveTheRoundTrip() {
     // Issue #12672: the writer refuses only \n and \r inside a value, so these five are written, and the parser must read
     // them back as part of the value instead of cutting the line at them.

@@ -22,16 +22,20 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.DatabaseNotAvailableException;
+import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ErrorConcealment;
+import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.http.ws.WebSocketEventBus;
 import com.arcadedb.server.http.ws.WebSocketFrameSender;
 import com.arcadedb.server.security.ServerSecurityException;
@@ -154,6 +158,14 @@ public class WebSocketInsertProtocol {
    * and must stay free to read the next frame.
    */
   public void dispatch(final WebSocketChannel channel, final String action, final JSONObject message) {
+    dispatch(channel, action, message, null);
+  }
+
+  /**
+   * As {@link #dispatch(WebSocketChannel, String, JSONObject)}, for a frame that holds a heap reservation, which is given back
+   * once the frame is applied or refused.
+   */
+  public void dispatch(final WebSocketChannel channel, final String action, final JSONObject message, final QueryHeapTracker heap) {
     final UUID channelId = (UUID) channel.getAttribute(WebSocketEventBus.CHANNEL_ID);
 
     registerCloseHook(channel, channelId);
@@ -165,7 +177,16 @@ public class WebSocketInsertProtocol {
     if (start)
       pendingStarts(channel).incrementAndGet();
 
-    if (!frameQueue(channel).submit(() -> execute(channel, channelId, action, message))) {
+    final Runnable apply = heap == null ? () -> execute(channel, channelId, action, message) : () -> {
+      try {
+        execute(channel, channelId, action, message);
+      } finally {
+        heap.close();
+      }
+    };
+    if (!frameQueue(channel).submit(apply)) {
+      if (heap != null)
+        heap.close();
       // Refused for a full queue: the frame will never reach a worker, so its grant is released here instead.
       if (start)
         pendingStarts(channel).decrementAndGet();
@@ -328,6 +349,13 @@ public class WebSocketInsertProtocol {
       }
     } catch (final SecurityException e) {
       send(channel, error("Security error", e.getMessage(), message.getString("sessionId", null), e));
+    } catch (final DatabaseNotAvailableException e) {
+      // A database the server does not have, or cannot serve now: no server fault, and the SUBSCRIBE frame of the same
+      // connection answers it as a "Database error" (issue #14120). Without this arm it reached the catch-all below and
+      // the client was told the server broke. Only this type and not the DatabaseOperationException it extends: that one
+      // is also storage corruption, closed files and a wrapped lock failure, which ARE server faults, and it can wrap a
+      // retryable or not-the-leader refusal the catch-all has to classify.
+      send(channel, error("Database error", notAvailableDetail(e), message.getString("sessionId", null), e));
     } catch (final DuplicatedKeyException e) {
       // The per_stream commit refusing a key the client sent twice (issue #7404): the client's data, not the server's
       // fault. Its message carries the key VALUES, stored data, so production mode conceals it (issue #8749)
@@ -357,9 +385,7 @@ public class WebSocketInsertProtocol {
       if (notTheLeader)
         label = "Not the leader";
       else if (committed != null)
-        label = committed.getClass() == TransactionCommittedRemotelyException.class ?
-            "Transaction committed cluster-wide but the local apply failed - do not retry" :
-            "Transaction committed cluster-wide - do not retry";
+        label = AbstractServerHttpHandler.committedLabel(committed);
       else
         label = retryable != null ? "Retry later" : "Internal error";
       final JSONObject answer = error(label,
@@ -370,6 +396,20 @@ public class WebSocketInsertProtocol {
       WebSocketInsertSession.putLeaderAddress(answer, e);
       send(channel, answer);
     }
+  }
+
+  /**
+   * The detail of a "Database error" answer. Production mode conceals the engine's text as on every other surface, and the
+   * client is told the state in its place, with the words the HTTP surface uses as the label of its 404 and 503: they name
+   * the state and nothing of the server, and without them a name that is no database and a database an operator closed
+   * would read the same.
+   */
+  private String notAvailableDetail(final DatabaseNotAvailableException e) {
+    final boolean conceal = ArcadeDBServer.isProductionMode(configuration);
+    final String detail = ErrorConcealment.clientMessage(conceal, this, "/ws insert", e.getMessage(), e);
+    if (!conceal)
+      return detail;
+    return e instanceof DatabaseNotFoundException ? "Database not found" : e.getReason().label();
   }
 
   /**

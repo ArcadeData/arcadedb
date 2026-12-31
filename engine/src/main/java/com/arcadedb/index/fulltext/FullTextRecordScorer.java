@@ -179,7 +179,7 @@ public final class FullTextRecordScorer {
     // computeBM25Scores, for one record: the same operands in the same order
     final FullTextIndexMetadata metadata = index.getFullTextMetadata();
     final double k1 = metadata.getBm25K1();
-    final double b = metadata.getBm25B();
+    final double b = statistics.b();
     final long totalDocs = statistics.totalDocs();
     final double avgdl = statistics.avgDocLength();
     double score = 0.0;

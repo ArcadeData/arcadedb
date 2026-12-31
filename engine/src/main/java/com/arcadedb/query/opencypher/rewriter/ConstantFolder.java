@@ -19,7 +19,10 @@
 package com.arcadedb.query.opencypher.rewriter;
 
 import com.arcadedb.query.opencypher.ast.*;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.serializer.BinaryComparator;
+
+import java.util.Collection;
 
 /**
  * Folds constant expressions into literal values at rewrite time.
@@ -113,7 +116,16 @@ public class ConstantFolder extends ExpressionRewriter {
    * fails at execution time, where the query text is available to report it against.
    */
   private Object foldArithmetic(final Object left, final Object right, final ArithmeticExpression.Operator op) {
+    // A large text or list is left to execution, where it is held to the limits of the query
+    if (foldedSize(left) + foldedSize(right) >= ExpressionHeapLimit.SMALL_ELEMENTS)
+      return null;
     return ArithmeticExpression.apply(op, left, right);
+  }
+
+  private static long foldedSize(final Object value) {
+    if (value instanceof String text)
+      return text.length();
+    return value instanceof Collection<?> collection ? collection.size() : 0L;
   }
 
   /**

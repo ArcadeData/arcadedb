@@ -567,8 +567,12 @@ public final class AntiJoinChainOp implements CountOp {
       for (final RID m : SelfLoops.connectedVertexRIDs(c, cToM, edgeTypes[1])) {
         if (!buckets[1].contains(m.getBucketId()) || (mFilter != null && !mFilter.acceptsRid(m)))
           continue;
+        // the adjacency of c named it: one a commit deleted since then has no path left (issue #14615)
+        final Vertex mVertex = CSRCountUtils.lookupVertexOrNull(db, m);
+        if (mVertex == null)
+          continue;
         long t1 = 0;
-        for (final RID a : SelfLoops.connectedVertexRIDs(m.asVertex(), mToTags, edgeTypes[0]))
+        for (final RID a : SelfLoops.connectedVertexRIDs(mVertex, mToTags, edgeTypes[0]))
           if (buckets[0].contains(a.getBucketId()) && !targets.contains(a) && (t1Filter == null || t1Filter.acceptsRid(a)))
             t1++;
         total += t1 * t2;
@@ -1111,7 +1115,10 @@ public final class AntiJoinChainOp implements CountOp {
         continue;
       if (targetFilter != null && !targetFilter.acceptsRid(neighborRid))
         continue;
-      count += countPathsRec(neighborRid.asVertex(), hopIndex + 1, db, sourceRid, antiJoinSet, hopBuckets, filters);
+      // the adjacency named it: one a commit deleted since then has no path left (issue #14615)
+      final Vertex neighbor = CSRCountUtils.lookupVertexOrNull(db, neighborRid);
+      if (neighbor != null)
+        count += countPathsRec(neighbor, hopIndex + 1, db, sourceRid, antiJoinSet, hopBuckets, filters);
     }
     return count;
   }

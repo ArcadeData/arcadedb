@@ -62,20 +62,33 @@ public class CreatePropertyAttributeStatement extends SimpleNode {
   }
 
   public Object setOnProperty(final Property internalProp, final CommandContext context) {
+    return applyToProperty(internalProp, evaluate(context));
+  }
+
+  /**
+   * The value of the attribute: its expression evaluated (a registered SQL function may run in it), or its text for DEFAULT. Done by the
+   * statement before it takes the schema write lock, which an expression must not run under (it may wait for work that needs the lock).
+   *
+   * @throws CommandSQLParsingException for a name no attribute has
+   */
+  public Object evaluate(final CommandContext context) {
     final String attrName = settingName.getStringValue();
     final String attribute = attrName.toLowerCase(Locale.ENGLISH);
     // A name no attribute has is a statement that cannot be run, refused as ALTER PROPERTY refuses a setting it does not support
     if (!ATTRIBUTES.contains(attribute))
       throw new CommandSQLParsingException("Invalid attribute definition: '" + attrName + "'");
 
-    final Object attrValue;
-    if (this.settingValue == null) {
-      attrValue = true;
-    } else if ("default".equals(attribute)) {
-      attrValue = this.settingValue.toString();
-    } else {
-      attrValue = PropertyAttributeValues.evaluate(attrName, this.settingValue, context);
-    }
+    if (this.settingValue == null)
+      return true;
+    if ("default".equals(attribute))
+      return this.settingValue.toString();
+    return PropertyAttributeValues.evaluate(attrName, this.settingValue, context);
+  }
+
+  /** Sets the value {@link #evaluate} answered on the property, and answers it. */
+  public Object applyToProperty(final Property internalProp, final Object attrValue) {
+    final String attrName = settingName.getStringValue();
+    final String attribute = attrName.toLowerCase(Locale.ENGLISH);
 
     try {
       switch (attribute) {

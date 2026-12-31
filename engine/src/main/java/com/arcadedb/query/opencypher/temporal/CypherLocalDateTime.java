@@ -64,7 +64,7 @@ public class CypherLocalDateTime implements CypherTemporalValue {
   }
 
   public static CypherLocalDateTime now() {
-    return new CypherLocalDateTime(LocalDateTime.now());
+    return new CypherLocalDateTime(LocalDateTime.now(ZoneOffset.UTC));
   }
 
   public static CypherLocalDateTime parse(final String str) {

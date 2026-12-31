@@ -671,14 +671,10 @@ public class SelectStatementExecutionTest extends TestHelper {
     final String className = "testAggregateMixedWithNonAggregate";
     database.getSchema().createDocumentType(className);
 
-    try {
-      database.query("sql", "select max(a) + max(b) + pippo + pluto as foo, max(d) + max(e), f from " + className).close();
-      fail("");
-    } catch (final CommandExecutionException x) {
-
-    } catch (final Exception e) {
-      fail("");
-    }
+    // a statement the planner cannot compute is a user error (HTTP 400), not a server fault (#14844)
+    assertThatThrownBy(() -> database.query("sql",
+        "select max(a) + max(b) + pippo + pluto as foo, max(d) + max(e), f from " + className).close())
+        .isInstanceOf(CommandSemanticException.class).hasMessageContaining("Cannot mix aggregate");
   }
 
   @Test
@@ -686,14 +682,8 @@ public class SelectStatementExecutionTest extends TestHelper {
     final String className = "testAggregateMixedWithNonAggregateInCollection";
     database.getSchema().createDocumentType(className);
 
-    try {
-      database.query("sql", "select [max(a), max(b), foo] from " + className).close();
-      fail("");
-    } catch (final CommandExecutionException x) {
-
-    } catch (final Exception e) {
-      fail("");
-    }
+    assertThatThrownBy(() -> database.query("sql", "select [max(a), max(b), foo] from " + className).close())
+        .isInstanceOf(CommandSemanticException.class).hasMessageContaining("Cannot mix aggregate");
   }
 
   @Test

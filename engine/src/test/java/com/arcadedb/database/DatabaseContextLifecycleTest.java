@@ -20,8 +20,11 @@ package com.arcadedb.database;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.engine.timeseries.ColumnDefinition;
+import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -86,6 +89,35 @@ class DatabaseContextLifecycleTest extends TestHelper {
     database.commit();
 
     assertThat(database.countType("Product", true)).isEqualTo(1);
+  }
+
+  /** Issue #15590: shard threads now come and go with the load, so each one releases its contexts as it ends. */
+  @Test
+  void aTimeSeriesShardThreadReleasesItsContextsWhenItEnds() throws Exception {
+    final List<ColumnDefinition> columns = List.of(
+        new ColumnDefinition("ts", Type.LONG, ColumnDefinition.ColumnRole.TIMESTAMP),
+        new ColumnDefinition("value", Type.DOUBLE, ColumnDefinition.ColumnRole.FIELD));
+    database.begin();
+    final TimeSeriesEngine engine = new TimeSeriesEngine((DatabaseInternal) database, "ctx_shards", columns, 2);
+    database.commit();
+
+    final List<Thread> shardThreads;
+    try {
+      engine.appendBatch(new long[] { 1L, 2L }, new Object[][] { { 1.0, 2.0 } });
+      shardThreads = Thread.getAllStackTraces().keySet().stream()
+          .filter(t -> t.getName().startsWith("ArcadeDB-TS-Shard-ctx_shards-")).toList();
+      assertThat(shardThreads).hasSize(2);
+      for (final Thread thread : shardThreads)
+        assertThat(DatabaseContext.isThreadRegistered(thread.threadId())).isTrue();
+    } finally {
+      engine.close();
+    }
+
+    for (final Thread thread : shardThreads) {
+      thread.join(10_000);
+      assertThat(thread.isAlive()).isFalse();
+      assertThat(DatabaseContext.isThreadRegistered(thread.threadId())).isFalse();
+    }
   }
 
   @Test

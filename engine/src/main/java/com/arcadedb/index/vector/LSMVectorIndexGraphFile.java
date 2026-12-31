@@ -56,8 +56,18 @@ import java.util.logging.Level;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class LSMVectorIndexGraphFile extends PaginatedComponent {
-  public static final String FILE_EXT        = "vecgraph";
-  public static final int    CURRENT_VERSION = 0;
+  public static final String FILE_EXT               = "vecgraph";
+  public static final int    CURRENT_VERSION        = 0;
+  /**
+   * The JVector on-disk format the graph file and the PQ file ({@link LSMVectorIndexPQFile}) are written in. It is pinned
+   * rather than taken from {@code OnDiskGraphIndex.CURRENT_VERSION}, so a JVector bump never changes the format of the files
+   * by itself (issue #15575): JVector 4.1 makes that format 7, which a JVector 4.0.x reader refuses (a database whose index
+   * was rewritten after the bump could no longer be opened by an older ArcadeDB release), and its writer refuses a graph that
+   * does not report its similarity, which the graphs built on this engine's own score providers do not. Format 6 is read by
+   * 4.0.x and 4.1 alike. Raising it drops the downgrade path to the releases that cannot read the new format: do it on
+   * purpose, with a release note, and set the similarity on the writers if the new format records one.
+   */
+  public static final int    JVECTOR_FORMAT_VERSION = 6;
 
   // Graph data starts at page 0 (no metadata page needed)
   // totalGraphBytes is computed from file size - JVector format is self-describing
@@ -290,13 +300,15 @@ public class LSMVectorIndexGraphFile extends PaginatedComponent {
             pq.getClusterCount());
       }
 
-      // Build writer with InlineVectors (always) and FusedPQ (when PQ available)
+      // Build writer with InlineVectors (always) and FusedPQ (when PQ available), in the format this engine pins (issue #15575)
       try (final OnDiskSequentialGraphIndexWriter indexWriter = hasFusedPQ ?
           new OnDiskSequentialGraphIndexWriter.Builder(graph, writer)
+              .withVersion(JVECTOR_FORMAT_VERSION)
               .with(new InlineVectors(storedDimension))
               .with(new FusedPQ(graph.maxDegree(), pq))
               .build() :
           new OnDiskSequentialGraphIndexWriter.Builder(graph, writer)
+              .withVersion(JVECTOR_FORMAT_VERSION)
               .with(new InlineVectors(storedDimension))
               .build()) {
         // Build feature states map

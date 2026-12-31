@@ -26,6 +26,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.DatabaseNotAvailableException;
@@ -39,8 +40,11 @@ import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.index.IndexBuildRefusedException;
+import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.InternalBucketNaming;
+import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.BaseGraphServerTest;
@@ -294,6 +298,23 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
     }
 
     @Test
+    void aStatementRefusedForWhatItSaysIs400() throws Exception {
+      // issues #15032 and #15033: these answered 500, as a CommandExecutionException or a raw UnsupportedOperationException
+      final String index = "index:`" + V + "[id]`";
+      assertAnswer("DELETE VERTEX FROM " + E, 400, CommandSemanticException.class, "is not a vertex type");
+      assertAnswer("DELETE FROM " + index + " WHERE key > 1 OR key < 0", 400, CommandSemanticException.class, "not supported yet");
+      assertAnswer("SELECT FROM " + index + " WHERE key MATCHES 'x'", 400, CommandSemanticException.class, "not supported yet");
+      assertAnswer("TRAVERSE out() FROM first([1])", 400, CommandSemanticException.class, "function call as target");
+      assertAnswer("SELECT expand(out()) + 1 FROM " + V, 400, CommandSemanticException.class, "expand()");
+      assertAnswer("UPDATE " + V + " REMOVE id + 1", 400, CommandSemanticException.class, "REMOVE");
+      assertAnswer("DELETE FROM (SELECT 5)", 400, InvalidArgumentException.class, "not a record");
+      assertAnswer("UPDATE " + V + " SET s[@this = 1] = 5", 400, CommandSemanticException.class, "conditional filter");
+      assertAnswer("SELECT FROM " + V + " WHERE id NEAR 1", 400, CommandSemanticException.class, "NEAR");
+      assertAnswer("SELECT FROM " + V + " WHERE id WITHIN [[1, 2]]", 400, CommandSemanticException.class, "WITHIN");
+      assertThat(getServerDatabase(0, getDatabaseName()).countType(V, false)).isEqualTo(2);
+    }
+
+    @Test
     void aTargetOfTheWrongKindIs400WithAWellFormedName() throws Exception {
       final JSONObject edge = assertAnswer(
           "CREATE EDGE " + V + " FROM (SELECT FROM " + V + " WHERE id = 1) TO (SELECT FROM " + V + " WHERE id = 2)", 400,
@@ -311,6 +332,12 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
     @Test
     void rebuildingAnIndexThatDoesNotExistIs400() throws Exception {
       assertAnswer("REBUILD INDEX Issue11803Nope", 400, SchemaException.class, "Issue11803Nope");
+    }
+
+    @Test
+    void compactingAnIndexThatDoesNotExistIs400() throws Exception {
+      // issue #15034: it answered 500 with the SchemaException wrapped in an IndexException
+      assertAnswer("COMPACT INDEX Issue15034Nope", 400, SchemaException.class, "Issue15034Nope");
     }
 
     @Test
@@ -464,6 +491,7 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
     private static final String D = "Issue12037D";
     private static final String P = "Issue12037P";
     private static final String G = "Issue12037G";
+    private static final String U = "Issue15035U";
 
     @Test
     void anExistenceConstraintTheStoredRecordsViolateIs400WithItsKind() throws Exception {
@@ -510,6 +538,102 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       assertThat(database.getSchema().getType(G).getAllIndexes(false)).isEmpty();
     }
 
+    /**
+     * Issues #14102 and #14115: an index build refused for the definition the caller wrote (FULL_TEXT or GEOSPATIAL over a property that
+     * is not a STRING, an analyzer class that does not exist) or for a key a NULL_STRATEGY ERROR index refuses answered 500, the status
+     * of a build that failed, while INSERT answers the same null key 400.
+     */
+    @Test
+    void anIndexBuildRefusedForItsDefinitionOrItsKeysIs400() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE Issue14115D");
+      database.command("sql", "CREATE PROPERTY Issue14115D.n INTEGER");
+      database.command("sql", "CREATE PROPERTY Issue14115D.s STRING");
+      database.transaction(() -> {
+        database.command("sql", "INSERT INTO Issue14115D SET n = 1, s = 'a'");
+        database.command("sql", "INSERT INTO Issue14115D SET s = 'b'");
+      });
+
+      // the property type is refused before the build, as the IllegalArgumentException it is (issue #12809); the analyzer and the
+      // null key are met by the build, which says it was refused
+      final String refusedBeforeTheBuild = IllegalArgumentException.class.getName();
+      final String refusedByTheBuild = IndexBuildRefusedException.class.getName();
+      for (final String[] refusal : new String[][] {
+          { "CREATE INDEX ON Issue14115D (n) FULL_TEXT", "can only be defined on STRING", refusedBeforeTheBuild },
+          { "CREATE INDEX ON Issue14115D (n) GEOSPATIAL", "can only be defined on STRING", refusedBeforeTheBuild },
+          { "CREATE INDEX ON Issue14115D (s) FULL_TEXT METADATA {\"analyzer\": \"Nope\"}", "Cannot instantiate analyzer: Nope",
+              refusedByTheBuild },
+          { "CREATE INDEX ON Issue14115D (n) NOTUNIQUE NULL_STRATEGY ERROR", "cannot be NULL", refusedByTheBuild } }) {
+        final JSONObject answer = post("sql", refusal[0], 400);
+        assertThat(answer.getString("exception", "")).as(refusal[0]).isEqualTo(refusal[2]);
+        assertThat(answer.getString("detail", "")).as(refusal[0]).contains(refusal[1]);
+      }
+
+      // nothing of the refused indexes is left, and a definition the type accepts still builds
+      assertThat(database.getSchema().getType("Issue14115D").getAllIndexes(false)).isEmpty();
+      database.command("sql", "CREATE INDEX ON Issue14115D (s) FULL_TEXT").close();
+      assertThat(database.getSchema().getType("Issue14115D").getAllIndexes(false)).hasSize(1);
+
+      // the write that meets the same null key keeps its 400, under the name of the refusal it now has
+      database.command("sql", "CREATE DOCUMENT TYPE Issue14102W");
+      database.command("sql", "CREATE PROPERTY Issue14102W.n INTEGER");
+      database.command("sql", "CREATE INDEX ON Issue14102W (n) NOTUNIQUE NULL_STRATEGY ERROR").close();
+      final JSONObject write = post("sql", "INSERT INTO Issue14102W SET s = 'b'", 400);
+      assertThat(write.getString("exception", "")).isEqualTo(NullIndexKeyException.class.getName());
+      assertThat(write.getString("detail", "")).contains("cannot be NULL");
+    }
+
+    // Regression: #15439 an index over a key type its kind cannot hold (an EMBEDDED property, a LIST under HASH) is refused for the
+    // definition the caller wrote: it answered 500, the status of a build that failed
+    @Test
+    void anIndexOverAKeyTypeItsKindCannotHoldIs400() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE Issue15439P");
+      database.command("sql", "CREATE PROPERTY Issue15439P.e EMBEDDED");
+      database.command("sql", "CREATE PROPERTY Issue15439P.l LIST");
+      database.command("sql", "CREATE VERTEX TYPE Issue15439V");
+      database.command("sql", "CREATE PROPERTY Issue15439V.e EMBEDDED");
+
+      for (final String[] refusal : new String[][] {
+          { "sql", "CREATE INDEX ON Issue15439P (e) NOTUNIQUE", "LSM_TREE" },
+          { "sql", "CREATE INDEX ON Issue15439P (e) UNIQUE", "LSM_TREE" },
+          { "sql", "CREATE INDEX ON Issue15439P (e) NOTUNIQUE_HASH", "HASH" },
+          { "sql", "CREATE INDEX ON Issue15439P (l) UNIQUE_HASH", "HASH" },
+          { "opencypher", "CREATE INDEX FOR (n:Issue15439V) ON (n.e)", "LSM_TREE" } }) {
+        final JSONObject answer = post(refusal[0], refusal[1], 400);
+        assertThat(answer.getString("exception", "")).as(refusal[1]).isEqualTo(IndexBuildRefusedException.class.getName());
+        assertThat(answer.getString("detail", "")).as(refusal[1]).contains(refusal[2]);
+      }
+
+      // nothing of the refused indexes is left, and an index the kind can hold still builds
+      assertThat(database.getSchema().getType("Issue15439P").getAllIndexes(false)).isEmpty();
+      assertThat(database.getSchema().getType("Issue15439V").getAllIndexes(false)).isEmpty();
+      database.command("sql", "CREATE INDEX ON Issue15439P (l) NOTUNIQUE").close();
+      assertThat(database.getSchema().getType("Issue15439P").getAllIndexes(false)).hasSize(1);
+    }
+
+    @Test
+    void anIndexOverAStoredValueTheDeclaredTypeCannotReadIs400NamingTheRecord() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE " + U);
+      database.transaction(() -> database.command("sql", "INSERT INTO " + U + " SET x = 'abc'"));
+      // the schema API declares the property without holding the stored records to it, which CREATE PROPERTY does (issue #9016)
+      database.getSchema().getType(U).createProperty("x", Type.INTEGER);
+      final RID rid = database.query("sql", "SELECT FROM " + U).next().getIdentity().get();
+
+      // the record-at-a-time build, a UNIQUE one, the sorted build and the HASH index (issue #15035)
+      for (final String statement : List.of("CREATE INDEX ON " + U + " (x) NOTUNIQUE", "CREATE INDEX ON " + U + " (x) UNIQUE",
+          "CREATE INDEX ON " + U + " (x) NOTUNIQUE METADATA {\"buildMode\": \"SORTED\"}",
+          "CREATE INDEX ON " + U + " (x) NOTUNIQUE_HASH", "CREATE INDEX ON " + U + " (x) UNIQUE_HASH")) {
+        assertRefused("sql", statement, ValidationException.Kind.TYPE, "Cannot index record " + rid);
+        // the value is named too, whatever the wording of the JDK around it
+        assertRefused("sql", statement, ValidationException.Kind.TYPE, "abc");
+      }
+
+      // nothing of the refused indexes is left
+      assertThat(database.getSchema().getType(U).getAllIndexes(false)).isEmpty();
+    }
+
     @Test
     void changingThePartitionKeyIs400FromSqlAndOpenCypher() throws Exception {
       final Database database = getServerDatabase(0, getDatabaseName());
@@ -529,6 +653,25 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
 
       // the record is unchanged
       assertThat(database.query("sql", "SELECT k FROM " + P + " WHERE n = 1").next().<Integer>getProperty("k")).isEqualTo(1);
+    }
+
+    // Regression: #14109 a Cypher property type constraint refused by the stored values or the declaration is a 4xx, not a 500
+    @Test
+    void aCypherPropertyTypeConstraintRefusedForWhatTheDatabaseHoldsIsAClientError() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE VERTEX TYPE Issue14109B");
+      database.command("sql", "CREATE PROPERTY Issue14109B.code STRING (regexp '[A-Z]+', max 4)");
+
+      // a declaration the new type cannot carry over: refused for what the schema holds, as DROP PROPERTY without FORCE is
+      final JSONObject declaration = post("opencypher", "CREATE CONSTRAINT FOR (n:Issue14109B) REQUIRE n.code IS :: INTEGER", 409);
+      assertThat(declaration.getString("exception", "")).isEqualTo(ObjectInUseException.class.getName());
+      assertThat(declaration.getString("detail", "")).contains("cannot be carried over");
+      assertThat(database.getSchema().getType("Issue14109B").getProperty("code").getType().name()).isEqualTo("STRING");
+
+      // a stored value of another type: refused with the kind of the constraint it violates
+      database.transaction(() -> database.command("opencypher", "CREATE (:Issue14109C {a: 1})"));
+      assertRefused("opencypher", "CREATE CONSTRAINT FOR (n:Issue14109C) REQUIRE n.a IS :: STRING", ValidationException.Kind.TYPE,
+          "holds 1 (INTEGER)");
     }
 
     private void assertRefused(final String language, final String statement, final ValidationException.Kind kind, final String detail)

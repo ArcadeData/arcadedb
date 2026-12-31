@@ -19,6 +19,7 @@
 package com.arcadedb.test.load;
 
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.test.support.ContainerLogs;
 import com.arcadedb.test.support.ContainersTestTemplate;
 import com.arcadedb.test.support.DatabaseWrapper;
 import com.arcadedb.test.support.FacetDatabaseWrapper;
@@ -45,6 +46,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.arcadedb.test.support.FacetDatabaseWrapper.REBUILDS;
@@ -283,15 +285,17 @@ abstract class FacetLoadTestTemplate extends ContainersTestTemplate {
     final JSONObject byContainer = new JSONObject();
     long total = 0L;
     for (final GenericContainer<?> container : containers) {
-      long count = 0L;
+      final AtomicLong corrupted = new AtomicLong();
       final List<String> first = new ArrayList<>();
-      for (final String line : container.getLogs().split("\n"))
+      ContainerLogs.forEachLine(container, line -> {
         for (final String marker : CORRUPTED_READS)
           if (line.contains(marker)) {
-            if (count++ < FIRST_LINES)
+            if (corrupted.getAndIncrement() < FIRST_LINES)
               first.add(line);
             break;
           }
+      });
+      final long count = corrupted.get();
       total += count;
       byContainer.put(container.getContainerName(), count);
       if (count > 0)

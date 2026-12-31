@@ -53,6 +53,23 @@ public interface CypherStatement {
   }
 
   /**
+   * The nodes of the MATCH patterns whose dynamic labels read no row, in the order they are written: {@code (n:$($label))}. The
+   * parameters alone tell what these labels are, before the statement runs (#15593). Without the ones of the subquery bodies, which are
+   * statements of their own.
+   */
+  default List<NodePattern> getNodesWithRowIndependentLabels() {
+    return List.of();
+  }
+
+  /**
+   * Whether a node of the MATCH patterns has dynamic labels that read no row and that only the run of the statement tells: they read the
+   * clock, {@code (n:$(toString(date())))}, or a function that answers differently at each call. Without the ones of the subquery bodies.
+   */
+  default boolean hasLabelsOfTheRun() {
+    return false;
+  }
+
+  /**
    * Returns the list of MATCH clauses in this statement.
    * Defaults to an empty list for non-query (control/admin/DDL/session) statements.
    *
@@ -343,6 +360,25 @@ public interface CypherStatement {
    * Pre-computed at parse time to avoid scanning on every execution.
    */
   default boolean hasSubquery() {
+    return false;
+  }
+
+  /**
+   * Returns true if the statement calls a procedure that commits batches of its own ({@link CypherProcedure#commitsInBatches()}): like
+   * {@code CALL { ... } IN TRANSACTIONS}, it cannot be re-run as a whole once a batch has committed.
+   */
+  default boolean hasBatchCommittingProcedure() {
+    for (final CallClause call : getCallClauses()) {
+      final CypherProcedure procedure = call.resolveProcedure();
+      if (procedure != null && procedure.commitsInBatches())
+        return true;
+    }
+    for (final ClauseEntry entry : getClausesInOrder())
+      if (entry.getType() == ClauseEntry.ClauseType.SUBQUERY) {
+        final SubqueryClause subquery = entry.getTypedClause();
+        if (subquery.getInnerStatement() != null && subquery.getInnerStatement().hasBatchCommittingProcedure())
+          return true;
+      }
     return false;
   }
 

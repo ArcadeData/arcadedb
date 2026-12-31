@@ -18,6 +18,7 @@
  */
 package com.arcadedb.graphql.schema;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.Identifiable;
@@ -45,6 +46,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.TimeSeriesType;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -83,6 +85,9 @@ public class GraphQLResultSet implements ResultSet {
   private final ResultSet            resultSet;
   private final List<Selection>      projections;
   private final ObjectTypeDefinition returnType;
+
+  /** The user the rows are read as, null for the one bound to the thread. A row can be computed, and checked, only when it is read. */
+  private final SecurityDatabaseUser limitedUser;
 
   /**
    * The variable values of the operation, for the directives written in the query document. Never used for a
@@ -224,12 +229,13 @@ public class GraphQLResultSet implements ResultSet {
   }
 
   /**
-   * @param registry the SDL the operation runs against, read once by the operation: every type this result set meets is resolved
-   *                 against it, whatever a concurrent document declares meanwhile (#10764)
+   * @param registry    the SDL the operation runs against, read once by the operation: every type this result set meets is resolved
+   *                    against it, whatever a concurrent document declares meanwhile (#10764)
+   * @param limitedUser the user to read the rows as, for the statement of a directive, or null for the one bound to the thread
    */
   GraphQLResultSet(final GraphQLSchema schema, final GraphQLTypeRegistry registry, final ResultSet resultSet,
       final List<Selection> projections, final ObjectTypeDefinition returnType, final Map<String, Object> variables,
-      final GraphQLFragments fragments) {
+      final GraphQLFragments fragments, final SecurityDatabaseUser limitedUser) {
     if (resultSet == null)
       throw new IllegalArgumentException("NULL resultSet");
 
@@ -240,6 +246,7 @@ public class GraphQLResultSet implements ResultSet {
     this.returnType = returnType;
     this.variables = variables;
     this.fragments = fragments;
+    this.limitedUser = limitedUser;
 
     final BasicCommandContext context = new BasicCommandContext();
     context.setDatabase(schema.getDatabase());
@@ -315,11 +322,39 @@ public class GraphQLResultSet implements ResultSet {
 
   @Override
   public boolean hasNext() {
-    return resultSet.hasNext();
+    if (limitedUser == null)
+      return resultSet.hasNext();
+
+    final SecurityDatabaseUser previous = bind();
+    try {
+      return resultSet.hasNext();
+    } finally {
+      restore(previous);
+    }
   }
 
   @Override
   public Result next() {
+    if (limitedUser == null)
+      return nextRow();
+
+    final SecurityDatabaseUser previous = bind();
+    try {
+      return nextRow();
+    } finally {
+      restore(previous);
+    }
+  }
+
+  private SecurityDatabaseUser bind() {
+    return GraphQLDeclarer.bind((DatabaseInternal) schema.getDatabase(), limitedUser);
+  }
+
+  private void restore(final SecurityDatabaseUser previous) {
+    GraphQLDeclarer.restore((DatabaseInternal) schema.getDatabase(), previous);
+  }
+
+  private Result nextRow() {
     guard.check();
     rowObjects = 0L;
     try {
@@ -523,9 +558,12 @@ public class GraphQLResultSet implements ResultSet {
 
   @Override
   public void close() {
+    final SecurityDatabaseUser previous = limitedUser != null ? bind() : null;
     try {
       resultSet.close();
     } finally {
+      if (limitedUser != null)
+        restore(previous);
       heap.release();
     }
   }

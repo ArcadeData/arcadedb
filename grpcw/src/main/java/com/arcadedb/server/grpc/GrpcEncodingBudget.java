@@ -130,6 +130,14 @@ final class GrpcEncodingBudget {
   }
 
   /**
+   * Whether a charge passed the ceiling: the message is full. A value refused for its depth leaves this false, which is how the
+   * two refusals, both {@code RESOURCE_EXHAUSTED}, are told apart by a caller that can start a new message for the size only.
+   */
+  boolean exhausted() {
+    return remaining < 0;
+  }
+
+  /**
    * Charges the text or the bytes a scalar carries; a scalar of any other kind is covered by {@link #chargeValue()}. A scalar that
    * is a message of its own (a timestamp, a decimal, a link) is refused when that message would sit deeper than a client reads.
    */

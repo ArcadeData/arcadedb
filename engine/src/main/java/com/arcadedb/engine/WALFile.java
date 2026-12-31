@@ -111,9 +111,16 @@ public class WALFile extends LockContext {
     public int    pageNumber;
     public int    changesFrom;
     public int    changesTo;
+    /** The bytes of the delta. Can be a view of the entry it came with: read through {@link #writeTo}, not from its whole array. */
     public Binary currentContent;
     public int    currentPageVersion;
     public int    currentPageSize;
+
+    /** Writes the delta to the page it belongs to. */
+    public void writeTo(final MutablePage page) {
+      page.writeByteArray(changesFrom - BasePage.PAGE_HEADER_SIZE, currentContent.getContent(), currentContent.getContentBeginOffset(),
+          currentContent.size());
+    }
 
     @Override
     public String toString() {
@@ -943,8 +950,9 @@ public class WALFile extends LockContext {
   }
 
   /**
-   * The flush mode a database's {@code configuration} sets through {@link GlobalConfiguration#TX_WAL_FLUSH}, read whenever a
-   * transaction context is built. Every writer of external text refuses a value outside 0..2 before storing it, but
+   * The flush mode a database's {@code configuration} sets through {@link GlobalConfiguration#TX_WAL_FLUSH}, read when a
+   * transaction context is built and again after the configuration changed (issue #15265). Every writer of external text refuses
+   * a value outside 0..2 before storing it, but
    * {@link ContextConfiguration#setValue(GlobalConfiguration, Object)} stores what the API hands it: such a value falls back to the
    * global one with a warning instead of failing every transaction of the database, its open and its drop included (issue #12817).
    */

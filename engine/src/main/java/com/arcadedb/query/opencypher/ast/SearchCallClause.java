@@ -90,6 +90,11 @@ public class SearchCallClause extends CallClause {
   }
 
   @Override
+  public BooleanExpression getFilter() {
+    return procedure.getFilter();
+  }
+
+  @Override
   public String toString() {
     final StringBuilder sb = new StringBuilder("SEARCH ").append(variable).append(" IN (VECTOR INDEX ")
         .append(indexName.getText()).append(" FOR ").append(queryVector.getText());

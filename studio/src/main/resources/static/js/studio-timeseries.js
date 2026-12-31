@@ -332,7 +332,7 @@ function tsExecutePromQLQuery() {
     var elapsed = new Date() - beginTime;
 
     if (data.status === "error") {
-      globalNotify("PromQL Error", escapeHtml(data.error || "Query failed"), "danger");
+      globalNotify("PromQL Error", data.error || "Query failed", "danger");
       return;
     }
 
@@ -355,7 +355,7 @@ function tsExecutePromQLQuery() {
       var errData = JSON.parse(jqXHR.responseText);
       if (errData.error) errMsg = errData.error;
     } catch (e) {}
-    globalNotify("Error", escapeHtml(errMsg), "danger");
+    globalNotify("Error", errMsg, "danger");
   });
 }
 
@@ -693,7 +693,7 @@ function tsDropType() {
         }
       })
       .done(function () {
-        globalNotify("Success", "TimeSeries type '" + escapeHtml(typeName) + "' dropped", "success");
+        globalNotify("Success", "TimeSeries type '" + typeName + "' dropped", "success");
         tsLoadTypes();
         $("#tsFieldCheckboxes").empty().html('<span class="text-muted" style="font-size: 0.8rem;">Select a type first</span>');
         $("#tsTagFilters").empty();
@@ -883,8 +883,8 @@ function tsRenderTypeSchema(row) {
   // Header
   html += "<div class='d-flex align-items-center gap-3 mb-3'>";
   html += "<h4 style='margin:0;'>" + escapeHtml(row.name) + "</h4>";
-  html += "<span class='db-type-category-badge' style='background-color:#ec4899;'>TimeSeries</span>";
-  html += "<span style='color:#888; font-size:0.9rem;'>" + (row.records || 0).toLocaleString() + " records</span>";
+  html += "<span class='db-type-category-badge' style='background-color:#be185d;'>TimeSeries</span>";
+  html += "<span style='color:var(--text-muted); font-size:0.9rem;'>" + (row.records || 0).toLocaleString() + " records</span>";
   html += "</div>";
 
   // TimeSeries Columns

@@ -34,6 +34,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -109,9 +110,41 @@ public final class VectorLeg {
     // other argument faults and not after the index has resolved. What needs the index - the dimension count - stays in build.
     // A dimension count of 0 turns the checks against the index off in buildSparseQuery.
     final float[] queryVector = readFloatArray(args.getJSONArray("queryVector", null), "queryVector");
+    // A dense query of all zeros is refused where the index is known (validateQueryAgainstIndex, build): only COSINE cannot score it
     if (sparse)
       buildSparseQuery(args, queryVector, 0);
-    else
+  }
+
+  /**
+   * The one fault of the request that {@link #validateArguments} cannot report, because it takes the index to see it: a dense
+   * query of all zeros against an index that measures COSINE (issue #14151). {@link #build} refuses it too, so a caller needs
+   * this only to tell the refusal from the ones the schema raises - the MCP tools answer a fault of the request in every server
+   * mode and conceal the engine's text in production mode (issue #15496).
+   * <p>
+   * It raises that refusal and nothing else, on purpose: the message names no schema object. An index that does not resolve, is
+   * of another kind or has another dimension count is left to {@link #build}, which reports them in its own order and wording.
+   * The index is looked up only for a query of all zeros, so every other request pays nothing here.
+   *
+   * @throws IllegalArgumentException when the dense query vector is all zeros and the index measures COSINE
+   */
+  public static void validateQueryAgainstIndex(final Database database, final JSONObject args, final String indexNameField) {
+    if (args.getBoolean("sparse", false))
+      return;
+    final float[] queryVector = readFloatArray(args.getJSONArray("queryVector", null), "queryVector");
+    if (!isAllZeros(queryVector))
+      return;
+
+    final ResolvedVectorIndex resolved;
+    try {
+      resolved = resolveIndex(database, VectorArgs.requireString(args, indexNameField), false);
+    } catch (final IllegalArgumentException | SchemaException e) {
+      // the build's to report
+      return;
+    }
+    // the build reports the dimension count first
+    if (resolved.dimensions() > 0 && queryVector.length != resolved.dimensions())
+      return;
+    if (usesCosine(resolved))
       requireNonZeroDenseVector(queryVector);
   }
 
@@ -155,7 +188,10 @@ public final class VectorLeg {
         throw new IllegalArgumentException(
             "'queryVector' has " + queryVector.length + " dimensions, but index '" + indexName + "' requires "
                 + resolved.dimensions());
-      requireNonZeroDenseVector(queryVector);
+      // The all-zero vector has no direction, so COSINE cannot score it (vector.neighbors refuses it too). Under EUCLIDEAN it is the
+      // origin, a regular point, and DOT_PRODUCT scores it
+      if (usesCosine(resolved))
+        requireNonZeroDenseVector(queryVector);
       parameters.put("queryVector", queryVector);
       functionCall = "`vector.neighbors`(:indexName, :queryVector, :candidateLimit, :options)";
     }
@@ -329,11 +365,32 @@ public final class VectorLeg {
     return result;
   }
 
+  /**
+   * True when any index the search reaches measures COSINE. A logical index over several labels (issue #11137) is searched member by
+   * member, and one COSINE member is enough for {@code vector.neighbors} to refuse the zero query, so every member is asked, not only
+   * the first one {@code typeIndex} names.
+   */
+  private static boolean usesCosine(final ResolvedVectorIndex resolved) {
+    for (final TypeIndex member : resolved.members())
+      for (final IndexInternal bucketIndex : member.getIndexesOnBuckets())
+        if (bucketIndex instanceof final LSMVectorIndex denseIndex) {
+          if (denseIndex.getSimilarityFunction() == VectorSimilarityFunction.COSINE)
+            return true;
+          break;
+        }
+    return false;
+  }
+
   private static void requireNonZeroDenseVector(final float[] queryVector) {
+    if (isAllZeros(queryVector))
+      throw new IllegalArgumentException("Dense 'queryVector' must contain at least one non-zero value");
+  }
+
+  private static boolean isAllZeros(final float[] queryVector) {
     for (final float value : queryVector)
       if (value != 0.0f)
-        return;
-    throw new IllegalArgumentException("Dense 'queryVector' must contain at least one non-zero value");
+        return false;
+    return true;
   }
 
   private static SparseQuery buildSparseQuery(final JSONObject args, final float[] queryVector, final int dimensions) {

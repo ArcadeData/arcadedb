@@ -188,6 +188,15 @@ public class ExpressionOptimizer {
     return switch (functionName.toLowerCase(Locale.ROOT)) {
       // Non-deterministic functions
       case "rand", "randomuuid", "timestamp" -> false;
+      // The random functions of the apoc.coll and apoc.text families, under either spelling of their name
+      case "apoc.coll.shuffle", "coll.shuffle", "apoc.coll.randomitem", "coll.randomitem", "apoc.coll.randomitems", "coll.randomitems",
+          "apoc.text.random", "text.random" -> false;
+      // The wall clock read at each call, and random identifiers, under either spelling of their name (issue #15390: a predicate
+      // calling one is not moved before the fanout, where it would be evaluated once for every row of it)
+      case "date.currenttimestamp", "apoc.date.currenttimestamp", "create.uuid", "apoc.create.uuid", "create.uuidbase64",
+          "apoc.create.uuidbase64" -> false;
+      // The same through the SQL bridge: a random identifier and the current date (date() reads the clock without arguments)
+      case "sql.uuid", "sql.sysdate", "sql.date" -> false;
       // Date/time functions that return current time are non-deterministic
       case "date.realtime", "date.statement", "date.transaction" -> false;
       case "localtime.realtime", "localtime.statement", "localtime.transaction" -> false;

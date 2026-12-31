@@ -23,6 +23,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
@@ -94,6 +95,8 @@ public class BasicCommandContext implements CommandContext {
   private volatile   IncomingEdgeLookup   incomingEdgeLookup;
   /** Set by the statement that opens a scope. See {@link #getGraphViewPins()}. */
   private volatile   GraphViewPins        graphViewPins;
+  /** Set on the root context of a SQL script. See {@link #getScriptCallerTransactionLevels()}. */
+  private            int                  scriptCallerTransactionLevels = -1;
   /**
    * The registry entry of the statement, captured from the thread that builds the context (issue #9680). Captured at
    * construction rather than resolved on first use: a root context can be read first by a parallel worker, on a thread
@@ -107,6 +110,12 @@ public class BasicCommandContext implements CommandContext {
    * {@code -1} for none. Only a root context reads it: a derived one takes its parent's.
    */
   private final      long                 forwardedTimeout        = CommandTimeoutOverride.get();
+  /**
+   * The statement whose function or trigger the thread that builds the context is running, captured at construction like
+   * {@link #runningQuery}: what the body of a function or of a trigger runs is part of that statement and ends with its deadline.
+   * {@code null} outside user code, or when that statement has no deadline. Only a root context reads it.
+   */
+  private final      CommandContext       userCodeStatement       = StatementDeadlineScope.ofUserCode();
 
   @Override
   public Object getVariablePath(final String name) {
@@ -293,6 +302,20 @@ public class BasicCommandContext implements CommandContext {
     return null;
   }
 
+  /**
+   * The value this context itself binds to {@code name}, null when it binds none. Unlike {@link #getVariable(String)}, it does
+   * not fall back to the child, the parent contexts or the database's global variables: it is the binding
+   * {@link #setVariable(String, Object)} replaces, so a caller that binds a name for a while saves it with this method and
+   * gives it back with {@code setVariable}, leaving the context as it was (issue #13766).
+   */
+  Object getOwnVariable(String name) {
+    if (variables == null || name == null)
+      return null;
+    if (name.startsWith("$"))
+      name = name.substring(1);
+    return variables.get(name);
+  }
+
   public CommandContext setVariable(String name, final Object value) {
     if (name == null)
       return null;
@@ -339,7 +362,7 @@ public class BasicCommandContext implements CommandContext {
           final long timeout = getCommandTimeout();
           if (timeout > 0) {
             commandDeadlineDescription = GlobalConfiguration.COMMAND_TIMEOUT.getKey() + " of " + timeout + "ms";
-            commandDeadline = System.currentTimeMillis() + timeout;
+            commandDeadline = StatementTimeouts.deadlineIn(timeout);
           } else
             commandDeadline = Long.MAX_VALUE;
         } else
@@ -347,8 +370,15 @@ public class BasicCommandContext implements CommandContext {
       } else {
         final long timeout = getCommandTimeout();
         // The clock is read here and never again: everything downstream compares against this one instant, so
-        // a statement cannot buy itself more time by nesting.
-        commandDeadline = timeout > 0 ? System.currentTimeMillis() + timeout : Long.MAX_VALUE;
+        // a statement cannot buy itself more time by nesting. The sum saturates: a timeout of Long.MAX_VALUE is a
+        // deadline that never comes, not one already past (issue #15056).
+        final long deadline = timeout > 0 ? StatementTimeouts.deadlineIn(timeout) : Long.MAX_VALUE;
+        if (userCodeStatement != null && userCodeStatement.getCommandDeadline() < deadline) {
+          // Never partial: the TIMEOUT clause that asked for the rows produced so far is not one of this statement
+          commandDeadlineDescription = userCodeStatement.getCommandDeadlineDescription();
+          commandDeadline = userCodeStatement.getCommandDeadline();
+        } else
+          commandDeadline = deadline;
       }
     }
     return commandDeadline;
@@ -521,6 +551,19 @@ public class BasicCommandContext implements CommandContext {
     this.graphViewPins = pins;
   }
 
+  /** Makes this context the root of a SQL script run under {@code levels} transaction levels of its caller (issue #14961). */
+  public void setScriptCallerTransactionLevels(final int levels) {
+    this.scriptCallerTransactionLevels = levels;
+  }
+
+  /** This context's own when it is the root of a script, otherwise the one of the context it derives from. */
+  @Override
+  public int getScriptCallerTransactionLevels() {
+    if (scriptCallerTransactionLevels >= 0)
+      return scriptCallerTransactionLevels;
+    return parent != null ? parent.getScriptCallerTransactionLevels() : -1;
+  }
+
   /** This context's scope, or the one of the context it derives from; null when no statement opened one. */
   @Override
   public GraphViewPins getGraphViewPins() {
@@ -547,9 +590,14 @@ public class BasicCommandContext implements CommandContext {
     }
     synchronized (this) {
       if (queryHeapTracker == null)
-        queryHeapTracker = new QueryHeapTracker();
+        queryHeapTracker = new QueryHeapTracker(getRunningQuery(), this::getTransactionHeapTracker);
       return queryHeapTracker;
     }
+  }
+
+  private QueryHeapTracker getTransactionHeapTracker() {
+    final TransactionContext tx = database != null ? database.getTransactionIfExists() : null;
+    return tx != null && tx.isActive() ? tx.getHeapTracker() : null;
   }
 
   /**
@@ -568,16 +616,27 @@ public class BasicCommandContext implements CommandContext {
    * A bare row (no record, no value, no property) does not count: it is the row a SELECT without a target runs its projection on,
    * so {@code SELECT expand(vector.neighbors(..., { filter: (SELECT ...) }))} would otherwise scan its filter on one thread
    * though there is nothing a worker could read concurrently (issue #12537). A real row further up the chain still counts.
+   * <p>
+   * A partial MATCH row bound as {@code $matched}, on this context or above it, counts too: the root of a node that reads another alias
+   * of the pattern is fetched for every row (a correlated level of a {@link CartesianProductStep}, a {@link MatchJoinRootStep}), and the
+   * workers of a parallel scan read the records of that row concurrently with each other and with the thread that holds it, which
+   * answered rows of other candidates or none (issue #13415).
    */
   @Override
   public boolean isUnderEnclosingRow() {
-    for (CommandContext ancestor = parent; ancestor != null; ancestor = ancestor.getParent())
-      if (ancestor instanceof BasicCommandContext basic && basic.variables != null) {
-        final Object current = basic.variables.get("current");
-        if (current != null && !(current instanceof ResultInternal row && row.isBare()))
-          return true;
-      }
-    return false;
+    return holdsVariable(MatchBindMatchedStep.MATCHED_VARIABLE) || (parent != null && parent.holdsEnclosingRow());
+  }
+
+  @Override
+  public boolean holdsEnclosingRow() {
+    if (holdsVariable("current") && !(variables.get("current") instanceof ResultInternal row && row.isBare()))
+      return true;
+    return isUnderEnclosingRow();
+  }
+
+  /** Whether this context itself, not one above it, holds a value for the variable. */
+  private boolean holdsVariable(final String name) {
+    return variables != null && variables.get(name) != null;
   }
 
   /** Binds this context to the registry entry of a statement, for a context built apart from the statement's tree. */
@@ -723,6 +782,8 @@ public class BasicCommandContext implements CommandContext {
     copy.incomingEdgeLookup = getIncomingEdgeLookup();
     // And for the graph views, so the workers read the snapshots the statement pinned (issue #10415)
     copy.graphViewPins = getGraphViewPins();
+    // And for the script's caller levels, so a COMMIT run on a copy still knows which transactions are not the script's (#14961)
+    copy.scriptCallerTransactionLevels = getScriptCallerTransactionLevels();
     // And for the termination switch, so a worker stops with the statement it works for (issue #9680)
     copy.runningQuery = getRunningQuery();
     return copy;

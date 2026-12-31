@@ -112,6 +112,25 @@ public abstract sealed class LabelPredicate {
     return out;
   }
 
+  /** Adds to {@code out} every label or type name written in the tree, whatever operator it is under. */
+  public void collectNames(final Collection<String> out) {
+    switch (this) {
+    case Name name -> out.add(name.label);
+    case Not not -> not.operand.collectNames(out);
+    case And and -> {
+      for (final LabelPredicate operand : and.operands)
+        operand.collectNames(out);
+    }
+    case Or or -> {
+      for (final LabelPredicate operand : or.operands)
+        operand.collectNames(out);
+    }
+    default -> {
+      // the wildcard names no label, and a dynamic one is known per row
+    }
+    }
+  }
+
   private static void collectDynamic(final LabelPredicate predicate, final List<Expression> out) {
     switch (predicate) {
     case Dynamic dynamic -> out.add(dynamic.expression);

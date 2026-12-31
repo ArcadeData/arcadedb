@@ -138,8 +138,8 @@ public class ProfileStatement extends Statement {
   /**
    * Delegates to the wrapped statement. Same gap and same fix as
    * {@link ExplainStatement#refersToParent()}: without this override, {@code
-   * LET $x = (PROFILE <statement>)} inside a SELECT's LET clause throws
-   * {@code UnsupportedOperationException} out of {@code Statement.refersToParent()}'s default.
+   * LET $x = (PROFILE <statement>)} inside a SELECT's LET clause is refused as a sub-query by
+   * {@code Statement.refersToParent()}'s default.
    */
   @Override
   public boolean refersToParent() {

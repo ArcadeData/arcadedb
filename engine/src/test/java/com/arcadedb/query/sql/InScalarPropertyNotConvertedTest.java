@@ -75,13 +75,19 @@ class InScalarPropertyNotConvertedTest extends TestHelper {
     assertThat(count("SELECT FROM K WHERE s IN ?", new HashSet<>(List.of("7")))).isEqualTo(1);
   }
 
+  // a property is not converted to a constant item (#8913). Items that are values of the record too are compared by the values alone,
+  // as "=" compares two values of the record (issue #14487): the text '7' is the number 7.0 the list holds, as s = l[0] answers
   @Test
-  void nonConstantRightHandSideDoesNotConvertPropertyOnTheLeft() {
+  void aRecordValueRightHandSideIsComparedByValue() {
     database.command("sql", "CREATE DOCUMENT TYPE R");
     database.command("sql", "CREATE PROPERTY R.s STRING");
     database.command("sql", "CREATE PROPERTY R.l LIST OF DOUBLE");
     database.transaction(() -> database.newDocument("R").set("s", "7", "l", new ArrayList<>(List.of(7.0))).save());
-    assertThat(count("SELECT FROM R WHERE s IN l")).isEqualTo(0);
+    assertThat(count("SELECT FROM R WHERE s IN l")).isEqualTo(1);
+    assertThat(count("SELECT FROM R WHERE s = l[0]")).isEqualTo(1);
+    // a LET variable of the same name does not make the bare name a constant: it is still the record's property
+    assertThat(count("SELECT FROM R LET $l = 'unused' WHERE s IN l")).isEqualTo(1);
+    assertThat(count("SELECT FROM R WHERE s IN [?]", 7.0)).isEqualTo(0);
     assertThat(count("SELECT FROM R WHERE ? IN l", "7")).isEqualTo(1);
   }
 
@@ -129,6 +135,16 @@ class InScalarPropertyNotConvertedTest extends TestHelper {
     database.command("sql", "CREATE DOCUMENT TYPE V");
     database.transaction(() -> database.newDocument("V").save());
     assertThat(count("SELECT FROM V WHERE '7' IN [7.0]")).isEqualTo(1);
+  }
+
+  /** A set of record values is not taken as homogeneous from its first item: every item that converts is compared. */
+  @Test
+  void aHeterogeneousSetIsComparedItemByItem() {
+    database.command("sql", "CREATE DOCUMENT TYPE H");
+    database.command("sql", "CREATE PROPERTY H.s STRING");
+    database.transaction(() -> database.newDocument("H").set("s", "7", "l", new ArrayList<>(List.of("a", 7.0))).save());
+    assertThat(count("SELECT FROM H WHERE s IN l")).isEqualTo(1);
+    assertThat(count("SELECT FROM H WHERE s IN l.asSet()")).isEqualTo(1);
   }
 
   private long count(final String query, final Object... params) {
