@@ -736,6 +736,19 @@ public interface DatabaseInternal extends Database {
   }
 
   /**
+   * Tells the compaction running on this thread that it takes the page count of an existing file back to {@code pages} before it
+   * appends to it, discarding pages an earlier compaction wrote and never published (issue #16394). A replicated compaction ships what
+   * it appended from the page count it found when it started: without this it would leave out the pages written again below that count.
+   * Nothing to do standalone.
+   *
+   * @param fileId the file the compaction appends to
+   * @param pages  the page count it starts from
+   */
+  default void compactionRollsBackPagesOf(final int fileId, final int pages) {
+    // nothing is shipped
+  }
+
+  /**
    * Returns true if this node is the current leader (or always true when not replicated, i.e. standalone).
    * Used by engine-internal background work (e.g. the TimeSeries maintenance scheduler) to keep
    * destructive maintenance leader-only without a compile dependency on the HA module.

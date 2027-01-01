@@ -297,6 +297,11 @@ public class ServerDatabase implements DatabaseInternal {
   }
 
   @Override
+  public void compactionRollsBackPagesOf(final int fileId, final int pages) {
+    current().compactionRollsBackPagesOf(fileId, pages);
+  }
+
+  @Override
   public void recordTimeSeriesSealedChange(final String typeName, final int shardIndex, final String sealedFileName,
       final byte[] sealedBytes) {
     current().recordTimeSeriesSealedChange(typeName, shardIndex, sealedFileName, sealedBytes);
