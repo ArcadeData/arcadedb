@@ -275,7 +275,8 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - The search is one class, `ShortestPathSearch`, for the operator, the step and the expression `shortestPath(...)`.
    - It joins no pattern to another. Its two ends are nodes like any other, found by the plan, and the search runs on the rows that hold both, always from the left end. So a statement with one is always planned by its runs, whose parts are joined one after the other.
    - A `WHERE` on the path limits the search. What else it reads is bound first, wherever the clause writes it (`ShortestPathOrder`, which the steps ask too). Before, `p = shortestPath(...), (c) WHERE length(p) > c.min` only filtered the one path found, and gave another answer than with `(c)` written first. A `WHERE` of a later clause filters the path that was found.
-   - The parts that hold an end come first. A hop no condition is on, and that leads to no end, comes after the searches, which it would only repeat.
+   - Each search runs as soon as the rows hold its ends and what it waits for, so none is repeated for the ends of a later one. The parts that limit an end come before it. A hop no condition is on, and that leads to no end, comes after the searches, which it would only repeat, and so does a group that reads the path.
+   - Two searches that wait for each other run in the order they are written, the first one after the ends of the other that it reads, on both paths.
    - A search whose path or relationship name is bound twice in the run keeps the steps, which refuse it (`RELATIONSHIP_BOUND_BEFORE`).
    - Fixed on both paths: labels, properties and `WHERE` on an end that was bound already were not checked, the variable of a fixed relationship was a list, and a pattern of more than one relationship is refused as in Neo4j.
    - `ShortestPathStep` stays, as a thin step over the same search, as `QuantifiedPathStep` does. It goes with the last step.
