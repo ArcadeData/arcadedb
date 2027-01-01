@@ -22,6 +22,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.RecordEventsRegistry;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -38,6 +39,7 @@ import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.optimizer.RangePredicate;
+import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
 import com.arcadedb.query.opencypher.temporal.CypherDate;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
@@ -57,8 +59,10 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.ScanPressureReporter;
 
 import java.math.BigDecimal;
@@ -316,6 +320,10 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
      * as SQL's ascending order does for the same reason: it is still a filter that builds no row for a vertex with a key,
      * against the sort of every row of the label it replaces. A MANDATORY NOTNULL property or an index with NULL_STRATEGY
      * INDEX leaves nothing to scan for.
+     * <p>
+     * A scan that read the whole label and found no vertex without a key is remembered for as long as the database does not
+     * change, so that the statements that follow read the index alone (issue #13524): see {@code fetchNullKeys}. The scan
+     * that follows the index ascending is remembered the same way.
      */
     FIRST_FROM_LABEL,
     /** The index holds them (NULL_STRATEGY INDEX) and the statement excludes them: the entries with a null key are skipped. */
@@ -418,6 +426,12 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       // Index order with the null keys last (first, descending): the label scan that follows (precedes) the index, for the
       // vertices it does not hold
       private Iterator<Record> nullKeyScan;
+      // The modification count of the database when that scan started, -1 when what it finds cannot be remembered (issue #13524)
+      private long nullKeyScanStartedAt = -1L;
+      // The buckets that scan reads
+      private List<Integer> nullKeyScanBuckets;
+      // That scan met a vertex with no key, served or not
+      private boolean nullKeyMet;
       // Index order of an index that holds the null keys: the pass that reads them, from the start of the index
       private IndexCursor nullKeyCursor;
       // The null keys a pass that precedes the values reads (from the index, or from the label) are all read
@@ -688,13 +702,23 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
        * @return true when they are all read, false when the buffer filled before
        */
       private boolean fetchNullKeys(final int n) {
-        if (nullKeyScan == null)
-          nullKeyScan = context.getDatabase().iterateType(label, true);
+        if (nullKeyScan == null) {
+          final DatabaseInternal database = context.getDatabase();
+          final List<Integer> buckets = List.copyOf(database.getSchema().getType(label).getBucketIds(true));
+          final long modificationCount = seesOnlyWhatEveryReadSees(database, buckets) ? database.getModificationCount() : -1L;
+          if (modificationCount >= 0 && isNoVertexWithoutKeyRemembered(database, modificationCount, buckets))
+            return true;
+          nullKeyScanStartedAt = modificationCount;
+          nullKeyScanBuckets = buckets;
+          nullKeyMet = false;
+          nullKeyScan = database.iterateType(label, true);
+        }
         while (buffer.size() < n && nullKeyScan.hasNext()) {
           guard.check();
           final Vertex vertex = nullKeyScan.next().asVertex();
           if (vertex.get(propertyName) != null)
             continue;
+          nullKeyMet = true;
           if (orderedRange != null) {
             // Served once, also when a commit takes the key from a vertex served by it, or gives one to a vertex served without
             if (nullKeys == NullKeys.LAST_FROM_LABEL) {
@@ -708,7 +732,61 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         if (nullKeyScan.hasNext())
           return false;
         nullKeyScan = null;
+        if (!nullKeyMet)
+          rememberNoVertexWithoutKey();
         return true;
+      }
+
+      /**
+       * Whether a scan of the label by this execution reads the committed records, all of them and nothing else, so that what
+       * it finds holds for every other read of the same state of the database (issue #13524). Not in a transaction that has
+       * changed something, which reads its own changes, nor in a REPEATABLE_READ one, which may read pages as they were; not
+       * with a listener on the reads of the label, which can hide a record or answer another content for it, possibly by who
+       * reads; and not on a database that does not count its modifications.
+       */
+      private boolean seesOnlyWhatEveryReadSees(final DatabaseInternal database, final List<Integer> buckets) {
+        if (database.getModificationCount() < 0 || database.getGraphStatisticsCache() == null)
+          return false;
+        final TransactionContext transaction = database.getTransactionIfExists();
+        if (transaction != null && transaction.isActive() && (transaction.isRepeatableRead() || !transaction.hasChangedNothing()))
+          return false;
+        if (!(database.getEvents() instanceof RecordEventsRegistry registry) || registry.hasBeforeReadListeners()
+            || registry.hasAfterReadListeners())
+          return false;
+        for (int i = 0; i < buckets.size(); i++)
+          if (!(database.getSchema().getTypeByBucketId(buckets.get(i)) instanceof LocalDocumentType type)
+              || type.hasBeforeReadListeners() || type.hasAfterReadListeners())
+            return false;
+        return true;
+      }
+
+      /**
+       * Whether a scan of the label found no vertex without a key in the state the database is in, which leaves nothing to
+       * scan for. The scan also asked for the right to read every bucket of the label, which is asked here in its place: a
+       * user who may not read one of them is refused as the scan refuses, whoever ran the scan that is remembered.
+       */
+      private boolean isNoVertexWithoutKeyRemembered(final DatabaseInternal database, final long modificationCount,
+          final List<Integer> buckets) {
+        final GraphStatisticsCache remembered = database.getGraphStatisticsCache();
+        if (!remembered.isNoRecordWithoutKey(label, propertyName, modificationCount, buckets))
+          return false;
+        for (int i = 0; i < buckets.size(); i++)
+          database.checkPermissionsOnFile(buckets.get(i), SecurityDatabaseUser.ACCESS.READ_RECORD);
+        return true;
+      }
+
+      /**
+       * Remembers that the scan of the label, which is over, met no vertex without a key, unless the database changed while
+       * it ran: the scan may then have read a bucket before a commit put such a vertex in it. The count moves once the pages
+       * of a commit can be read (TransactionContext.publishCommittedPages), so a scan that missed them and still reads the
+       * count it started at ended before that commit did, and whoever trusts it until the count moves reads as the scan did.
+       */
+      private void rememberNoVertexWithoutKey() {
+        if (nullKeyScanStartedAt < 0)
+          return;
+        final DatabaseInternal database = context.getDatabase();
+        if (database.getModificationCount() == nullKeyScanStartedAt && seesOnlyWhatEveryReadSees(database, nullKeyScanBuckets))
+          database.getGraphStatisticsCache().putNoRecordWithoutKey(label, propertyName, nullKeyScanStartedAt, nullKeyScanBuckets);
       }
 
       /**

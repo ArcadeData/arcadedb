@@ -6000,6 +6000,11 @@ public class TransactionContext implements Transaction {
     try {
       publishCommittedPagesInternal(changes);
     } finally {
+      // AFTER THE PAGES CAN BE READ, ON EVERY PATH THAT PUBLISHES THEM (ISSUE #13524): THE COUNT THE CALLERS MOVE THEMSELVES MOVES
+      // BEFORE THAT ON SOME (THE COMMIT OF A REPLICATED DATABASE), AND WHAT IS REMEMBERED ACROSS STATEMENTS ABOUT THE RECORDS OF A
+      // TYPE WOULD THEN OUTLIVE THE COMMIT THAT CHANGED THEM. ALSO WHEN THE PUBLICATION FAILED HALFWAY: SOME PAGES MAY BE OUT
+      if (embedded != null)
+        embedded.markModified();
       if (corpusDeltas != null)
         corpusDeltas.commitApplyFinished();
     }

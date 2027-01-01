@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.optimizer.statistics;
 
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -42,6 +43,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * listener plumbing. Concurrent recompute-and-overwrite on a cache miss is intentional and harmless: the
  * underlying map is a {@link ConcurrentHashMap}, and the worst case of two threads racing a miss is a
  * redundant recompute, never a torn or inconsistent read.
+ * <p>
+ * One entry kind is not a heuristic: that no record of a type lacks a key ({@link #isNoRecordWithoutKey}) decides what a
+ * statement returns, so it is stamped with the database's modification counter and the buckets of the type, not with a
+ * record count, and the caller owns the conditions under which it may be stored and trusted.
  */
 public class GraphStatisticsCache {
   private record MultiplicityStat(double value, long edgeCount) {
@@ -56,6 +61,13 @@ public class GraphStatisticsCache {
   private record KeyStat(long rowsPerKey, long recordCount) {
   }
 
+  private record NoRecordWithoutKey(long modificationCount, int[] bucketIds) {
+  }
+
+  /** The most types and keys remembered to hold no record without the key: past it the entries are dropped, as stale ones are never removed one by one. */
+  private static final int MAX_NO_RECORD_WITHOUT_KEY = 1_024;
+
+  private final Map<String, NoRecordWithoutKey> noRecordWithoutKeyCache = new ConcurrentHashMap<>();
   private final Map<String, KeyStat> rowsPerKeyCache = new ConcurrentHashMap<>();
   private final Map<String, MultiplicityStat> meanEdgesPerConnectedPairCache = new ConcurrentHashMap<>();
   private final Map<String, DegreeStat> averageDegreeCache = new ConcurrentHashMap<>();
@@ -111,15 +123,60 @@ public class GraphStatisticsCache {
   }
 
   /**
+   * Whether a read of every record of {@code typeName}, its subtypes included, found none without a value for {@code property}
+   * while the database was in the state it is in now (issue #13524): the modification counter has not moved since, and the
+   * type still has the same buckets, so no type was made a subtype of it or taken away in between.
+   *
+   * @param modificationCount the database's current {@code getModificationCount()}
+   * @param bucketIds         the buckets of the type now, those of its subtypes included
+   */
+  public boolean isNoRecordWithoutKey(final String typeName, final String property, final long modificationCount,
+      final List<Integer> bucketIds) {
+    final NoRecordWithoutKey entry = noRecordWithoutKeyCache.get(noRecordWithoutKeyOf(typeName, property));
+    if (entry == null || entry.modificationCount() != modificationCount || entry.bucketIds().length != bucketIds.size())
+      return false;
+    final int[] remembered = entry.bucketIds();
+    for (int i = 0; i < remembered.length; i++)
+      if (remembered[i] != bucketIds.get(i))
+        return false;
+    return true;
+  }
+
+  /**
+   * Remembers that a read of every record of {@code typeName}, its subtypes included, found none without a value for
+   * {@code property}. Only for a read that went through the whole type, saw the committed records and nothing else (no
+   * transaction of its own with changes, no older snapshot, no listener that hides or rewrites records), was allowed to read
+   * every bucket, and during which the modification counter stayed at {@code modificationCount}.
+   *
+   * @param bucketIds the buckets that were read
+   */
+  public void putNoRecordWithoutKey(final String typeName, final String property, final long modificationCount,
+      final List<Integer> bucketIds) {
+    final int[] buckets = new int[bucketIds.size()];
+    for (int i = 0; i < buckets.length; i++)
+      buckets[i] = bucketIds.get(i);
+    // An entry of a count the database has left is dead weight: nothing removes it, so the map is emptied when it fills up
+    if (noRecordWithoutKeyCache.size() >= MAX_NO_RECORD_WITHOUT_KEY)
+      noRecordWithoutKeyCache.clear();
+    noRecordWithoutKeyCache.put(noRecordWithoutKeyOf(typeName, property), new NoRecordWithoutKey(modificationCount, buckets));
+  }
+
+  private static String noRecordWithoutKeyOf(final String typeName, final String property) {
+    // a type name holds no NUL
+    return typeName + '\u0000' + property;
+  }
+
+  /**
    * Clears all cached statistics. Useful for testing.
    */
   public void clear() {
+    noRecordWithoutKeyCache.clear();
     meanEdgesPerConnectedPairCache.clear();
     averageDegreeCache.clear();
     rowsPerKeyCache.clear();
   }
 
   public int size() {
-    return meanEdgesPerConnectedPairCache.size() + averageDegreeCache.size() + rowsPerKeyCache.size();
+    return meanEdgesPerConnectedPairCache.size() + averageDegreeCache.size() + rowsPerKeyCache.size() + noRecordWithoutKeyCache.size();
   }
 }
