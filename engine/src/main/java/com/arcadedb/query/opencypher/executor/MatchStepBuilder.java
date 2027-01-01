@@ -67,6 +67,7 @@ import com.arcadedb.query.opencypher.planner.CypherExecutionPlanner;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.traversal.QuantifiedPathConditions;
 import com.arcadedb.query.opencypher.traversal.QuantifiedPathWalk;
+import com.arcadedb.query.opencypher.traversal.ShortestPathSearch;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.TypeIndex;
@@ -803,7 +804,7 @@ final class MatchStepBuilder {
         source != null ? source : currentStep, context);
 
     // A WHERE conjunct on the path variable restricts the paths the search may answer, not only the one it found first (issue #13574)
-    final String relationshipVariable = ShortestPathStep.newRelationshipVariableOf(pattern, boundVariables, matchVariables);
+    final String relationshipVariable = ShortestPathSearch.newRelationshipVariableOf(pattern, boundVariables, matchVariables);
     final ShortestPathStep search = new ShortestPathStep(sourceVar, targetVar, pathVariable, pattern,
         FilterPushdown.extractShortestPathPredicate(where, pathVariable, relationshipVariable, boundVariables, matchVariables, matchClause,
             statement), context);
@@ -888,7 +889,7 @@ final class MatchStepBuilder {
       // No pattern is built for this clause, so the refusal shortestPath() gives a relationship variable bound before it, a
       // query error that no empty answer may hide, is asked here (issue #13944)
       if (pathPattern instanceof ShortestPathPattern shortestPathPattern)
-        ShortestPathStep.newRelationshipVariableOf(shortestPathPattern, boundVariables, matchVariables);
+        ShortestPathSearch.newRelationshipVariableOf(shortestPathPattern, boundVariables, matchVariables);
       if (pathPattern.hasPathVariable())
         matchVariables.add(pathPattern.getPathVariable());
       for (final NodePattern node : pathPattern.getNodes())

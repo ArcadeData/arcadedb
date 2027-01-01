@@ -24,9 +24,9 @@ import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
-import com.arcadedb.query.opencypher.executor.steps.ShortestPathStep;
-import com.arcadedb.query.opencypher.executor.steps.ShortestPathStep.EdgeConstraint;
-import com.arcadedb.query.opencypher.executor.steps.ShortestPathStep.HopBounds;
+import com.arcadedb.query.opencypher.traversal.ShortestPathSearch;
+import com.arcadedb.query.opencypher.traversal.ShortestPathSearch.EdgeConstraint;
+import com.arcadedb.query.opencypher.traversal.ShortestPathSearch.HopBounds;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -187,13 +187,13 @@ public class ShortestPathExpression implements Expression {
     // Same evaluators as the MATCH form, so every co-shortest path is listed.
     if (allPaths)
       return new ArrayList<>(constraint != null ?
-          ShortestPathStep.computeFilteredAllShortestPaths(startVertex, endVertex, traversalDirection, typesArray, constraint,
+          ShortestPathSearch.computeFilteredAllShortestPaths(startVertex, endVertex, traversalDirection, typesArray, constraint,
               bounds, context.getDatabase(), context) :
-          ShortestPathStep.computeAllShortestPaths(startVertex, endVertex, traversalDirection, typesArray, bounds,
+          ShortestPathSearch.computeAllShortestPaths(startVertex, endVertex, traversalDirection, typesArray, bounds,
               context));
 
     if (constraint != null) {
-      final List<Object> filtered = ShortestPathStep.computeFilteredShortestPath(startVertex, endVertex,
+      final List<Object> filtered = ShortestPathSearch.computeFilteredShortestPath(startVertex, endVertex,
           traversalDirection, typesArray, constraint, bounds, context);
       return filtered == null || filtered.isEmpty() ? null : filtered;
     }
@@ -210,7 +210,7 @@ public class ShortestPathExpression implements Expression {
       edgeTypeParam = edgeTypes;
 
     // An upper hop bound also bounds the search; the answer is re-checked against both bounds below.
-    final Object[] params = ShortestPathStep.shortestPathArguments(startVertex, endVertex, direction, edgeTypeParam,
+    final Object[] params = ShortestPathSearch.shortestPathArguments(startVertex, endVertex, direction, edgeTypeParam,
         bounds);
 
     // A pattern: the function answers the incoming side of the unidirectional types (issue #8625)
@@ -227,7 +227,7 @@ public class ShortestPathExpression implements Expression {
       return null;
 
     // Resolve vertex RIDs and find connecting edges to build a proper path
-    return ShortestPathStep.resolvePathWithEdges(pathRids, traversalDirection, edgeTypes, context.getDatabase());
+    return ShortestPathSearch.resolvePathWithEdges(pathRids, traversalDirection, edgeTypes, context.getDatabase());
   }
 
   /**

@@ -347,7 +347,7 @@ class CypherShortestPathBoundsRegressionTest {
    * {@code shortestPath((a)-[:LINK*3..5]-(a))} answered with a path of length 0, which is not in [3, 5],
    * and a declared minimum was silently unenforceable for exactly this one endpoint pair.
    * <p>
-   * The rule, implemented by {@code ShortestPathStep.HopBounds.accepts(0)} for every evaluator: the zero-length path answers
+   * The rule, implemented by {@code ShortestPathSearch.HopBounds.accepts(0)} for every evaluator: the zero-length path answers
    * only a pattern whose minimum is zero ({@code [*0..]}). Zero hops is not in the declared range of any other pattern, so it
    * has no answer for that pair, and the pattern is NOT re-interpreted as a request for the shortest cycle back to the
    * source - the same substitution the bound check already refuses for distinct endpoints, where a shortest path below the
