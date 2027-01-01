@@ -1298,6 +1298,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     // Determine if this is shortestPath or allShortestPaths
     final boolean isAllPaths = ctx.ALL_SHORTEST_PATHS() != null;
 
+    ParserUtils.requireSingleRelationship(innerPattern);
+
     // Create a ShortestPathPattern (extends PathPattern with shortest path flag)
     return new ShortestPathPattern(innerPattern.getNodes(), innerPattern.getRelationships(),
         innerPattern.getPathVariable(), isAllPaths);

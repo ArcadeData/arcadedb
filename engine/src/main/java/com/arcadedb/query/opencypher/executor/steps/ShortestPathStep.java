@@ -89,7 +89,8 @@ public class ShortestPathStep extends AbstractExecutionStep {
   private final String pathVariable;
   private final ShortestPathPattern pattern;
   private final BooleanExpression   pathPredicate;
-  // the variable of the pattern's variable-length relationship ([r:R*]): the list of the relationships of the path found (issue #13944)
+  // the variable of the pattern's relationship: the list of the relationships of the path found for [r:R*] (issue #13944), the one of
+  // the path for [r:R] (#15593)
   private final String              relationshipVariable;
   // which of the two variables the path predicate reads, so a candidate path builds only the values the predicate evaluates
   private final boolean             predicateReadsPath;
@@ -140,9 +141,9 @@ public class ShortestPathStep extends AbstractExecutionStep {
     }
   }
 
-  /** The variable of the variable-length relationship of {@code pattern}, or {@code null} when it names none. */
+  /** The variable of the relationship of {@code pattern}, or {@code null} when it names none. */
   public static String relationshipVariableOf(final ShortestPathPattern pattern) {
-    return pattern != null && pattern.getRelationshipCount() == 1 && pattern.getRelationship(0).isVariableLength()
+    return pattern != null && pattern.getRelationshipCount() == 1
         && pattern.getRelationship(0).getVariable() != null && !pattern.getRelationship(0).getVariable().isEmpty() ?
         pattern.getRelationship(0).getVariable() : null;
   }
@@ -288,9 +289,8 @@ public class ShortestPathStep extends AbstractExecutionStep {
         if (pathVariable != null && !pathVariable.isEmpty()) {
           result.setProperty(pathVariable, TraversalPath.ofWalk(path));
         }
-        // [r:R*] names the relationships of the path, in path order, as a list
         if (relationshipVariable != null)
-          result.setProperty(relationshipVariable, relationshipsOf(path));
+          result.setProperty(relationshipVariable, relationshipValueOf(path));
         return result;
       }
 
@@ -626,8 +626,13 @@ public class ShortestPathStep extends AbstractExecutionStep {
     if (predicateReadsPath)
       evalRow.setProperty(pathVariable, TraversalPath.ofWalk(path));
     if (predicateReadsRelationships)
-      evalRow.setProperty(relationshipVariable, relationshipsOf(path));
+      evalRow.setProperty(relationshipVariable, relationshipValueOf(path));
     return pathPredicate.evaluate(evalRow, context);
+  }
+
+  /** What the variable of the relationship binds: [r:R*] names the relationships of the path, in path order, and [r:R] its only one. */
+  private Object relationshipValueOf(final List<Object> path) {
+    return pattern.getRelationship(0).isVariableLength() ? relationshipsOf(path) : path.get(1);
   }
 
   /** The relationships of a walk (vertex, edge, vertex, ...), the elements at its odd indexes, in path order. */

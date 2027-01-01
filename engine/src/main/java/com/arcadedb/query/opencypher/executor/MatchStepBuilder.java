@@ -328,77 +328,11 @@ final class MatchStepBuilder {
           currentStep = zeroPathStep;
         }
       } else if (pathPattern instanceof ShortestPathPattern) {
-        // Handle shortestPath or allShortestPaths patterns
-        final ShortestPathPattern shortestPathPattern = (ShortestPathPattern) pathPattern;
-        final NodePattern sourceNode = pathPattern.getFirstNode();
-        final NodePattern targetNode = pathPattern.getLastNode();
-        final String sourceVar = sourceNode.getVariable() != null ? sourceNode.getVariable() :
-            ("  src" + nextAnonymousId());
-        final String targetVar = targetNode.getVariable() != null ? targetNode.getVariable() :
-            ("  tgt" + nextAnonymousId());
-        final String pathVariable = pathPattern.hasPathVariable() ? pathPattern.getPathVariable() : null;
-
-        // The path variable is tracked once the ShortestPathStep that binds it is planned: the endpoints' node steps run before
-        // it, so a predicate on the path pushed into one of them read an unbound path and dropped every row (issue #11102)
-
-        // For shortestPath, both endpoints must be matched first
-        // Check both boundVariables (from previous MATCH clauses) and matchVariables (from earlier
-        // patterns in this same MATCH clause) to avoid re-matching already-bound variables
-
-        // Source node matching (if not already bound)
-        if (!boundVariables.contains(sourceVar) && !matchVariables.contains(sourceVar)) {
-          final InListValues sourceIdFilter = CypherExecutionPlan.extractIdFilter(whereClause, sourceVar);
-          final BooleanExpression sourcePushdown = filterPushdown.extractPushdownFilter(whereClause, sourceVar,
-              boundVariables, matchVariables, pushedConjuncts);
-          final MatchNodeStep sourceStep = FilterPushdown.takePushdown(new MatchNodeStep(sourceVar, sourceNode, context, sourceIdFilter,
-              sourcePushdown), pushedConjuncts);
-          if (currentStep != null) {
-            sourceStep.setPrevious(currentStep);
-          }
-          currentStep = sourceStep;
-          if (isOptional && matchChainStart == null)
-            matchChainStart = sourceStep;
-          matchVariables.add(sourceVar); // Track as bound for subsequent patterns
-        }
-
-        // Target node matching (if not already bound)
-        if (!boundVariables.contains(targetVar) && !matchVariables.contains(targetVar)) {
-          final InListValues targetIdFilter = CypherExecutionPlan.extractIdFilter(whereClause, targetVar);
-          final BooleanExpression targetPushdown = filterPushdown.extractPushdownFilter(whereClause, targetVar,
-              boundVariables, matchVariables, pushedConjuncts);
-          final MatchNodeStep targetStep = FilterPushdown.takePushdown(new MatchNodeStep(targetVar, targetNode, context, targetIdFilter,
-              targetPushdown), pushedConjuncts);
-          if (currentStep != null) {
-            targetStep.setPrevious(currentStep);
-          }
-          currentStep = targetStep;
-          if (isOptional && matchChainStart == null)
-            matchChainStart = targetStep;
-          matchVariables.add(targetVar); // Track as bound for subsequent patterns
-        }
-
-        // Now add the ShortestPathStep to compute the path. A WHERE conjunct on the path variable restricts the paths the search
-        // may answer, not only the one it found first (issue #13574)
-        final String relationshipVariable = ShortestPathStep.newRelationshipVariableOf(shortestPathPattern, boundVariables, matchVariables);
-        final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable, shortestPathPattern,
-            FilterPushdown.extractShortestPathPredicate(whereClause, pathVariable, relationshipVariable, boundVariables, matchVariables,
-                matchClause, statement), context);
-        if (currentStep != null) {
-          shortestStep.setPrevious(currentStep);
-        }
-        currentStep = shortestStep;
-        if (pathVariable != null) {
-          matchVariables.add(pathVariable);
-          shortestPathVariables.add(pathVariable);
-        }
-        if (relationshipVariable != null) {
-          matchVariables.add(relationshipVariable);
-          shortestPathVariables.add(relationshipVariable);
-        }
-
-        if (isOptional && matchChainStart == null) {
-          matchChainStart = shortestStep;
-        }
+        final ShortestPathSteps steps = planShortestPath((ShortestPathPattern) pathPattern, matchClause, whereClause, boundVariables,
+            matchVariables, shortestPathVariables, pushedConjuncts, currentStep, context);
+        currentStep = steps.last();
+        if (isOptional && matchChainStart == null)
+          matchChainStart = steps.first();
       } else {
         // Issue #740: drive a single-hop pattern from the edge type's own index when the endpoints are
         // unselective and the edge carries a full-key equality filter, mirroring the SQL FETCH FROM INDEX
@@ -840,6 +774,70 @@ final class MatchStepBuilder {
       current = filter;
     }
     return current;
+  }
+
+  /** The steps of a shortest path: the first one of them, which is the only one when nothing is asked of its ends, and the last. */
+  record ShortestPathSteps(AbstractExecutionStep first, AbstractExecutionStep last) {
+  }
+
+  /**
+   * Plans a {@code shortestPath()} or {@code allShortestPaths()} pattern: its two ends are matched first, then the path between them
+   * is searched. The names it binds are added to {@code matchVariables}, and the ones the search binds to {@code shortestPathVariables}.
+   *
+   * @param where the WHERE its conditions are pushed down from
+   */
+  ShortestPathSteps planShortestPath(final ShortestPathPattern pattern, final MatchClause matchClause, final WhereClause where,
+      final Set<String> boundVariables, final Set<String> matchVariables, final List<String> shortestPathVariables,
+      final Set<BooleanExpression> pushedConjuncts, final AbstractExecutionStep currentStep, final CommandContext context) {
+    final NodePattern sourceNode = pattern.getFirstNode();
+    final NodePattern targetNode = pattern.getLastNode();
+    final String sourceVar = sourceNode.getVariable() != null ? sourceNode.getVariable() : "  src" + nextAnonymousId();
+    final String targetVar = targetNode.getVariable() != null ? targetNode.getVariable() : "  tgt" + nextAnonymousId();
+    final String pathVariable = pattern.hasPathVariable() ? pattern.getPathVariable() : null;
+
+    // The path variable is tracked once the ShortestPathStep that binds it is planned: the endpoints' node steps run before
+    // it, so a predicate on the path pushed into one of them read an unbound path and dropped every row (issue #11102)
+    final AbstractExecutionStep source = planShortestPathEnd(sourceVar, sourceNode, where, boundVariables, matchVariables, pushedConjuncts,
+        currentStep, context);
+    final AbstractExecutionStep target = planShortestPathEnd(targetVar, targetNode, where, boundVariables, matchVariables, pushedConjuncts,
+        source != null ? source : currentStep, context);
+
+    // A WHERE conjunct on the path variable restricts the paths the search may answer, not only the one it found first (issue #13574)
+    final String relationshipVariable = ShortestPathStep.newRelationshipVariableOf(pattern, boundVariables, matchVariables);
+    final ShortestPathStep search = new ShortestPathStep(sourceVar, targetVar, pathVariable, pattern,
+        FilterPushdown.extractShortestPathPredicate(where, pathVariable, relationshipVariable, boundVariables, matchVariables, matchClause,
+            statement), context);
+    final AbstractExecutionStep before = target != null ? target : source != null ? source : currentStep;
+    if (before != null)
+      search.setPrevious(before);
+    for (final String variable : new String[] { pathVariable, relationshipVariable })
+      if (variable != null) {
+        matchVariables.add(variable);
+        shortestPathVariables.add(variable);
+      }
+    return new ShortestPathSteps(source != null ? source : target != null ? target : search, search);
+  }
+
+  /**
+   * The step that finds an end of a shortest path, or checks what the pattern asks of one that is bound already (#15593); null when
+   * there is nothing to check.
+   */
+  private AbstractExecutionStep planShortestPathEnd(final String variable, final NodePattern node, final WhereClause where,
+      final Set<String> boundVariables, final Set<String> matchVariables, final Set<BooleanExpression> pushedConjuncts,
+      final AbstractExecutionStep currentStep, final CommandContext context) {
+    final boolean bound = boundVariables.contains(variable) || matchVariables.contains(variable);
+    if (bound && !node.hasLabels() && !node.hasDynamicLabels() && !node.hasProperties())
+      return null;
+    final MatchNodeStep step = FilterPushdown.takePushdown(new MatchNodeStep(variable, node, context,
+        CypherExecutionPlan.extractIdFilter(where, variable),
+        filterPushdown.extractPushdownFilter(where, variable, boundVariables, matchVariables, pushedConjuncts)), pushedConjuncts);
+    step.setVariableAlreadyBound(bound);
+    if (currentStep != null)
+      step.setPrevious(currentStep);
+    // OPTIONAL MATCH nulls what its clause binds, and is not to null what the row had before it
+    if (!bound)
+      matchVariables.add(variable);
+    return step;
   }
 
   /** Whether a pattern of {@code matchClause} is a shortestPath() / allShortestPaths() pattern. */

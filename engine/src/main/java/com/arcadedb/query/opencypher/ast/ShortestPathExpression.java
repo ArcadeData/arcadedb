@@ -22,6 +22,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.executor.steps.ShortestPathStep;
 import com.arcadedb.query.opencypher.executor.steps.ShortestPathStep.EdgeConstraint;
@@ -89,6 +90,8 @@ public class ShortestPathExpression implements Expression {
   private static boolean endpointMatches(final NodePattern node, final Vertex vertex, final Result result,
       final CommandContext context) {
     if (node.hasLabels() && !Labels.matches(vertex, node.getLabels(), node.isLabelDisjunction()))
+      return false;
+    if (node.hasProperties() && !InlineProperties.matches(vertex, node.getProperties(), result, context))
       return false;
     return !node.hasWhereExpression() || node.getWhereExpression().evaluate(result, context);
   }
