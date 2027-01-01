@@ -850,7 +850,7 @@ public class CypherExecutionPlanner {
       names.addAll(relationship.getBoundNames());
   }
 
-  static Set<String> pathVariables(final PathPattern path) {
+  public static Set<String> pathVariables(final PathPattern path) {
     final Set<String> variables = new HashSet<>();
     for (final NodePattern node : path.getNodes())
       if (node.getVariable() != null)

@@ -22,6 +22,7 @@ import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalRelationship;
+import com.arcadedb.query.opencypher.optimizer.plan.LogicalShortestPath;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.traversal.QuantifiedPathConditions;
 
@@ -51,6 +52,8 @@ public final class QuantifiedGroups {
     }
     for (final LogicalPlan.NamedPath path : plan.getNamedPaths())
       boundLater.add(path.variable());
+    for (final LogicalShortestPath search : plan.getShortestPaths())
+      boundLater.addAll(search.boundNames());
 
     final String end = backwards ? group.getSourceVariable() : group.getTargetVariable();
     boundLater.removeAll(bound);

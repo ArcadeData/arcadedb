@@ -135,6 +135,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -754,12 +755,25 @@ public class CypherOptimizer {
       final Collection<String> boundNodes, final List<PatternPart> freeParts) {
     if (freeParts.isEmpty() || held.stream().noneMatch(LogicalRelationship::isGroup))
       return null;
-    final Set<String> names = namesOf(logicalPlan, freeParts);
-    final List<LogicalRelationship> later = new ArrayList<>(held);
+    final PatternPart later = whatAGroupThatReadsLeadsTo(held, boundNodes, namesOf(logicalPlan, freeParts));
+    if (later != null)
+      held.removeAll(later.relationships());
+    return later;
+  }
+
+  /**
+   * The groups among {@code relationships} that read one of {@code names}, with what only they lead to from the nodes
+   * {@code startNodes}.
+   *
+   * @return null when no group reads one
+   */
+  private static PatternPart whatAGroupThatReadsLeadsTo(final List<LogicalRelationship> relationships, final Collection<String> startNodes,
+      final Set<String> names) {
+    final List<LogicalRelationship> later = new ArrayList<>(relationships);
     if (later.stream().noneMatch(relationship -> relationship.isGroup() && groupReads(relationship, names)))
       return null;
 
-    final Set<String> reached = new HashSet<>(boundNodes);
+    final Set<String> reached = new HashSet<>(startNodes);
     for (boolean goesOn = true; goesOn; ) {
       goesOn = false;
       for (final Iterator<LogicalRelationship> iterator = later.iterator(); iterator.hasNext(); ) {
@@ -773,7 +787,6 @@ public class CypherOptimizer {
         goesOn = true;
       }
     }
-    held.removeAll(later);
     final Set<String> nodes = new LinkedHashSet<>();
     for (final LogicalRelationship relationship : later) {
       nodes.add(relationship.getSourceVariable());
@@ -781,6 +794,65 @@ public class CypherOptimizer {
     }
     nodes.removeAll(reached);
     return new PatternPart(new ArrayList<>(nodes), later);
+  }
+
+  /**
+   * What goes after the searches: the groups that read the path of one, which prunes their walk, with what only they lead to, and the
+   * hops that only multiply the rows ({@link #whatOnlyMultiplies}).
+   *
+   * @return null when there is none
+   */
+  private PatternPart whatGoesAfterTheSearches(final LogicalPlan logicalPlan, final List<PatternPart> freeParts,
+      final List<LogicalRelationship> heldRelationships, final Set<String> boundNodes, final List<BooleanExpression> conjuncts) {
+    if (logicalPlan.getShortestPaths().isEmpty())
+      return null;
+    final Set<String> needed = neededBy(logicalPlan.getShortestPaths(), logicalPlan);
+    final Set<String> names = new HashSet<>();
+    for (final LogicalShortestPath search : logicalPlan.getShortestPaths())
+      names.addAll(search.boundNames());
+
+    final List<String> nodes = new ArrayList<>();
+    final List<LogicalRelationship> relationships = new ArrayList<>();
+    final List<LogicalRelationship> ofTheRow = new ArrayList<>(logicalPlan.getRelationships());
+    ofTheRow.removeAll(heldRelationships);
+    for (final PatternPart part : freeParts)
+      ofTheRow.removeAll(part.relationships());
+    final List<PatternPart> readers = new ArrayList<>();
+    readers.add(whatAGroupThatReadsLeadsTo(ofTheRow, boundNodes, names));
+    for (final PatternPart part : freeParts)
+      for (final String node : part.nodes())
+        if (needed.contains(node)) {
+          readers.add(whatAGroupThatReadsLeadsTo(part.relationships(), List.of(node), names));
+          break;
+        }
+    for (final PatternPart part : readers)
+      // One that leads to the other end is needed before: its conditions are judged on the rows of the search then
+      if (part != null && Collections.disjoint(namesOf(logicalPlan, List.of(part)), withoutAll(needed, startsOf(part)))) {
+        nodes.addAll(part.nodes());
+        relationships.addAll(part.relationships());
+      }
+
+    final PatternPart multiplies = whatOnlyMultiplies(logicalPlan, freeParts, heldRelationships, relationships, boundNodes, needed, conjuncts);
+    nodes.addAll(multiplies.nodes());
+    relationships.addAll(multiplies.relationships());
+    return relationships.isEmpty() ? null : new PatternPart(nodes, relationships);
+  }
+
+  /** The nodes the relationships of {@code part} touch and the part does not find. */
+  private static Set<String> startsOf(final PatternPart part) {
+    final Set<String> starts = new HashSet<>();
+    for (final LogicalRelationship relationship : part.relationships()) {
+      starts.add(relationship.getSourceVariable());
+      starts.add(relationship.getTargetVariable());
+    }
+    part.nodes().forEach(starts::remove);
+    return starts;
+  }
+
+  private static Set<String> withoutAll(final Set<String> names, final Set<String> removed) {
+    final Set<String> left = new HashSet<>(names);
+    left.removeAll(removed);
+    return left;
   }
 
   /**
@@ -932,9 +1004,8 @@ public class CypherOptimizer {
       root = filterWhatIsBound(root, pending, bound, logicalPlan, null, null, null);
     }
 
-    final List<LogicalShortestPath> searches = new ArrayList<>(logicalPlan.getShortestPaths());
-    final PatternPart afterTheSearches = searches.isEmpty() ? null : takeOutWhatOnlyMultiplies(logicalPlan, writtenFreeParts, heldRelationships,
-        boundNodes, pending);
+    final List<LogicalShortestPath> searches = searchesInOrder(logicalPlan);
+    final PatternPart afterTheSearches = whatGoesAfterTheSearches(logicalPlan, writtenFreeParts, heldRelationships, boundNodes, pending);
     final List<PatternPart> freeParts = afterTheSearches == null ? writtenFreeParts : without(afterTheSearches, writtenFreeParts);
 
     // The parts that hold a node of the input rows: one chain from them, as when every part holds one
@@ -971,7 +1042,7 @@ public class CypherOptimizer {
         buffersMayReloadRecords());
     joinPlanner.setSubqueryBody(segment.seeded());
     root = searchWhatIsBound(root, searches, pending, bound, boundNodes, logicalPlan, false);
-    final List<PatternPart> ordered = new ArrayList<>(whatIsReadFirst(logicalPlan, whatIsSearchedFirst(logicalPlan, parts), bound));
+    final List<PatternPart> ordered = new ArrayList<>(whatIsReadFirst(logicalPlan, whatIsSearchedFirst(logicalPlan, parts, searches, pending), bound));
     if (afterTheSearches != null)
       ordered.add(afterTheSearches);
     for (final PatternPart part : ordered) {
@@ -1065,8 +1136,8 @@ public class CypherOptimizer {
    * and evaluates the conjuncts that wait for one of them on its rows (#15593). The WHERE of its clause limits a search by what the
    * rows hold, so a path is not searched for before they hold all it reads.
    *
-   * @param all whether the rows hold everything else: a search that still waits, for the path of another that waits for its own, is
-   *            done in the order they are written
+   * @param searches in the order of {@link #searchesInOrder}; the ones done are removed
+   * @param all      whether the rows hold everything else: a search that still waits is done then
    */
   private PhysicalOperator searchWhatIsBound(PhysicalOperator root, final List<LogicalShortestPath> searches,
       final List<BooleanExpression> pending, final Set<String> bound, final Set<String> boundNodes, final LogicalPlan logicalPlan,
@@ -1078,6 +1149,9 @@ public class CypherOptimizer {
         if (!boundNodes.contains(search.sourceVariable()) || !boundNodes.contains(search.targetVariable()))
           continue;
         final Set<String> awaited = awaitedBy(search);
+        // Two that wait for each other: the first one is done without the path of the other, as the steps do
+        for (final LogicalShortestPath later : searches.subList(i + 1, searches.size()))
+          awaited.removeAll(later.boundNames());
         root = bindPathsReadBy(awaited::contains, logicalPlan, root, bound);
         if (bound.containsAll(awaited)) {
           next = i;
@@ -1108,10 +1182,10 @@ public class CypherOptimizer {
     return ShortestPathOrder.awaitedBy(search.pattern(), matches().get(search.clauseIndex()), matches().subList(0, search.clauseIndex()));
   }
 
-  /** The names the searches of the plan need: their ends, and what else they wait for, a named path with all it is made of. */
-  private Set<String> neededByTheSearches(final LogicalPlan logicalPlan) {
+  /** The names the searches need: their ends, and what else they wait for, a named path with all it is made of. */
+  private Set<String> neededBy(final List<LogicalShortestPath> searches, final LogicalPlan logicalPlan) {
     final Set<String> needed = new HashSet<>();
-    for (final LogicalShortestPath search : logicalPlan.getShortestPaths()) {
+    for (final LogicalShortestPath search : searches) {
       needed.add(search.sourceVariable());
       needed.add(search.targetVariable());
       needed.addAll(awaitedBy(search));
@@ -1125,17 +1199,98 @@ public class CypherOptimizer {
     return needed;
   }
 
-  /** The parts with a name the searches need, then the others: those would only have each search repeated for their rows. */
-  private List<PatternPart> whatIsSearchedFirst(final LogicalPlan logicalPlan, final List<PatternPart> parts) {
-    if (logicalPlan.getShortestPaths().isEmpty() || parts.size() < 2)
-      return parts;
-    final Set<String> needed = neededByTheSearches(logicalPlan);
-    final List<PatternPart> ordered = new ArrayList<>(parts.size());
-    final List<PatternPart> others = new ArrayList<>();
-    for (final PatternPart part : parts)
-      (Collections.disjoint(namesOf(logicalPlan, List.of(part)), needed) ? others : ordered).add(part);
-    ordered.addAll(others);
+  /** The searches in the order the steps do them: as they are written, each after the ones that find what it waits for. */
+  private List<LogicalShortestPath> searchesInOrder(final LogicalPlan logicalPlan) {
+    final List<LogicalShortestPath> written = logicalPlan.getShortestPaths();
+    if (written.size() < 2)
+      return new ArrayList<>(written);
+    final List<LogicalShortestPath> ordered = new ArrayList<>(written.size());
+    for (final MatchClause match : matches())
+      if (match.hasPathPatterns())
+        for (final PathPattern pattern : ShortestPathOrder.ordered(match.getPathPatterns(), match, segment.boundNames()))
+          for (final LogicalShortestPath search : written)
+            if (search.pattern() == pattern)
+              ordered.add(search);
     return ordered;
+  }
+
+  /**
+   * The parts with a name a search needs, those of the first search first, so that none is repeated for the ends of a later one. With
+   * them those a condition joins to one of them, which say which nodes the ends are, when the steps match them before the searches or an
+   * index finds them. Then the others: those would only have each search repeated for their rows. What an index finds and the steps match
+   * before the searches comes before all: its rows are few, and there may be none to search for.
+   */
+  private List<PatternPart> whatIsSearchedFirst(final LogicalPlan logicalPlan, final List<PatternPart> parts,
+      final List<LogicalShortestPath> searches, final List<BooleanExpression> conjuncts) {
+    if (searches.isEmpty() || parts.size() < 2)
+      return parts;
+    final Set<String> ofTheSearches = new HashSet<>();
+    searches.forEach(search -> ofTheSearches.addAll(search.boundNames()));
+    final Set<String> writtenBefore = nodesWrittenBeforeTheSearches();
+    final List<PatternPart> left = new ArrayList<>(parts);
+    final List<PatternPart> ordered = new ArrayList<>(parts.size());
+    for (final PatternPart part : parts)
+      if (!Collections.disjoint(part.nodes(), writtenBefore) && isBoundedByAnIndex(logicalPlan, part))
+        ordered.add(part);
+    left.removeAll(ordered);
+    for (final LogicalShortestPath search : searches) {
+      final Set<String> needed = neededBy(List.of(search), logicalPlan);
+      final List<PatternPart> first = new ArrayList<>();
+      for (final PatternPart part : left)
+        if (!Collections.disjoint(namesOf(logicalPlan, List.of(part)), needed))
+          first.add(part);
+      left.removeAll(first);
+
+      final Set<String> joined = namesOf(logicalPlan, first);
+      for (boolean goesOn = !first.isEmpty(); goesOn; ) {
+        goesOn = false;
+        for (final Iterator<PatternPart> iterator = left.iterator(); iterator.hasNext(); ) {
+          final PatternPart part = iterator.next();
+          if (!isBoundedByAnIndex(logicalPlan, part) && Collections.disjoint(part.nodes(), writtenBefore))
+            continue;
+          final Set<String> names = namesOf(logicalPlan, List.of(part));
+          if (conjuncts.stream().noneMatch(conjunct -> readsOneOf(conjunct, names) && readsOneOf(conjunct, joined)
+              && !readsOneOf(conjunct, ofTheSearches)))
+            continue;
+          iterator.remove();
+          first.addFirst(part);
+          joined.addAll(names);
+          goesOn = true;
+        }
+      }
+      // What a constant finds in an index first, then what is no end: an end may be sought by what they hold
+      first.sort(Comparator.comparingInt(part -> isBoundedByAnIndex(logicalPlan, part) ? 0 :
+          part.nodes().contains(search.sourceVariable()) || part.nodes().contains(search.targetVariable()) ? 2 : 1));
+      ordered.addAll(first);
+    }
+    ordered.addAll(left);
+    return ordered;
+  }
+
+  private static boolean readsOneOf(final BooleanExpression conjunct, final Set<String> names) {
+    for (final String name : names)
+      if (CypherVariableUsage.expressionReferencesVariable(conjunct, name))
+        return true;
+    return false;
+  }
+
+  private boolean isBoundedByAnIndex(final LogicalPlan logicalPlan, final PatternPart part) {
+    for (final String node : part.nodes())
+      if (AnchorSelector.isBoundedByAnIndex(anchorSelector.evaluateNodeDirect(logicalPlan.getPatternNode(node), logicalPlan)))
+        return true;
+    return false;
+  }
+
+  private Set<String> nodesWrittenBeforeTheSearches() {
+    final Set<String> before = new HashSet<>();
+    for (final MatchClause match : matches())
+      if (match.hasPathPatterns())
+        for (final PathPattern path : match.getPathPatterns()) {
+          if (path instanceof ShortestPathPattern)
+            return before;
+          before.addAll(CypherExecutionPlanner.pathVariables(path));
+        }
+    return before;
   }
 
   /**
@@ -1144,21 +1299,21 @@ public class CypherOptimizer {
    * start from may be the ones that leave few rows to search for. And not one written before the searches, which may find nothing for
    * most rows and spare their searches, unless it starts from the one node an index finds.
    *
-   * @return null when there is none
+   * @param takenOut the relationships that go after the searches already
    */
-  private PatternPart takeOutWhatOnlyMultiplies(final LogicalPlan logicalPlan, final List<PatternPart> freeParts,
-      final List<LogicalRelationship> heldRelationships, final Set<String> boundNodes, final List<BooleanExpression> conjuncts) {
+  private PatternPart whatOnlyMultiplies(final LogicalPlan logicalPlan, final List<PatternPart> freeParts,
+      final List<LogicalRelationship> heldRelationships, final List<LogicalRelationship> takenOut, final Set<String> boundNodes,
+      final Set<String> neededByTheSearches, final List<BooleanExpression> conjuncts) {
     final List<LogicalRelationship> hops = new ArrayList<>(logicalPlan.getRelationships());
     hops.removeAll(heldRelationships);
+    hops.removeAll(takenOut);
     for (final PatternPart part : freeParts)
-      if (part.nodes().stream().noneMatch(node ->
-          AnchorSelector.isBoundedByAnIndex(anchorSelector.evaluateNodeDirect(logicalPlan.getPatternNode(node), logicalPlan))))
+      if (!isBoundedByAnIndex(logicalPlan, part))
         hops.removeAll(part.relationships());
-    if (hops.isEmpty())
-      return null;
 
-    final Set<String> needed = neededByTheSearches(logicalPlan);
+    final Set<String> needed = new HashSet<>(neededByTheSearches);
     needed.addAll(boundNodes);
+    takenOut.forEach(relationship -> bindRelationship(relationship, needed, needed));
     final Set<RelationshipPattern> writtenBefore = writtenBeforeTheSearches();
     final List<LogicalRelationship> later = new ArrayList<>();
     final List<String> nodes = new ArrayList<>();
@@ -1177,8 +1332,7 @@ public class CypherOptimizer {
         names.add(leaf);
         names.addAll(hop.getBoundNames());
         addVariable(names, hop.getPathVariable());
-        if (!Collections.disjoint(names, needed) || conjuncts.stream().anyMatch(conjunct ->
-            names.stream().anyMatch(name -> CypherVariableUsage.expressionReferencesVariable(conjunct, name))))
+        if (!Collections.disjoint(names, needed) || conjuncts.stream().anyMatch(conjunct -> readsOneOf(conjunct, names)))
           continue;
         hops.remove(hop);
         later.add(hop);
@@ -1187,7 +1341,7 @@ public class CypherOptimizer {
         break;
       }
     }
-    return later.isEmpty() ? null : new PatternPart(nodes, later);
+    return new PatternPart(nodes, later);
   }
 
   private boolean isTheOneNodeOfAnIndex(final String node, final LogicalPlan logicalPlan) {
@@ -3772,7 +3926,11 @@ public class CypherOptimizer {
     for (final MatchClause mc : matches()) {
       if (!mc.hasPathPatterns())
         continue;
-      for (final PathPattern pathPattern : mc.getPathPatterns())
+      for (final PathPattern pathPattern : mc.getPathPatterns()) {
+        // A path its operator binds. One assembled from its hops is made above the chain
+        if ((pathPattern instanceof ShortestPathPattern || !LogicalPlan.isAssembled(pathPattern))
+            && isReadOutside(pathPattern.getPathVariable(), used, chainVariables))
+          return true;
         for (int i = 0; i <= pathPattern.getRelationshipCount(); i++) {
           if (isReadOutside(pathPattern.getNode(i).getVariable(), used, chainVariables))
             return true;
@@ -3781,6 +3939,7 @@ public class CypherOptimizer {
               if (isReadOutside(name, used, chainVariables))
                 return true;
         }
+      }
     }
     return false;
   }

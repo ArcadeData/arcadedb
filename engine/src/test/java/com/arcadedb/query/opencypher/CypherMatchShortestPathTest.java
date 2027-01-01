@@ -195,9 +195,72 @@ class CypherMatchShortestPathTest extends TestHelper {
         "MATCH (a:A)-[:T]->(c)-[:R]->(b) MATCH p = %s((c)-[:R*..4]-(b)) RETURN count(p) AS n",
         "MATCH (a:A)-[:T]->(c)-[:R]->(b), p = %s((a)-[:R*..4]-(b)) WHERE length(p) > c.x RETURN length(p) AS l",
         "MATCH (a:A {id: 4})-[:R]->(b)-[:T]->(c), p = %s((a)-[:R*]-(b)) RETURN c.id AS c, length(p) AS l",
-        "MATCH (a:A {id: 4})-[:R]->(b)-[:T]->(c), p = %s((a)-[:R*]-(b)) RETURN length(p) AS l" })
+        "MATCH (a:A {id: 4})-[:R]->(b)-[:T]->(c), p = %s((a)-[:R*]-(b)) RETURN length(p) AS l",
+        // two hops after the search run as one operator over the view, whose rows do not hold the path
+        "MATCH p = %s((a:A {id: 4})-[:R*]-(b:B {id: 5})), (b)-[:T]->(c)-[:R]->(d) RETURN length(p) AS l",
+        "MATCH p = %s((a:A {id: 4})-[:R*]-(b:B {id: 5})), (b)-[:T]->(c)-[:R]->(d) RETURN count(p) AS n",
+        "MATCH p = %s((a:A {id: 4})-[r:R*]-(b:B {id: 5})), (b)-[:T]->(c)-[:R]->(d) RETURN size(r) AS l, d.id AS d" })
       assertPlannedAlike(query.formatted(function));
     assertThat(rows(database.query("opencypher", "MATCH (a:A)-[:R]->(b), p = " + function + "((a)-[:R*]-(b)) RETURN length(p) AS l"))).isNotEmpty();
+  }
+
+  /** What another part of the pattern reads of the path is known where that part is matched, a quantified group too. */
+  @ParameterizedTest
+  @ValueSource(strings = { "shortestPath", "allShortestPaths" })
+  void anotherPartReadsThePath(final String function) {
+    final String search = "p = " + function + "((a:A {id: 4})-[r:R*]-(b:B {id: 5}))";
+    for (final String part : new String[] { "(b)((m)-[:R]->(n WHERE n.x < length(p) + 5))+(d)", "(b)((m)-[:R]->(n) WHERE n.x <= size(r)){1,2}(d)",
+        "(d)((m)-[:R]->(n) WHERE n.x <= size(r)){1,2}(b)", "(b)-[:T]->(c)((m)-[:R]->(n) WHERE n.x <= size(r)){1,2}(d)",
+        "(d:A)((m)-[:R]->(n) WHERE n.x <= length(p)){1,2}(e {id: 5})", "(a)((m)-[:R]->(n) WHERE n.x <= length(p)){1,2}(b), (b)--(d)" }) {
+      final String later = "MATCH " + search + " WITH * MATCH " + part + " RETURN d.id AS d, length(p) AS l";
+      assertSame("MATCH " + search + ", " + part + " RETURN d.id AS d, length(p) AS l", later, true);
+      assertSame("MATCH " + part + ", " + search + " RETURN d.id AS d, length(p) AS l", later, true);
+      assertSame("MATCH (b:B {id: 5}) WITH b MATCH " + part + ", " + search + " RETURN d.id AS d, length(p) AS l", later, true);
+    }
+    // a property map is a WHERE on the path as well
+    assertSame("MATCH " + search + ", (b)-[t:T {w: length(p)}]-(d) RETURN p, d", "MATCH " + search + ", (b)-[t:T]-(d) WHERE t.w = length(p) RETURN p, d");
+    assertSame("MATCH " + search + ", (b)-[:T]-(d {x: length(p)}) RETURN p, d", "MATCH " + search + ", (b)-[:T]-(d) WHERE d.x = length(p) RETURN p, d",
+        true);
+    // the walk of the group is pruned by the path, which is searched for first
+    assertThat(plan("MATCH " + search + ", (b)((m)-[:R]->(n) WHERE n.x < length(p))+(d) RETURN d"))
+        .containsPattern("(?s)QuantifiedExpand.*ShortestPathJoin");
+  }
+
+  /** A part that says which node an end is comes before the search, which runs once for each pair of ends otherwise. */
+  @Test
+  void whatLimitsAnEndComesFirst() {
+    for (final String query : new String[] { "MATCH (z:B {id: 1}), p = shortestPath((a:A)-[:R*]-(b:B {id: 5})) WHERE a.id = z.x + 3 RETURN p",
+        "MATCH (z:B {id: 1}), p = shortestPath((a:A {id: z.x + 3})-[:R*]-(b:B {id: 5})) RETURN p",
+        "MATCH p = shortestPath((a:A {id: z.x + 3})-[:R*]-(b:B {id: 5})), (z:B {id: 1}) RETURN p",
+        "MATCH (z:B), p = shortestPath((a:A {id: z.x + 3})-[:R*]-(b:B {id: 5})) RETURN z, p",
+        "MATCH p = shortestPath((a:A {id: z.x + 3})-[:R*]-(b:B {id: 5})), (z:B) RETURN z, p" }) {
+      assertThat(plan(query)).as(query).containsPattern("(?s)ShortestPathJoin.*\\(z:B").containsPattern("IndexNestedLoopJoin|IndexSeek\\(a");
+      assertPlannedAlike(query);
+    }
+  }
+
+  /** A search is done before the ends of the next one are found, which would only repeat it. */
+  @Test
+  void eachSearchRunsOnItsOwnEnds() {
+    final String first = "q = shortestPath((c:A)-[:R*..3]-(d:B))", second = "p = shortestPath((a:A)-[:R*..3]-(b:B))";
+    final String order = "(?s)ShortestPathJoin \\(a\\).*ShortestPathJoin \\(c\\).*Scan\\(c:.*Scan\\(d:.*Scan\\(a:.*Scan\\(b:";
+    assertThat(plan("MATCH " + first + ", " + second + " RETURN p, q")).containsPattern(order);
+    // the one that reads what another finds after it
+    assertThat(plan("MATCH " + second + ", " + first + " WHERE length(p) > c.x RETURN p, q")).containsPattern(order);
+    // two that wait for each other: the first one is not kept for the ends of the other
+    assertThat(plan("MATCH " + first + ", " + second + " WHERE length(p) <> length(q) RETURN p, q")).containsPattern(order);
+    assertPlannedAlike("MATCH " + first + ", " + second + " WHERE length(p) <> length(q) RETURN count(p) AS n, sum(length(q)) AS l");
+    // but after the ends of the other that its condition reads, on both paths: they say how long a path it needs
+    for (final String end : new String[] { "(d:B)", "(d:B {id: 5})", "(d:B {id: c.id + 3})" }) {
+      final String statement = "MATCH p = shortestPath((a:A)-[:R*..4]-(b:B)), q = shortestPath((c:A)-[:R*..3]-" + end
+          + ") WHERE length(p) > d.x AND length(p) <> length(q) RETURN p, c, d";
+      assertPlannedAlike(statement);
+      assertSame(statement, "MATCH (c:A), " + end + " WITH * MATCH p = shortestPath((a:A)-[:R*..4]-(b:B)) WHERE length(p) > d.x "
+          + "WITH * MATCH q = shortestPath((c)-[:R*..3]-(d)) WHERE length(p) <> length(q) RETURN p, c, d");
+    }
+    // what an index finds and is written first may leave no row to search for
+    assertThat(plan("MATCH (e:A)-[:T]->(:B {id: 11}), " + first + " RETURN e, q")).containsPattern("(?s)ShortestPathJoin \\(c\\).*Expand.*Scan\\(c:");
+    assertPlannedAlike("MATCH " + second + ", " + first + " WHERE length(p) > c.x RETURN count(p) AS n, sum(length(q)) AS l");
   }
 
   /** The ends are found first, what only repeats a row goes after the search, and what may drop one before it. */
