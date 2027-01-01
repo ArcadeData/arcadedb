@@ -109,14 +109,28 @@ public final class ShortestPathOrder {
           conditions.add(CypherReferencedVariables.of(expression));
   }
 
-  /** The names of the patterns of {@code clause} that read the path of {@code search}: they come after it, and it reads none of them. */
-  public static Set<String> boundAfter(final ShortestPathPattern search, final MatchClause clause) {
+  /**
+   * The names only the patterns of {@code clause} bind that read the path of {@code search}: they come after it, and it reads none of them.
+   *
+   * @param before the clauses of the run before this one
+   * @param bound  the names the input rows of the run hold
+   */
+  public static Set<String> boundAfter(final ShortestPathPattern search, final MatchClause clause, final List<MatchClause> before,
+      final Set<String> bound) {
     final Set<String> after = new HashSet<>();
     final Set<String> names = namesOf(search);
+    final Set<String> known = new HashSet<>(CypherExecutionPlanner.pathVariables(search));
     for (final PathPattern pattern : clause.getPathPatterns())
-      if (pattern != search && reads(pattern, names))
-        CypherExecutionPlanner.addNamesOf(pattern, after);
-    after.removeAll(CypherExecutionPlanner.pathVariables(search));
+      if (pattern != search)
+        CypherExecutionPlanner.addNamesOf(pattern, reads(pattern, names) ? after : known);
+    if (after.isEmpty())
+      return after;
+    for (final MatchClause match : before)
+      if (match.hasPathPatterns())
+        for (final PathPattern pattern : match.getPathPatterns())
+          CypherExecutionPlanner.addNamesOf(pattern, known);
+    after.removeAll(known);
+    after.removeAll(bound);
     return after;
   }
 
@@ -130,34 +144,38 @@ public final class ShortestPathOrder {
       return patterns;
     final List<PathPattern> left = new ArrayList<>(patterns);
     final List<PathPattern> ordered = new ArrayList<>(patterns.size());
+    // A name a pattern before it binds keeps nothing waiting, whatever other pattern writes it once more
+    final Set<String> known = new HashSet<>(bound);
     while (!left.isEmpty()) {
       int next = -1;
       for (int i = 0; i < left.size() && next < 0; i++)
-        if (!waits(left.get(i), left, clause, bound))
+        if (!waits(left.get(i), left, clause, known))
           next = i;
       if (next < 0) {
         next = 0;
         if (left.getFirst() instanceof ShortestPathPattern search)
-          addEndsReadBy(search, left, clause, bound, ordered);
+          addEndsReadBy(search, left, clause, known, ordered);
       }
-      ordered.add(left.remove(next));
+      final PathPattern pattern = left.remove(next);
+      ordered.add(pattern);
+      CypherExecutionPlanner.addNamesOf(pattern, known);
     }
     return ordered;
   }
 
-  /** Adds the ends of the other searches of {@code left} that {@code search} waits for and nothing binds before it. */
+  /** Adds the ends of the other searches of {@code left} that {@code search} waits for and nothing binds before it, to {@code ordered} and to {@code known}. */
   private static void addEndsReadBy(final ShortestPathPattern search, final List<PathPattern> left, final MatchClause clause,
-      final Set<String> bound, final List<PathPattern> ordered) {
+      final Set<String> known, final List<PathPattern> ordered) {
     final Set<String> read = awaitedBy(search, clause, List.of());
-    read.removeAll(bound);
-    for (final PathPattern before : ordered)
-      read.removeAll(CypherExecutionPlanner.pathVariables(before));
+    read.removeAll(known);
     for (final PathPattern other : left)
       if (other != search && other instanceof ShortestPathPattern)
         for (final NodePattern end : other.getNodes())
-          if (end.getVariable() != null && read.remove(end.getVariable()))
+          if (end.getVariable() != null && read.remove(end.getVariable())) {
             // A map that reads another name is left to the search the end is of: the name may not be bound yet
             ordered.add(new PathPattern(readsAName(end) ? end.withProperties(null) : end));
+            known.add(end.getVariable());
+          }
   }
 
   private static boolean readsAName(final NodePattern node) {

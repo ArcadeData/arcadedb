@@ -41,6 +41,7 @@ import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import org.assertj.core.util.Throwables;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -52,6 +53,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -567,12 +569,14 @@ class CypherShortestPathTest {
       database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 100L);
       try {
         final String target = "MATCH (a:Chain {id: 0}), (b:Chain {id: " + hops + "}) ";
+        // The check per path, or the one inside the walk: whichever comes first once the time is over
+        final Consumer<Throwable> enumerating = e -> assertThat(Throwables.getStackTrace(e)).containsPattern("ShortestPathJoin\\$1\\.next|PathEnumerator");
         assertThatThrownBy(() -> countRows(target + "MATCH p = allShortestPaths((a)-[:P*]->(b)) RETURN p"))
             .hasStackTraceContaining(GlobalConfiguration.COMMAND_TIMEOUT.getKey())
-            .hasStackTraceContaining("ShortestPathJoin$1.next");
+            .satisfies(enumerating);
         assertThatThrownBy(() -> countRows(target + "MATCH p = allShortestPaths((a)-[r:P* WHERE r.w > 0]->(b)) RETURN p"))
             .hasStackTraceContaining(GlobalConfiguration.COMMAND_TIMEOUT.getKey())
-            .hasStackTraceContaining("ShortestPathJoin$1.next");
+            .satisfies(enumerating);
         assertThatThrownBy(() -> countRows(target + "RETURN size(allShortestPaths((a)-[:P*]->(b))) AS n"))
             .hasStackTraceContaining(GlobalConfiguration.COMMAND_TIMEOUT.getKey())
             .hasStackTraceContaining("PathEnumerator");

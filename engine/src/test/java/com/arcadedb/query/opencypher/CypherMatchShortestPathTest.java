@@ -263,6 +263,24 @@ class CypherMatchShortestPathTest extends TestHelper {
     assertPlannedAlike("MATCH " + second + ", " + first + " WHERE length(p) > c.x RETURN count(p) AS n, sum(length(q)) AS l");
   }
 
+  /** A name is not unknown to a search because a pattern that comes after it writes it once more. */
+  @Test
+  void aLaterPatternWritesABoundNameAgain() {
+    final String search = "p = shortestPath((a:A)-[:R*..4]-(b:B))", reader = "(c {x: length(p) % 3})-[:R*..3]-(d:B)", where = " WHERE length(p) >= c.x";
+    for (final String later : new String[] { "q = shortestPath(" + reader + ")", "(c {x: length(p) % 3})-[:R]-(d:B)" }) {
+      // the map of a node of an ordinary pattern is a WHERE on the path as well
+      final String limit = later.startsWith("q") ? where : where + " AND c.x = length(p) % 3";
+      final String split = "MATCH (c:A) WITH c MATCH " + search + limit + " WITH * MATCH " + later + " RETURN p, c, d";
+      for (final String start : new String[] { "MATCH (c:A) WITH c MATCH ", "MATCH (c:A) MATCH ", "MATCH (c:A), " }) {
+        for (final String patterns : new String[] { search + ", " + later, later + ", " + search }) {
+          final String statement = start + patterns + where + " RETURN p, c, d";
+          assertPlannedAlike(statement);
+          assertSame(statement, split);
+        }
+      }
+    }
+  }
+
   /** The ends are found first, what only repeats a row goes after the search, and what may drop one before it. */
   @Test
   void whenTheSearchRuns() {

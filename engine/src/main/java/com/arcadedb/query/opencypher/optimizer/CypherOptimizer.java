@@ -1164,7 +1164,7 @@ public class CypherOptimizer {
       final LogicalShortestPath search = searches.remove(next);
       final MatchClause clause = matches().get(search.clauseIndex());
       final Set<String> readable = new HashSet<>(bound);
-      readable.removeAll(ShortestPathOrder.boundAfter(search.pattern(), clause));
+      readable.removeAll(ShortestPathOrder.boundAfter(search.pattern(), clause, matches().subList(0, search.clauseIndex()), segment.boundNames()));
       final BooleanExpression limit = FilterPushdown.extractShortestPathPredicate(clause.getWhereClause(), search.pathVariable(),
           ShortestPathSearch.relationshipVariableOf(search.pattern()), readable, Set.of(), clause, statement);
       // Nothing tells how far apart two nodes are, nor whether a path joins them
