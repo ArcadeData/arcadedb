@@ -55,6 +55,8 @@ public class CaseExpression extends MathExpression {
   private final Expression elseExpression; // null if no ELSE clause
   /** The key of the memo an execution keeps {@link #recordFreeOperands} under, assigned at its first use. */
   private volatile String recordFreeKey;
+  /** The property the operand reads, asked when a WHEN is a text compared with a date (issue #16391). Built at first use. */
+  private transient volatile DateDayOperand caseDay;
 
   /**
    * Constructor for simple CASE form (no case expression).
@@ -99,7 +101,7 @@ public class CaseExpression extends MathExpression {
         final Object whenValue = alternative.getWhenExpression().execute(currentRecord, context);
 
         // Check equality
-        if (valuesEqual(context, caseValue, whenValue, recordFree[0], recordFree[i + 1]))
+        if (valuesEqual(context, caseValue, dayOfCase(currentRecord, caseValue, whenValue, context), recordFree[0], recordFree[i + 1]))
           return alternative.getThenExpression().execute(currentRecord, context);
       }
     }
@@ -135,7 +137,7 @@ public class CaseExpression extends MathExpression {
         final Object whenValue = alternative.getWhenExpression().execute(currentRecord, context);
 
         // Check equality
-        if (valuesEqual(context, caseValue, whenValue, recordFree[0], recordFree[i + 1]))
+        if (valuesEqual(context, caseValue, dayOfCase(currentRecord, caseValue, whenValue, context), recordFree[0], recordFree[i + 1]))
           return alternative.getThenExpression().execute(currentRecord, context);
       }
     }
@@ -287,6 +289,22 @@ public class CaseExpression extends MathExpression {
     }
 
     return elseExpression == null || elseExpression.isLiteral(allowInputParameters);
+  }
+
+  /**
+   * The value of a WHEN to compare with the operand of {@code CASE <expression>}: a text against a DATE property held as a
+   * {@code java.util.Date} or a {@code Calendar} is the day it names, as {@code =} reads it (issue #16391).
+   *
+   * @param currentRecord the row the expression is evaluated on, an {@link Identifiable} or a {@link Result}
+   */
+  private Object dayOfCase(final Object currentRecord, final Object caseValue, final Object whenValue, final CommandContext context) {
+    if (!DateDayOperand.applies(caseValue, whenValue))
+      return whenValue;
+    final DateDayOperand current = caseDay;
+    final DateDayOperand day = DateDayOperand.of(current, caseExpression);
+    if (day != current)
+      caseDay = day;
+    return day.dayOf(currentRecord, whenValue, null, context);
   }
 
   /**

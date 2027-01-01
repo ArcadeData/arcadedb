@@ -30,10 +30,13 @@ import com.arcadedb.query.sql.executor.QueryOperatorEquals;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Type;
 
 import java.lang.reflect.Array;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Collection;
+import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -84,6 +87,11 @@ public class InCondition extends BooleanExpression {
   /** Lazily assigned on the first row that can use the memo; see {@link #constantRightHandSide}. */
   private volatile String memoKey;
 
+  /** Lazily assigned key of the per-execution memo of {@link #textsAsDays}. */
+  private volatile String daysKey;
+  /** The property the left operand reads, asked when it is compared with a text as a date (issue #16391). Built at first use. */
+  private transient volatile DateDayOperand leftDay;
+
   /** Lazily assigned key of {@link #operandIsSearched}'s per-execution memo. */
   private volatile String searchedKey;
   /** Lazily assigned key of {@link #isRightRecordFree}'s per-execution memo. */
@@ -127,12 +135,14 @@ public class InCondition extends BooleanExpression {
     if (membership != null) {
       if (membership.getRightValue() == null)
         return null;
-      result = membership.evaluate(leftVal);
+      final Object days = textsAsDays(currentRecord, leftVal, membership.getRightValue(), true, context);
+      result = days != null ? evaluateAgainstDays(leftVal, days, context) : membership.evaluate(leftVal);
     } else {
       final Object rightVal = evaluateRight(currentRecord, context);
       if (rightVal == null)
         return null;
-      result = evaluateAgainst(leftVal, rightVal, context);
+      final Object days = textsAsDays(currentRecord, leftVal, rightVal, false, context);
+      result = days != null ? evaluateAgainstDays(leftVal, days, context) : evaluateAgainst(leftVal, rightVal, context);
     }
 
     if (result == null)
@@ -167,17 +177,101 @@ public class InCondition extends BooleanExpression {
     if (membership != null) {
       if (membership.getRightValue() == null)
         return null;
-      result = membership.evaluate(leftVal);
+      final Object days = textsAsDays(currentRecord, leftVal, membership.getRightValue(), true, context);
+      result = days != null ? evaluateAgainstDays(leftVal, days, context) : membership.evaluate(leftVal);
     } else {
       final Object rightVal = evaluateRight(currentRecord, context);
       if (rightVal == null)
         return null;
-      result = evaluateAgainst(leftVal, rightVal, context);
+      final Object days = textsAsDays(currentRecord, leftVal, rightVal, false, context);
+      result = days != null ? evaluateAgainstDays(leftVal, days, context) : evaluateAgainst(leftVal, rightVal, context);
     }
 
     if (result == null)
       return null;
     return not != result;
+  }
+
+  /**
+   * Issue #16391.
+   * <p>
+   * The right-hand side with each text read as the day it names, when the operand is the value of a DATE property held as a
+   * {@code java.util.Date} or a {@code Calendar} and the right-hand side holds a text, see {@link DateDayOperand}; null when there
+   * is nothing to read so, which is every other case and costs it two type tests. The list of a constant right-hand side is read
+   * once per execution.
+   *
+   * @param currentRecord the row the condition is evaluated on, an {@link Identifiable} or a {@link Result}
+   * @param constant      whether {@code rightVal} is the same instance on every record of the execution
+   */
+  private Object textsAsDays(final Object currentRecord, final Object leftVal, final Object rightVal, final boolean constant,
+      final CommandContext context) {
+    if (!(leftVal instanceof Date || leftVal instanceof Calendar) || context == null)
+      return null;
+
+    String key = daysKey;
+    if (key == null) {
+      // A benign race: see memoKey
+      key = "$IN$D" + MEMO_KEY_SEQUENCE.incrementAndGet();
+      daysKey = key;
+    }
+    DaysOfTexts state = (DaysOfTexts) context.getCachedValue(key);
+    if (state == null) {
+      state = new DaysOfTexts();
+      context.setCachedValue(key, state);
+    }
+    if (constant && state.source == rightVal && state.days == null) // NOPMD: by identity, the list of the execution
+      // the list holds no text
+      return null;
+
+    final DateDayOperand current = leftDay;
+    final DateDayOperand day = DateDayOperand.of(current, left);
+    if (day != current)
+      leftDay = day;
+    if (!day.readsDate(currentRecord, state.declarations))
+      return null;
+
+    if (constant && state.source == rightVal) // NOPMD: by identity, as above
+      return state.days;
+    final Object days = daysOf(rightVal, context.getDatabase());
+    if (constant) {
+      // the days before the list they are of: a reader that finds the list finds its days
+      state.days = days;
+      state.source = rightVal;
+    }
+    return days;
+  }
+
+  /** What an execution keeps for {@link #textsAsDays}: the days of the list of a constant right-hand side, null when it has none. */
+  private static final class DaysOfTexts {
+    final ConstantOperandConversion declarations = new ConstantOperandConversion();
+    volatile Object                 source;
+    volatile Object                 days;
+  }
+
+  /** {@code rightVal} with each of its texts that names a day replaced by that day, or null when it holds no such text. */
+  private static Object daysOf(final Object rightVal, final Database database) {
+    if (rightVal instanceof String text)
+      return Type.dateDayOfTextOrNull(database, text);
+    if (!(rightVal instanceof Collection<?>) && !MultiValue.isSequenceArray(rightVal))
+      return null;
+
+    List<Object> days = null;
+    for (final Object item : MultiValue.getMultiValueIterable(rightVal, false))
+      if (item instanceof String text && Type.dateDayOfTextOrNull(database, text) != null) {
+        days = new ArrayList<>(MultiValue.getSize(rightVal));
+        break;
+      }
+    if (days == null)
+      return null;
+    for (final Object item : MultiValue.getMultiValueIterable(rightVal, false)) {
+      final Object day = item instanceof String text ? Type.dateDayOfTextOrNull(database, text) : null;
+      days.add(day != null ? day : item);
+    }
+    return days;
+  }
+
+  private Boolean evaluateAgainstDays(final Object leftVal, final Object days, final CommandContext context) {
+    return evaluateExpressionThreeValued(leftVal, days, comparesByValue(context), null, context.getDatabase());
   }
 
   /**

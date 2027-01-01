@@ -2057,11 +2057,16 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     for (int i = 0; i < bound.length; i++) {
       Object value = bound[i];
       if (value != null && i < keyTypes.length) {
-        try {
-          value = Type.convert(database, value, BinaryTypes.getClassFromType(keyTypes[i]));
-        } catch (final IllegalArgumentException e) {
-          // Already vetted by valuesConvertToIndexKeyTypes(); compare the raw value if it somehow slipped through.
-        }
+        // a text looked up in a DATE key held as a java.util.Date or a Calendar is the day it names (issue #16391)
+        final Object day = LSMTreeIndexAbstract.dayOfTextKey(database, value, keyTypes[i]);
+        if (day != null)
+          value = day;
+        else
+          try {
+            value = Type.convert(database, value, BinaryTypes.getClassFromType(keyTypes[i]));
+          } catch (final IllegalArgumentException e) {
+            // Already vetted by valuesConvertToIndexKeyTypes(); compare the raw value if it somehow slipped through.
+          }
         if (value instanceof String string && metadata != null && metadata.isCaseInsensitive(i))
           value = string.toLowerCase(Locale.ROOT);
       }
