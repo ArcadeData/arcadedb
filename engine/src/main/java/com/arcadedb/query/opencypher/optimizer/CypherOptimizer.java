@@ -49,6 +49,7 @@ import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.ast.SetClause;
+import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
 import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
@@ -1140,7 +1141,8 @@ public class CypherOptimizer {
   /**
    * The hops that find nothing a search needs and that no condition is on, with the nodes only they lead to: each gives its row again
    * for every match, and the searches with it, so they come after them. Not in a part no index finds a node of, where the nodes they
-   * start from may be the ones that leave few rows to search for.
+   * start from may be the ones that leave few rows to search for. And not one written before the searches, which may find nothing for
+   * most rows and spare their searches, unless it starts from the one node an index finds.
    *
    * @return null when there is none
    */
@@ -1157,6 +1159,7 @@ public class CypherOptimizer {
 
     final Set<String> needed = neededByTheSearches(logicalPlan);
     needed.addAll(boundNodes);
+    final Set<RelationshipPattern> writtenBefore = writtenBeforeTheSearches();
     final List<LogicalRelationship> later = new ArrayList<>();
     final List<String> nodes = new ArrayList<>();
     for (boolean goesOn = true; goesOn; ) {
@@ -1166,6 +1169,9 @@ public class CypherOptimizer {
             isOnlyReachedBy(hop, hop.getSourceVariable(), hops, needed) ? hop.getSourceVariable() : null;
         if (leaf == null || hop.isGroup() || hop.getPattern().hasProperties() || hop.getPattern().hasWhereExpression()
             || logicalPlan.getPatternNode(leaf).getRowLabels() != null)
+          continue;
+        final String start = leaf.equals(hop.getTargetVariable()) ? hop.getSourceVariable() : hop.getTargetVariable();
+        if (writtenBefore.contains(hop.getPattern()) && (boundNodes.contains(start) || !isTheOneNodeOfAnIndex(start, logicalPlan)))
           continue;
         final Set<String> names = new HashSet<>();
         names.add(leaf);
@@ -1182,6 +1188,24 @@ public class CypherOptimizer {
       }
     }
     return later.isEmpty() ? null : new PatternPart(nodes, later);
+  }
+
+  private boolean isTheOneNodeOfAnIndex(final String node, final LogicalPlan logicalPlan) {
+    final AnchorSelection anchor = anchorSelector.evaluateNodeDirect(logicalPlan.getPatternNode(node), logicalPlan);
+    return AnchorSelector.isBoundedByAnIndex(anchor) && anchor.getEstimatedCardinality() <= 1;
+  }
+
+  /** By identity: two hops may be written alike. */
+  private Set<RelationshipPattern> writtenBeforeTheSearches() {
+    final Set<RelationshipPattern> before = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (final MatchClause match : matches())
+      if (match.hasPathPatterns())
+        for (final PathPattern path : match.getPathPatterns()) {
+          if (path instanceof ShortestPathPattern)
+            return before;
+          before.addAll(path.getRelationships());
+        }
+    return before;
   }
 
   private static boolean isOnlyReachedBy(final LogicalRelationship hop, final String node, final List<LogicalRelationship> hops,

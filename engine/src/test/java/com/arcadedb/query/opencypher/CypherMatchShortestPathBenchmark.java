@@ -40,8 +40,8 @@ import java.util.logging.Level;
 @Tag("benchmark")
 class CypherMatchShortestPathBenchmark extends TestHelper {
   private static final int NODES   = 5_000;
-  private static final int WARMUP  = 5;
-  private static final int REPEATS = 9;
+  private static final int WARMUP  = 15;
+  private static final int REPEATS = 15;
   private static final int ONE_ROW = 1_000;
 
   /** 5,000 {@code A} and 500 {@code B}, three {@code R} from each {@code A} on average, and a {@code T} from each to a {@code B}. */
@@ -54,6 +54,7 @@ class CypherMatchShortestPathBenchmark extends TestHelper {
     }
     database.command("sql", "CREATE EDGE TYPE R");
     database.command("sql", "CREATE EDGE TYPE T");
+    database.command("sql", "CREATE EDGE TYPE S");
     database.transaction(() -> {
       final Random random = new Random(3);
       final MutableVertex[] as = new MutableVertex[NODES];
@@ -66,6 +67,8 @@ class CypherMatchShortestPathBenchmark extends TestHelper {
         as[random.nextInt(NODES)].newEdge("R", as[random.nextInt(NODES)]).set("w", i % 10).save();
       for (final MutableVertex a : as)
         a.newEdge("T", bs[random.nextInt(bs.length)]).save();
+      for (int i = 3; i < as.length; i += 500)
+        as[i].newEdge("S", bs[0]).save();
     });
   }
 
@@ -74,7 +77,7 @@ class CypherMatchShortestPathBenchmark extends TestHelper {
     measure("both ends by an index", "MATCH p = shortestPath((a:A {id: $id})-[:R*]->(b:A {id: 5})) RETURN length(p)", ONE_ROW);
     measure("both ends bound before", "MATCH (a:A {id: $id}) MATCH (b:A {id: 5}) MATCH p = shortestPath((a)-[:R*]-(b)) RETURN length(p)",
         ONE_ROW);
-    measure("both ends, all paths", "MATCH p = allShortestPaths((a:A {id: $id})-[:R*]-(b:A {id: 5})) RETURN length(p)", ONE_ROW);
+    measure("both ends, all paths", "MATCH p = allShortestPaths((a:A {id: $id})-[:R*]-(b:A {id: 5})) RETURN length(p)", 100);
     measure("both ends, at most 3", "MATCH p = shortestPath((a:A {id: $id})-[:R*..3]->(b:A {id: 5})) RETURN length(p)", ONE_ROW);
     measure("a condition on the path", "MATCH p = shortestPath((a:A {id: $id})-[:R*..8]->(b:A {id: 5})) WHERE all(n IN nodes(p) WHERE n.x <> 3) RETURN length(p)",
         100);
@@ -89,7 +92,8 @@ class CypherMatchShortestPathBenchmark extends TestHelper {
     measure("a hop after, no end", "MATCH p = shortestPath((a:A {id: $id})-[:R*]->(b:A {id: 5})), (b)-[:T]->(c) RETURN c.id, length(p)",
         ONE_ROW);
     measure("a hop on both sides", "MATCH (c:B {id: $id})<-[:T]-(a), p = shortestPath((a)-[:R*]->(b)), (b)-[:T]->(d:B {id: 7}) RETURN length(p)",
-        10);
+        1);
+    measure("a selective hop before", "MATCH (a:A) WHERE a.x = 3 WITH a MATCH (a)-[:S]->(c), p = shortestPath((a)-[:R*]->(b:A {id: 5})) RETURN length(p)", 1);
     measure("an end by a label", "MATCH p = shortestPath((a:A {id: $id})-[:R*..3]->(b:A)) RETURN count(p)", 1);
     measure("the other end by a label", "MATCH p = shortestPath((a:A)-[:R*..3]->(b:A {id: $id})) RETURN count(p)", 1);
     measure("from a list", "UNWIND range(1, 1000) AS k MATCH p = shortestPath((a:A {id: k})-[:R*]->(b:A {id: 5})) RETURN count(p)", 1);

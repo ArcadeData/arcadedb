@@ -200,6 +200,24 @@ class CypherMatchShortestPathTest extends TestHelper {
     assertThat(rows(database.query("opencypher", "MATCH (a:A)-[:R]->(b), p = " + function + "((a)-[:R*]-(b)) RETURN length(p) AS l"))).isNotEmpty();
   }
 
+  /** The ends are found first, what only repeats a row goes after the search, and what may drop one before it. */
+  @Test
+  void whenTheSearchRuns() {
+    final String search = "p = shortestPath((a)-[:R*]->(b:B {id: 5}))";
+    for (final String query : new String[] { "MATCH (a:A {id: 4})-[:R]->(c), " + search + " RETURN c, p", "MATCH " + search + ", (a:A {id: 4})-[:R]->(c) RETURN c, p",
+        "MATCH (a:A) WITH a MATCH " + search + ", (a)-[:R]->(c) RETURN c, p" })
+      assertThat(plan(query)).as(query).containsPattern("(?s)Expand.*ShortestPathJoin").doesNotContainPattern("(?s)ShortestPathJoin.*Expand");
+    for (final String query : new String[] { "MATCH (a:A) WITH a MATCH (a)-[:R]->(c), " + search + " RETURN c, p",
+        "MATCH " + search + ", (a)-[:R]->(c:B {id: 11}) RETURN c, p", "MATCH " + search + ", (a:A)-[t:R]->(c) WHERE t.w = 1 RETURN c, p" })
+      assertThat(plan(query)).as(query).containsPattern("(?s)ShortestPathJoin.*Expand").doesNotContainPattern("(?s)Expand.*ShortestPathJoin");
+  }
+
+  private String plan(final String query) {
+    try (final ResultSet rows = database.query("opencypher", "EXPLAIN " + query)) {
+      return rows.getExecutionPlan().get().prettyPrint(0, 2);
+    }
+  }
+
   /** A relationship between two paths limits the one that is searched for last, the later one. */
   @Test
   void twoPathsInOneClause() {
