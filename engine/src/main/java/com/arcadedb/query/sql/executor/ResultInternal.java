@@ -692,7 +692,7 @@ public class ResultInternal implements Result {
       for (final Object value : content.values())
         if (value instanceof ImmutableDocument document ?
             document.getBuffer() == null :
-            value instanceof Iterator || value instanceof Iterable && !(value instanceof Collection))
+            (value instanceof Iterator || (value instanceof Iterable && !(value instanceof Collection))))
           return true;
     return false;
   }
