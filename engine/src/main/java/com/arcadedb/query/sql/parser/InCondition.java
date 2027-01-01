@@ -72,6 +72,9 @@ public class InCondition extends BooleanExpression {
   /** Answered by {@link #singleRowValue} for a row that wraps a record or holds zero or several properties. */
   static final Object NOT_A_SINGLE_VALUE_ROW = new Object();
 
+  /** Answered by {@link #evaluateAsDays} when the right-hand side is not read as days: the condition is evaluated as it is. */
+  private static final Object NO_DAYS = new Object();
+
   /** A list of sub-query rows shorter than this is scanned: a probe costs more to build than the scan it saves. */
   private static final int ROWS_PROBE_MIN_SIZE = 32;
 
@@ -191,9 +194,6 @@ public class InCondition extends BooleanExpression {
       return null;
     return not != result;
   }
-
-  /** Answered by {@link #evaluateAsDays} when the right-hand side is not read as days: the condition is evaluated as it is. */
-  private static final Object NO_DAYS = new Object();
 
   /**
    * Issue #16391.
