@@ -3344,8 +3344,11 @@ public enum Type {
     else if (value instanceof LocalDate date)
       return new Date(date.toEpochDay() * DateUtils.MS_IN_A_DAY);
     else if (value instanceof String valueAsString) {
-      if (isDateProperty(property) && FileUtils.isLong(valueAsString))
-        return new Date(dateNumberToEpochMillis(Long.parseLong(valueAsString)));
+      if (isDateProperty(property)) {
+        if (FileUtils.isLong(valueAsString))
+          return new Date(dateNumberToEpochMillis(Long.parseLong(valueAsString)));
+        return dayWrittenAsDate(database, valueAsString);
+      }
       if (database != null)
         return parseDate(database, valueAsString, database.getSchema().getDateTimeFormat(), database.getSchema().getDateFormat());
       if (FileUtils.isLong(valueAsString))
@@ -3353,6 +3356,27 @@ public enum Type {
       return dateFromSharedChain(null, valueAsString);
     }
     throw new IllegalArgumentException("Object of class " + value.getClass() + " cannot be converted to Date");
+  }
+
+  /**
+   * Issue #16381.
+   * <p>
+   * The text written into a DATE property held as a {@code java.util.Date} or a {@code Calendar}: the UTC midnight of the day the
+   * text names, which is the day the record stores and the value it reads back as. The text is read as the {@code LocalDateTime}
+   * target reads it ({@link DateUtils#parseDateTime}): a text with no offset is the wall clock it spells, and a text with an
+   * offset is the instant it names, whose UTC day it has always stored. Read as a DATETIME is, at the midnight of the default
+   * time zone of the JVM, a text with no offset was the day before east of UTC, and with a late time of day the day after west
+   * of it.
+   *
+   * @throws DateTimeException        when the text is no date
+   * @throws IllegalArgumentException when the text names a day a {@code Date} cannot hold
+   */
+  private static Date dayWrittenAsDate(final Database database, final String text) {
+    // a text that is no date raises a DateTimeException, which convert() reports as it does for the other date targets
+    final long day = DateUtils.parseDateTime(database, text).toLocalDate().toEpochDay();
+    if (Math.abs(day) > DateUtils.MAX_DATE_DAY_COUNT)
+      throw new IllegalArgumentException("Date value '" + text + "' is outside the supported range");
+    return new Date(day * DateUtils.MS_IN_A_DAY);
   }
 
   /**

@@ -40,6 +40,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.Collection;
 import java.util.Date;
 import java.util.Iterator;
@@ -1850,6 +1851,10 @@ public class DocumentValidator {
    * under that implementation; {@link LocalDate}: DATE by default) is compared with the bound read as the write path reads the
    * same text into it, a wall clock, to the nanosecond (issue #15352).
    * <p>
+   * A DATE held as a {@link Date} or a {@link Calendar} is compared by the day it stores, with the bound read as the write path
+   * reads the same text into it, a wall clock: read in the zone of the JVM, a bound that names a day was the
+   * evening before east of UTC, and the day itself was above its own MAX (issue #16381).
+   * <p>
    * Any other value is compared as a {@link Date}: by milliseconds and, for a type that stores finer digits (DATETIME_MICROS,
    * DATETIME_NANOS), by those digits when both fall in the same millisecond (issue #14249). A zone offset is a whole number of
    * seconds, so the part of an instant below the millisecond is the same in every frame either side may be read in.
@@ -1860,6 +1865,12 @@ public class DocumentValidator {
       return time.compareTo(boundAsWallClock(document, p, bound, side, false));
     if (fieldValue instanceof LocalDate date)
       return date.atStartOfDay().compareTo(boundAsWallClock(document, p, bound, side, true));
+    if (p.getType() == Type.DATE && (fieldValue instanceof Date || fieldValue instanceof Calendar)) {
+      // the day the record stores: a time of day the value still carries is not stored. The bound is read as the write path
+      // reads the same text into these classes
+      final long day = DateUtils.dateToEpochDays(fieldValue);
+      return LocalDate.ofEpochDay(day).atStartOfDay().compareTo(boundAsWallClock(document, p, bound, side, false));
+    }
 
     final int byMillis = boundAsDate(document, p, fieldValue, "value").compareTo(boundAsDate(document, p, bound, side));
     final Type type = p.getType();
