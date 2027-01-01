@@ -274,15 +274,81 @@ class DateTextDayTest extends TestHelper {
     assertThat(daysAs("java.time.LocalDate")).containsExactly(DAY);
   }
 
-  /** A text that is no date is refused, and so is a day that does not exist, as the other implementations refuse them. */
+  /** A text that is no date is refused. */
   @ParameterizedTest(name = "{0}")
   @CsvSource({ "java.util.Date", "java.util.Calendar", "java.time.LocalDate" })
-  void aTextThatIsNoDayIsRefused(final String implementation) {
+  void aTextThatIsNoDateIsRefused(final String implementation) {
     declare(implementation, "Europe/Rome", null);
-    for (final String text : List.of("not a date", "2026-02-30"))
-      assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO A SET id = 1, v = ?", text).close()))
-          .as(text).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO A SET id = 1, v = ?", "not a date").close()))
+        .isInstanceOf(IllegalArgumentException.class);
     assertThat(daysAs("java.time.LocalDate")).isEmpty();
+  }
+
+  /**
+   * Only the zone changes. The text is still read by the parser of these two classes: a date that does not exist is moved on, a
+   * two-digit year is placed in the century around now, and a zone the pattern of the schema reads is the zone of the text.
+   */
+  @ParameterizedTest(name = "{0} {1}")
+  @MethodSource("instantImplementationsAndZones")
+  void theTextIsReadAsItWasButForTheZone(final String implementation, final String zone) {
+    declare(implementation, zone, null);
+    database.transaction(() -> database.command("sql", "INSERT INTO A SET id = 1, v = '2026-02-30'").close());
+
+    database.getSchema().setDateFormat("dd/MM/yy");
+    database.getSchema().setDateTimeFormat("dd/MM/yyyy HH:mm z");
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO A SET id = 2, v = '01/03/99'").close();
+      database.command("sql", "INSERT INTO A SET id = 3, v = '01/03/26'").close();
+      // half past midnight at +14:00 is the morning of the day before in UTC
+      database.command("sql", "INSERT INTO A SET id = 4, v = '01/03/2026 00:30 GMT+14:00'").close();
+      database.command("sql", "INSERT INTO A SET id = 5, v = '01/03/2026 23:30 GMT-11:00'").close();
+      database.command("sql", "INSERT INTO A SET id = 6, v = '01/03/2026 10:00 UTC'").close();
+    });
+    assertThat(daysAs("java.time.LocalDate")).containsExactly(LocalDate.of(2026, 3, 2), LocalDate.of(1999, 3, 1), DAY, DAY.minusDays(1),
+        DAY.plusDays(1), DAY);
+  }
+
+  static List<Object[]> instantImplementationsAndZones() {
+    final List<Object[]> cases = new ArrayList<>();
+    for (final String implementation : List.of("java.util.Date", "java.util.Calendar"))
+      for (final String zone : ZONES)
+        cases.add(new Object[] { implementation, zone });
+    return cases;
+  }
+
+  /** A bound with a time of day bounds the day too: a value written as the text of its own bound is inside it. */
+  @ParameterizedTest(name = "{0} {1}")
+  @MethodSource("instantImplementationsAndZones")
+  void aBoundWithATimeOfDayIsItsDay(final String implementation, final String zone) {
+    declare(implementation, zone, null);
+    database.command("sql", "ALTER PROPERTY A.v MIN '2026-03-01 12:00:00'").close();
+    database.command("sql", "ALTER PROPERTY A.v MAX '2026-03-02 12:00:00'").close();
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO A SET id = 1, v = '2026-03-01 12:00:00'").close();
+      database.command("sql", "INSERT INTO A SET id = 2, v = '2026-03-01'").close();
+      database.command("sql", "INSERT INTO A SET id = 3, v = '2026-03-02 12:00:00'").close();
+      database.command("sql", "INSERT INTO A SET id = 4, v = '2026-03-02 23:00:00'").close();
+      database.command("sql", "INSERT INTO A SET id = 5, v = ?", valueOf(implementation, DAY)).close();
+    });
+    for (final String outside : List.of("2026-02-28 23:00:00", "2026-03-03"))
+      assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO A SET id = 9, v = ?", outside).close()))
+          .as(outside).isInstanceOf(ValidationException.class);
+    assertThat(daysAs("java.time.LocalDate")).containsExactly(DAY, DAY, DAY.plusDays(1), DAY.plusDays(1), DAY);
+  }
+
+  /** A bound written as a number stays the epoch milliseconds it was read as. */
+  @ParameterizedTest(name = "{0} {1}")
+  @MethodSource("instantImplementationsAndZones")
+  void aNumericBoundIsEpochMilliseconds(final String implementation, final String zone) {
+    declare(implementation, zone, null);
+    final long noon = DAY.atTime(12, 0).toInstant(ZoneOffset.UTC).toEpochMilli();
+    database.command("sql", "ALTER PROPERTY A.v MIN '" + noon + "'").close();
+    database.command("sql", "ALTER PROPERTY A.v MAX '" + noon + "'").close();
+    database.transaction(() -> database.command("sql", "INSERT INTO A SET id = 1, v = '2026-03-01'").close());
+    for (final String outside : List.of("2026-02-28", "2026-03-02"))
+      assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO A SET id = 9, v = ?", outside).close()))
+          .as(outside).isInstanceOf(ValidationException.class);
+    assertThat(daysAs("java.time.LocalDate")).containsExactly(DAY);
   }
 
   /** The conversion itself: the UTC midnight of the day for a DATE property, and what it was for anything else. */

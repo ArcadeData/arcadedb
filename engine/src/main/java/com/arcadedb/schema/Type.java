@@ -3353,7 +3353,7 @@ public enum Type {
         return parseDate(database, valueAsString, database.getSchema().getDateTimeFormat(), database.getSchema().getDateFormat());
       if (FileUtils.isLong(valueAsString))
         return new Date(Long.parseLong(valueAsString));
-      return dateFromSharedChain(null, valueAsString);
+      return dateFromSharedChain(null, valueAsString, null);
     }
     throw new IllegalArgumentException("Object of class " + value.getClass() + " cannot be converted to Date");
   }
@@ -3362,19 +3362,23 @@ public enum Type {
    * Issue #16381.
    * <p>
    * The text written into a DATE property held as a {@code java.util.Date} or a {@code Calendar}: the UTC midnight of the day the
-   * text names, which is the day the record stores and the value it reads back as. The text is read as the {@code LocalDateTime}
-   * target reads it ({@link DateUtils#parseDateTime}): a text with no offset is the wall clock it spells, and a text with an
-   * offset is the instant it names, whose UTC day it has always stored. Read as a DATETIME is, at the midnight of the default
-   * time zone of the JVM, a text with no offset was the day before east of UTC, and with a late time of day the day after west
-   * of it.
+   * text names, which is the day the record stores and the value it reads back as. The text is read by the chain that reads it
+   * for a DATETIME ({@link #parseDate}), so a pattern of the schema, a two-digit year, a date the lenient resolution moves and
+   * a text that names its own offset or zone all read as they did. The one difference is where a text with no offset is anchored:
+   * to UTC, the clock the stored day is counted on. Anchored to the default time zone of the JVM, as a DATETIME is, it was the day
+   * before east of UTC, and with a late time of day the day after west of it.
    *
    * @throws DateTimeException        when the text is no date
    * @throws IllegalArgumentException when the text names a day a {@code Date} cannot hold
    */
   private static Date dayWrittenAsDate(final Database database, final String text) {
     // a text that is no date raises a DateTimeException, which convert() reports as it does for the other date targets
-    final long day = DateUtils.parseDateTime(database, text).toLocalDate().toEpochDay();
-    if (Math.abs(day) > DateUtils.MAX_DATE_DAY_COUNT)
+    final Date instant = database != null ?
+        parseDate(database, text, database.getSchema().getDateTimeFormat(), database.getSchema().getDateFormat(), ZoneOffset.UTC) :
+        dateFromSharedChain(null, text, ZoneOffset.UTC);
+    final long day = Math.floorDiv(instant.getTime(), DateUtils.MS_IN_A_DAY);
+    if (day < -DateUtils.MAX_DATE_DAY_COUNT)
+      // the midnight of its day is before the first instant a Date can hold
       throw new IllegalArgumentException("Date value '" + text + "' is outside the supported range");
     return new Date(day * DateUtils.MS_IN_A_DAY);
   }
@@ -3389,15 +3393,27 @@ public enum Type {
    */
   public static Date parseDate(final Database database, final String value, final String dateTimeFormat,
       final String dateFormat) {
+    return parseDate(database, value, dateTimeFormat, dateFormat, null);
+  }
+
+  /**
+   * {@link #parseDate(Database, String, String, String)} with the zone a text that names none is anchored to.
+   *
+   * @param zoneOfZoneLessText the zone, or null for the one a DATETIME is read in: the default of the JVM for a pattern of the
+   *                           schema, the zone of the database for the built-in shapes
+   */
+  private static Date parseDate(final Database database, final String value, final String dateTimeFormat, final String dateFormat,
+      final ZoneId zoneOfZoneLessText) {
     if (FileUtils.isLong(value))
       return new Date(Long.parseLong(value));
-    final Date fromDateTimeFormat = parseWithDateTimeFormat(dateTimeFormat, value);
+    final TimeZone zone = zoneOfZoneLessText != null ? TimeZone.getTimeZone(zoneOfZoneLessText) : null;
+    final Date fromDateTimeFormat = parseWithDateTimeFormat(dateTimeFormat, value, zone);
     if (fromDateTimeFormat != null)
       return fromDateTimeFormat;
-    final Date fromDateFormat = parseFully(dateFormat, value);
+    final Date fromDateFormat = parseFully(dateFormat, value, zone);
     if (fromDateFormat != null)
       return fromDateFormat;
-    return dateFromSharedChain(database, value);
+    return dateFromSharedChain(database, value, zoneOfZoneLessText);
   }
 
   /**
@@ -3415,20 +3431,20 @@ public enum Type {
    *   when it refuses the text, so a text it reads costs nothing more.</li>
    * </ul>
    */
-  private static Date parseWithDateTimeFormat(final String pattern, final String value) {
+  private static Date parseWithDateTimeFormat(final String pattern, final String value, final TimeZone zoneOfZoneLessText) {
     final boolean spellsFraction = DateUtils.scanSecondFields(pattern).hasFractionField();
     if (spellsFraction) {
-      final Date withFraction = parseFractionTolerant(pattern, value);
+      final Date withFraction = parseFractionTolerant(pattern, value, zoneOfZoneLessText);
       if (withFraction != null)
         return withFraction;
     }
-    final Date exact = parseFully(pattern, value);
-    return exact != null || spellsFraction ? exact : parseFractionTolerant(pattern, value);
+    final Date exact = parseFully(pattern, value, zoneOfZoneLessText);
+    return exact != null || spellsFraction ? exact : parseFractionTolerant(pattern, value, zoneOfZoneLessText);
   }
 
-  private static Date parseFractionTolerant(final String pattern, final String value) {
+  private static Date parseFractionTolerant(final String pattern, final String value, final TimeZone zoneOfZoneLessText) {
     final Temporal parsed = DateUtils.parseWithFractionTolerantPattern(value, pattern);
-    return parsed != null ? toDateAsSimpleDateFormatReadsIt(parsed) : null;
+    return parsed != null ? toDateAsSimpleDateFormatReadsIt(parsed, zoneOfZoneLessText) : null;
   }
 
   /**
@@ -3437,8 +3453,10 @@ public enum Type {
    * text named, otherwise the JVM's default, which a {@code SimpleDateFormat} built without one uses), so a text with a fraction
    * reads as the instant its whole second reads as, plus the fraction. The sub-millisecond digits are dropped, as a {@link Date}
    * cannot hold them.
+   *
+   * @param zoneOfZoneLessText the zone a text that names no offset is anchored to, or null for the JVM's default
    */
-  private static Date toDateAsSimpleDateFormatReadsIt(final Temporal parsed) {
+  private static Date toDateAsSimpleDateFormatReadsIt(final Temporal parsed, final TimeZone zoneOfZoneLessText) {
     final LocalDateTime local;
     final TimeZone zone;
     if (parsed instanceof OffsetDateTime offset) {
@@ -3446,7 +3464,7 @@ public enum Type {
       zone = TimeZone.getTimeZone(offset.getOffset());
     } else {
       local = (LocalDateTime) parsed;
-      zone = TimeZone.getDefault();
+      zone = zoneOfZoneLessText != null ? zoneOfZoneLessText : TimeZone.getDefault();
     }
     final GregorianCalendar calendar = new GregorianCalendar(zone, Locale.ENGLISH);
     calendar.clear();
@@ -3476,9 +3494,13 @@ public enum Type {
    * SimpleDateFormat rather than a DateTimeFormatter here because this branch keeps SimpleDateFormat's lenient
    * resolution and its default-time-zone anchoring, which java.time does not reproduce.
    */
-  private static Date parseFully(final String pattern, final String valueAsString) {
+  private static Date parseFully(final String pattern, final String valueAsString, final TimeZone zoneOfZoneLessText) {
     final ParsePosition position = new ParsePosition(0);
-    final Date parsed = new SimpleDateFormat(pattern, Locale.ENGLISH).parse(valueAsString, position);
+    final SimpleDateFormat format = new SimpleDateFormat(pattern, Locale.ENGLISH);
+    if (zoneOfZoneLessText != null)
+      // a zone the text names itself still wins: the parser reads it over this one
+      format.setTimeZone(zoneOfZoneLessText);
+    final Date parsed = format.parse(valueAsString, position);
     return parsed != null && position.getIndex() == valueAsString.length() ? parsed : null;
   }
 
@@ -3492,7 +3514,7 @@ public enum Type {
    * have produced for the same wall-clock, and its sub-millisecond digits are dropped because {@link Date} cannot
    * hold them.
    */
-  private static Date dateFromSharedChain(final Database database, final String valueAsString) {
+  private static Date dateFromSharedChain(final Database database, final String valueAsString, final ZoneId zoneOfZoneLessText) {
     // parseZonedDateTime for the same reason as the Instant branch: a Date is an instant, so an offset the value
     // carries is kept rather than swapped for the database's zone.
     //
@@ -3501,7 +3523,7 @@ public enum Type {
     // with a DateTimeFormatter would be deterministic wasted work on the commonest DATETIME target, and a second
     // interpretation of the same pattern that could answer differently from the first. Only the ISO and
     // SQL-timestamp shapes are left to try here.
-    return Date.from(DateUtils.parseZonedDateTime(database, valueAsString, false).toInstant());
+    return Date.from(DateUtils.parseZonedDateTime(database, valueAsString, false, zoneOfZoneLessText).toInstant());
   }
 
   /** A DATE property holds whole days, which a datetime-valued implementation of it must be truncated to (issue #9324). */
