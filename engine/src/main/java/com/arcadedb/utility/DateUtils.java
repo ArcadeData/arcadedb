@@ -944,6 +944,17 @@ public class DateUtils {
    */
   public static ZonedDateTime parseZonedDateTime(final Database database, final String string,
       final boolean trySchemaPatterns) {
+    return parseZonedDateTime(database, string, trySchemaPatterns, null);
+  }
+
+  /**
+   * As {@link #parseZonedDateTime(Database, String, boolean)}, with the zone an offset-less value is attached to given by the
+   * caller (issue #16381): a DATE counts its day on the UTC clock, whatever the zone of the database.
+   *
+   * @param zoneOfZoneLessText the zone, or null for the database's
+   */
+  public static ZonedDateTime parseZonedDateTime(final Database database, final String string, final boolean trySchemaPatterns,
+      final ZoneId zoneOfZoneLessText) {
     DateTimeParseException isoFailure = null;
     if (!hasSpaceDateTimeSeparator(string)) {
       // ISO demands a 'T', so both of these are guaranteed to fail on a space-separated value and are not run.
@@ -952,7 +963,8 @@ public class DateUtils {
       // is tried second pays a thrown exception on every value of the other kind. An offset-bearing value still
       // reaches ZonedDateTime.parse with its offset intact, one attempt later.
       try {
-        return LocalDateTime.parse(string).atZone(zoneOf(database));
+        // the zone is asked for only once the text is known to name none: a remote schema has no zone to answer
+        return LocalDateTime.parse(string).atZone(zoneOfZoneLessText != null ? zoneOfZoneLessText : zoneOf(database));
       } catch (final DateTimeParseException e) {
         isoFailure = e;
       }
@@ -968,7 +980,7 @@ public class DateUtils {
     final Temporal parsed = parseSchemaOrSqlTimestamp(trySchemaPatterns ? database : null, string, isoFailure);
     return parsed instanceof OffsetDateTime offset ?
         offset.toZonedDateTime() :
-        ((LocalDateTime) parsed).atZone(zoneOf(database));
+        ((LocalDateTime) parsed).atZone(zoneOfZoneLessText != null ? zoneOfZoneLessText : zoneOf(database));
   }
 
   /**
