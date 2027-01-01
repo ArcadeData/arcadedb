@@ -202,8 +202,9 @@ public class InCondition extends BooleanExpression {
    * holds a text: each text is read as the day it names, see {@link DateDayOperand}. {@link #NO_DAYS} when there is nothing to read
    * so, which is every other case and costs it two type tests.
    * <p>
-   * The days of a right-hand side are read once for the instance handed in, which is the same on every record for a literal list, a
-   * parameter and a sub-query lifted into a LET (the identity of such a list stands for its contents, see {@link RowsProbe}). A
+   * The days of a right-hand side that needs no record are read once for the instance handed in, which is the same on every record
+   * for a literal list, a parameter and a sub-query lifted into a LET (the identity of such a list stands for its contents, see
+   * {@link RowsProbe}); one that reads the record is read again on every record. A
    * constant one is also indexed into an {@link InListMembership}, as the list itself is, so a text of it that is no date is
    * converted once per execution and not once per record.
    *
@@ -227,7 +228,10 @@ public class InCondition extends BooleanExpression {
       state = new DaysOfTexts();
       context.setCachedValue(key, state);
     }
-    DaysOfList known = state.known;
+    // Only a right-hand side that needs no record is kept by its instance: a list read from the record, or built from it, can be
+    // the same instance with other items on the next record
+    final boolean stable = constant || isRightRecordFree(context);
+    DaysOfList known = stable ? state.known : null;
     if (known != null && known.source == rightVal && known.days == null) // NOPMD: by identity, the list of the execution
       // the list holds no text that names a day
       return NO_DAYS;
@@ -243,7 +247,8 @@ public class InCondition extends BooleanExpression {
       final Object days = daysOf(rightVal, context.getDatabase());
       known = new DaysOfList(rightVal, days,
           days != null && constant ? InListMembership.build(days, operandIsSearched(context), context.getDatabase()) : null);
-      state.known = known;
+      if (stable)
+        state.known = known;
     }
     if (known.days == null)
       return NO_DAYS;

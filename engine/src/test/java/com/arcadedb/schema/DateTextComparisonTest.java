@@ -175,6 +175,18 @@ class DateTextComparisonTest extends TestHelper {
     assertThat(countOf("A", "k = 1 AND v IN (SELECT s FROM Texts)")).as("IN a sub-query").isEqualTo(5);
     assertThat(countOf("A", "k = 1 AND v NOT IN (SELECT s FROM Texts)")).as("NOT IN a sub-query").isEqualTo(1);
 
+    // a list read from the record is read again on every record
+    database.command("sql", "CREATE DOCUMENT TYPE Lists").close();
+    database.command("sql", "CREATE PROPERTY Lists.v DATE").close();
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO Lists SET v = ?, texts = ['2026-03-01', 'x']", valueOf(implementation, DAY)).close();
+      database.command("sql", "INSERT INTO Lists SET v = ?, texts = ['2026-03-02', 'x']", valueOf(implementation, DAY)).close();
+      database.command("sql", "INSERT INTO Lists SET v = ?, texts = ['x', '2026-03-02']", valueOf(implementation, DAY.plusDays(1))).close();
+      database.command("sql", "INSERT INTO Lists SET v = ?, texts = ['x']", valueOf(implementation, DAY)).close();
+    });
+    assertThat(countOf("Lists", "v IN texts")).as("IN a list of the record").isEqualTo(2);
+    assertThat(countOf("Lists", "v NOT IN texts")).as("NOT IN a list of the record").isEqualTo(2);
+
     // an UPDATE and a DELETE find the records the SELECT finds
     database.transaction(() -> {
       try (final ResultSet updated = database.command("sql", "UPDATE A SET k = 2 WHERE v = '2026-03-01'")) {
