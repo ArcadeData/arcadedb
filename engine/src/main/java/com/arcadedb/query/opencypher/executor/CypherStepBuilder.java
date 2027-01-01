@@ -87,6 +87,7 @@ import com.arcadedb.query.opencypher.executor.steps.WithStep;
 import com.arcadedb.query.opencypher.executor.steps.ZeroLengthPathStep;
 import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
 import com.arcadedb.query.opencypher.planner.MatchSegment;
+import com.arcadedb.query.opencypher.planner.ShortestPathOrder;
 import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
@@ -1818,7 +1819,7 @@ final class CypherStepBuilder {
       for (final MatchClause matchClause : statement.getMatchClauses()) {
         if (matchClause.hasPathPatterns()) {
           // Phase 2+: Use parsed path patterns
-          final List<PathPattern> pathPatterns = matchClause.getPathPatterns();
+          final List<PathPattern> pathPatterns = ShortestPathOrder.ordered(matchClause.getPathPatterns(), matchClause, legacyBoundVariables);
 
           // Track the step before this MATCH clause for OPTIONAL MATCH wrapping
           final AbstractExecutionStep stepBeforeMatch = currentStep;

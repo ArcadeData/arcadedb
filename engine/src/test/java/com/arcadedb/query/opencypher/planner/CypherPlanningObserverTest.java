@@ -85,8 +85,8 @@ class CypherPlanningObserverTest extends TestHelper {
 
   @Test
   void hearsTheGateRoute() {
-    rows("MATCH p = shortestPath((n:A)-[:R*]->(m:B)) RETURN n");
-    assertThat(events).containsExactly("routed:SHORTEST_PATH:null:false");
+    rows("MATCH (n:A)-[:R {w: 1}]->(m:B), (o:A)-[:R]->(:B) RETURN n");
+    assertThat(events).containsExactly("routed:DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE:null:false");
   }
 
   @Test
@@ -136,8 +136,8 @@ class CypherPlanningObserverTest extends TestHelper {
 
     // none of its runs planned, the statement keeps the gate's route
     events.clear();
-    write("UNWIND [1] AS x MATCH q = shortestPath((c:A {id: x})-[*]->(d:B)) SET c.w = x");
-    assertThat(events).containsExactly("routed:SHORTEST_PATH:null:false");
+    write("UNWIND [1] AS x MATCH (c:A {id: x})-[:R {w: 1}]->(d:B), (e:A)-[:R]->(:B) SET c.w = x");
+    assertThat(events).containsExactly("routed:DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE:null:false");
   }
 
   /** A range the input row bounds on a property an ordered index covers keeps the steps, which read it in the index (#15778). */

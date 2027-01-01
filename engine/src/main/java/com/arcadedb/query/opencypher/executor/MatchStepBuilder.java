@@ -64,6 +64,7 @@ import com.arcadedb.query.opencypher.executor.steps.ZeroLengthPathStep;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.planner.CypherExecutionPlanner;
+import com.arcadedb.query.opencypher.planner.ShortestPathOrder;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.traversal.QuantifiedPathConditions;
 import com.arcadedb.query.opencypher.traversal.QuantifiedPathWalk;
@@ -214,7 +215,7 @@ final class MatchStepBuilder {
     List<PathPattern> pathPatterns = matchClause.getPathPatterns().size() > 1
         ? reorderIndependentComponents(matchClause.getPathPatterns(), stepBeforeMatch == null && !isOptional ? null : boundVariables)
         : matchClause.getPathPatterns();
-    pathPatterns = whatAGroupReadsFirst(pathPatterns, boundVariables);
+    pathPatterns = ShortestPathOrder.ordered(whatAGroupReadsFirst(pathPatterns, boundVariables), matchClause, boundVariables);
     // Issue #15819: the checks taken out of the patterns that are not walked in the order written, and the prefixes of the split ones
     final List<DeferredPatternChecks> deferredChecks = new ArrayList<>(0);
     final Set<PathPattern> reversedPrefixes = Collections.newSetFromMap(new IdentityHashMap<>(0));

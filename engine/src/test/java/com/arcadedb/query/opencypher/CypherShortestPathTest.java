@@ -569,10 +569,10 @@ class CypherShortestPathTest {
         final String target = "MATCH (a:Chain {id: 0}), (b:Chain {id: " + hops + "}) ";
         assertThatThrownBy(() -> countRows(target + "MATCH p = allShortestPaths((a)-[:P*]->(b)) RETURN p"))
             .hasStackTraceContaining(GlobalConfiguration.COMMAND_TIMEOUT.getKey())
-            .hasStackTraceContaining("ShortestPathStep$1.fetchMore");
+            .hasStackTraceContaining("ShortestPathJoin$1.next");
         assertThatThrownBy(() -> countRows(target + "MATCH p = allShortestPaths((a)-[r:P* WHERE r.w > 0]->(b)) RETURN p"))
             .hasStackTraceContaining(GlobalConfiguration.COMMAND_TIMEOUT.getKey())
-            .hasStackTraceContaining("ShortestPathStep$1.fetchMore");
+            .hasStackTraceContaining("ShortestPathJoin$1.next");
         assertThatThrownBy(() -> countRows(target + "RETURN size(allShortestPaths((a)-[:P*]->(b))) AS n"))
             .hasStackTraceContaining(GlobalConfiguration.COMMAND_TIMEOUT.getKey())
             .hasStackTraceContaining("PathEnumerator");

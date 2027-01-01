@@ -56,6 +56,7 @@ import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.CypherVariableUsage;
 import com.arcadedb.query.opencypher.executor.EdgeIndexSeedPlanner;
 import com.arcadedb.query.opencypher.executor.EdgeTypeScanPlanner;
+import com.arcadedb.query.opencypher.executor.FilterPushdown;
 import com.arcadedb.query.opencypher.executor.IdSeekValues;
 import com.arcadedb.query.opencypher.executor.RowIndependentPredicates;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
@@ -89,6 +90,7 @@ import com.arcadedb.query.opencypher.executor.operators.QuantifiedExpand;
 import com.arcadedb.query.opencypher.executor.operators.RelationshipAnchor;
 import com.arcadedb.query.opencypher.executor.operators.RelationshipFilter;
 import com.arcadedb.query.opencypher.executor.operators.SeekOrWalkExpand;
+import com.arcadedb.query.opencypher.executor.operators.ShortestPathJoin;
 import com.arcadedb.query.opencypher.executor.operators.GAVVarLengthExpand;
 import com.arcadedb.query.opencypher.executor.operators.VarLengthExpand;
 import com.arcadedb.query.opencypher.executor.steps.MatchEdgeByTypeScanStep;
@@ -98,6 +100,7 @@ import com.arcadedb.query.opencypher.optimizer.plan.AnchorSelection;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalNode;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalRelationship;
+import com.arcadedb.query.opencypher.optimizer.plan.LogicalShortestPath;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.optimizer.rules.ExpandIntoRule;
 import com.arcadedb.query.opencypher.optimizer.rules.FilterPushdownRule;
@@ -110,9 +113,11 @@ import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
 import com.arcadedb.query.opencypher.planner.CypherExecutionPlanner;
 import com.arcadedb.query.opencypher.planner.KnownLabels;
 import com.arcadedb.query.opencypher.planner.MatchSegment;
+import com.arcadedb.query.opencypher.planner.ShortestPathOrder;
 import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.query.opencypher.traversal.QuantifiedPathConditions;
 import com.arcadedb.query.opencypher.traversal.QuantifiedPathWalk;
+import com.arcadedb.query.opencypher.traversal.ShortestPathSearch;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -142,6 +147,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -263,7 +269,7 @@ public class CypherOptimizer {
       final MatchSegment segment, final Map<String, Object> parameters, final boolean readsViews) {
     final List<MatchClause> matches = statement.getMatchClauses();
     final boolean whole = !segment.readsInputRows() && !segment.isOptional() && matches != null && segment.matches().size() == matches.size()
-        && !CypherExecutionPlanner.aGroupReadsAnotherPart(matches);
+        && !CypherExecutionPlanner.joinsItsPartsInOrder(matches);
     return new CypherOptimizer(database, statement, parameters, whole ? null : segment, readsViews);
   }
 
@@ -367,8 +373,9 @@ public class CypherOptimizer {
 
     // A segment after another clause starts from the rows of that clause, and the first one of a subquery body from its seed row
     // One with a quantified group that reads another part of the pattern has its parts joined one after the other as well, from the
-    // one empty row: planned apart, nothing would prune the walk of the group, which may have no upper bound (#16375)
-    if (segment != null && (segment.readsInputRows() || CypherExecutionPlanner.aGroupReadsAnotherPart(segment.matches())))
+    // one empty row: planned apart, nothing would prune the walk of the group, which may have no upper bound (#16375). So has one with a
+    // shortest path, which is searched for between nodes of any of them
+    if (segment != null && (segment.readsInputRows() || CypherExecutionPlanner.joinsItsPartsInOrder(segment.matches())))
       return planFromInputRows(logicalPlan);
 
     // Handle independent node-only patterns whether they are written as separate MATCH clauses or
@@ -574,7 +581,7 @@ public class CypherOptimizer {
         heldNodes.add(relationship.getTargetVariable());
       }
     final List<PatternPart> freeParts = freeParts(logicalPlan, heldNodes);
-    if (!freeParts.isEmpty() || !heldRelationships.isEmpty())
+    if (!freeParts.isEmpty() || !heldRelationships.isEmpty() || !logicalPlan.getShortestPaths().isEmpty())
       return planFreeParts(logicalPlan, inputNodes, heldRelationships, freeParts);
     if (inputNodes.isEmpty())
       throw new IllegalStateException("No node of the input rows in the pattern of the segment at clause " + segment.firstClause());
@@ -867,7 +874,7 @@ public class CypherOptimizer {
    * as soon as the rows bind what they read, the ones the joins decided excepted.
    */
   private PhysicalPlan planFreeParts(final LogicalPlan logicalPlan, final List<String> inputNodes,
-      final List<LogicalRelationship> heldRelationships, final List<PatternPart> freeParts) {
+      final List<LogicalRelationship> heldRelationships, final List<PatternPart> writtenFreeParts) {
     final TargetLabels[] labels = new TargetLabels[inputNodes.size()];
     // Rows the clauses before can only give one of are estimated as one: the joins onto them then hold no right side
     final boolean atMostOneRow = inputHoldsAtMostOneRow(statement, segment.firstClause());
@@ -891,7 +898,7 @@ public class CypherOptimizer {
     final List<BooleanExpression> pending = new ArrayList<>();
     for (final WhereClause whereClause : logicalPlan.getWhereFilters())
       pending.addAll(WhereClause.conjuncts(whereClause.getConditionExpression()));
-    final OptimizerDecline unplannable = freeParts.isEmpty() ? null : unplannableFreePart(logicalPlan, freeParts, pending);
+    final OptimizerDecline unplannable = writtenFreeParts.isEmpty() ? null : unplannableFreePart(logicalPlan, writtenFreeParts, pending);
     if (unplannable != null)
       return decline(unplannable);
 
@@ -924,6 +931,11 @@ public class CypherOptimizer {
       root = filterWhatIsBound(root, pending, bound, logicalPlan, null, null, null);
     }
 
+    final List<LogicalShortestPath> searches = new ArrayList<>(logicalPlan.getShortestPaths());
+    final PatternPart afterTheSearches = searches.isEmpty() ? null : takeOutWhatOnlyMultiplies(logicalPlan, writtenFreeParts, heldRelationships,
+        boundNodes, pending);
+    final List<PatternPart> freeParts = afterTheSearches == null ? writtenFreeParts : without(afterTheSearches, writtenFreeParts);
+
     // The parts that hold a node of the input rows: one chain from them, as when every part holds one
     AnchorSelection anchor = null;
     final List<PatternPart> parts = new ArrayList<>(freeParts);
@@ -935,6 +947,8 @@ public class CypherOptimizer {
       boundRelationships.removeAll(heldRelationships);
       for (final PatternPart part : freeParts)
         boundRelationships.removeAll(part.relationships());
+      if (afterTheSearches != null)
+        boundRelationships.removeAll(afterTheSearches.relationships());
       heldLater = takeOutWhatReads(logicalPlan, boundRelationships, boundNodes, freeParts);
       if (heldLater != null)
         parts.addFirst(heldLater);
@@ -955,8 +969,14 @@ public class CypherOptimizer {
     final DisconnectedPatternJoinPlanner joinPlanner = new DisconnectedPatternJoinPlanner(database, logicalPlan, statisticsProvider,
         buffersMayReloadRecords());
     joinPlanner.setSubqueryBody(segment.seeded());
-    for (final PatternPart part : whatIsReadFirst(logicalPlan, parts, bound)) {
-      if (part == heldLater) {
+    root = searchWhatIsBound(root, searches, pending, bound, boundNodes, logicalPlan, false);
+    final List<PatternPart> ordered = new ArrayList<>(whatIsReadFirst(logicalPlan, whatIsSearchedFirst(logicalPlan, parts), bound));
+    if (afterTheSearches != null)
+      ordered.add(afterTheSearches);
+    for (final PatternPart part : ordered) {
+      if (part == afterTheSearches)
+        root = searchWhatIsBound(root, searches, pending, bound, boundNodes, logicalPlan, true);
+      if (part == heldLater || part == afterTheSearches) {
         // Its nodes are on the rows already: nothing to join, and the chain goes on from them
         final PhysicalOperator chainStart = root;
         final Set<String> boundAtChainStart = new HashSet<>(bound);
@@ -969,6 +989,7 @@ public class CypherOptimizer {
         for (final LogicalRelationship relationship : part.relationships())
           bindRelationship(relationship, bound, boundNodes);
         root = filterWhatIsBound(root, pending, bound, logicalPlan, anchor.getVariable(), chainStart, boundAtChainStart);
+        root = searchWhatIsBound(root, searches, pending, bound, boundNodes, logicalPlan, false);
         continue;
       }
       final List<DisconnectedPatternJoinPlanner.Unit> candidates = new ArrayList<>(part.nodes().size());
@@ -1001,7 +1022,9 @@ public class CypherOptimizer {
         root = filterWhatIsBound(root, pending, bound, logicalPlan, entryNode, entry.joined().operator, boundAtChainStart);
       } else
         root = filterWhatIsBound(root, pending, bound, logicalPlan, null, null, null);
+      root = searchWhatIsBound(root, searches, pending, bound, boundNodes, logicalPlan, false);
     }
+    root = searchWhatIsBound(root, searches, pending, bound, boundNodes, logicalPlan, true);
 
     // What no chain bound alone: a conjunct that reads a path, or no node of the pattern
     if (!pending.isEmpty())
@@ -1036,6 +1059,153 @@ public class CypherOptimizer {
         (long) (rows * DEFAULT_FILTER_SELECTIVITY));
   }
 
+  /**
+   * Searches for the shortest paths both ends of which the rows hold, and what else they wait for ({@link ShortestPathOrder#awaitedBy}),
+   * and evaluates the conjuncts that wait for one of them on its rows (#15593). The WHERE of its clause limits a search by what the
+   * rows hold, so a path is not searched for before they hold all it reads.
+   *
+   * @param all whether the rows hold everything else: a search that still waits, for the path of another that waits for its own, is
+   *            done in the order they are written
+   */
+  private PhysicalOperator searchWhatIsBound(PhysicalOperator root, final List<LogicalShortestPath> searches,
+      final List<BooleanExpression> pending, final Set<String> bound, final Set<String> boundNodes, final LogicalPlan logicalPlan,
+      final boolean all) {
+    while (!searches.isEmpty()) {
+      int next = all ? 0 : -1;
+      for (int i = 0; i < searches.size(); i++) {
+        final LogicalShortestPath search = searches.get(i);
+        if (!boundNodes.contains(search.sourceVariable()) || !boundNodes.contains(search.targetVariable()))
+          continue;
+        final Set<String> awaited = awaitedBy(search);
+        root = bindPathsReadBy(awaited::contains, logicalPlan, root, bound);
+        if (bound.containsAll(awaited)) {
+          next = i;
+          break;
+        }
+      }
+      if (next < 0)
+        return root;
+
+      final LogicalShortestPath search = searches.remove(next);
+      final MatchClause clause = matches().get(search.clauseIndex());
+      final Set<String> readable = new HashSet<>(bound);
+      readable.removeAll(ShortestPathOrder.boundAfter(search.pattern(), clause));
+      final BooleanExpression limit = FilterPushdown.extractShortestPathPredicate(clause.getWhereClause(), search.pathVariable(),
+          ShortestPathSearch.relationshipVariableOf(search.pattern()), readable, Set.of(), clause, statement);
+      // Nothing tells how far apart two nodes are, nor whether a path joins them
+      final long rows = root.getEstimatedCardinality();
+      root = new ShortestPathJoin(root, search.sourceVariable(), search.targetVariable(),
+          new ShortestPathSearch(search.pattern(), search.pathVariable(), limit), root.getEstimatedCost() + rows * costModel.EXPAND_COST_PER_ROW,
+          rows);
+      bound.addAll(search.boundNames());
+      root = filterWhatIsBound(root, pending, bound, logicalPlan, null, null, null);
+    }
+    return root;
+  }
+
+  private Set<String> awaitedBy(final LogicalShortestPath search) {
+    return ShortestPathOrder.awaitedBy(search.pattern(), matches().get(search.clauseIndex()), matches().subList(0, search.clauseIndex()));
+  }
+
+  /** The names the searches of the plan need: their ends, and what else they wait for, a named path with all it is made of. */
+  private Set<String> neededByTheSearches(final LogicalPlan logicalPlan) {
+    final Set<String> needed = new HashSet<>();
+    for (final LogicalShortestPath search : logicalPlan.getShortestPaths()) {
+      needed.add(search.sourceVariable());
+      needed.add(search.targetVariable());
+      needed.addAll(awaitedBy(search));
+    }
+    for (final LogicalPlan.NamedPath path : logicalPlan.getNamedPaths())
+      if (needed.contains(path.variable())) {
+        needed.addAll(path.nodes());
+        for (final LogicalRelationship hop : path.hops())
+          bindRelationship(hop, needed, needed);
+      }
+    return needed;
+  }
+
+  /** The parts with a name the searches need, then the others: those would only have each search repeated for their rows. */
+  private List<PatternPart> whatIsSearchedFirst(final LogicalPlan logicalPlan, final List<PatternPart> parts) {
+    if (logicalPlan.getShortestPaths().isEmpty() || parts.size() < 2)
+      return parts;
+    final Set<String> needed = neededByTheSearches(logicalPlan);
+    final List<PatternPart> ordered = new ArrayList<>(parts.size());
+    final List<PatternPart> others = new ArrayList<>();
+    for (final PatternPart part : parts)
+      (Collections.disjoint(namesOf(logicalPlan, List.of(part)), needed) ? others : ordered).add(part);
+    ordered.addAll(others);
+    return ordered;
+  }
+
+  /**
+   * The hops that find nothing a search needs and that no condition is on, with the nodes only they lead to: each gives its row again
+   * for every match, and the searches with it, so they come after them. Not in a part no index finds a node of, where the nodes they
+   * start from may be the ones that leave few rows to search for.
+   *
+   * @return null when there is none
+   */
+  private PatternPart takeOutWhatOnlyMultiplies(final LogicalPlan logicalPlan, final List<PatternPart> freeParts,
+      final List<LogicalRelationship> heldRelationships, final Set<String> boundNodes, final List<BooleanExpression> conjuncts) {
+    final List<LogicalRelationship> hops = new ArrayList<>(logicalPlan.getRelationships());
+    hops.removeAll(heldRelationships);
+    for (final PatternPart part : freeParts)
+      if (part.nodes().stream().noneMatch(node ->
+          AnchorSelector.isBoundedByAnIndex(anchorSelector.evaluateNodeDirect(logicalPlan.getPatternNode(node), logicalPlan))))
+        hops.removeAll(part.relationships());
+    if (hops.isEmpty())
+      return null;
+
+    final Set<String> needed = neededByTheSearches(logicalPlan);
+    needed.addAll(boundNodes);
+    final List<LogicalRelationship> later = new ArrayList<>();
+    final List<String> nodes = new ArrayList<>();
+    for (boolean goesOn = true; goesOn; ) {
+      goesOn = false;
+      for (final LogicalRelationship hop : hops) {
+        final String leaf = isOnlyReachedBy(hop, hop.getTargetVariable(), hops, needed) ? hop.getTargetVariable() :
+            isOnlyReachedBy(hop, hop.getSourceVariable(), hops, needed) ? hop.getSourceVariable() : null;
+        if (leaf == null || hop.isGroup() || hop.getPattern().hasProperties() || hop.getPattern().hasWhereExpression()
+            || logicalPlan.getPatternNode(leaf).getRowLabels() != null)
+          continue;
+        final Set<String> names = new HashSet<>();
+        names.add(leaf);
+        names.addAll(hop.getBoundNames());
+        addVariable(names, hop.getPathVariable());
+        if (!Collections.disjoint(names, needed) || conjuncts.stream().anyMatch(conjunct ->
+            names.stream().anyMatch(name -> CypherVariableUsage.expressionReferencesVariable(conjunct, name))))
+          continue;
+        hops.remove(hop);
+        later.add(hop);
+        nodes.add(leaf);
+        goesOn = true;
+        break;
+      }
+    }
+    return later.isEmpty() ? null : new PatternPart(nodes, later);
+  }
+
+  private static boolean isOnlyReachedBy(final LogicalRelationship hop, final String node, final List<LogicalRelationship> hops,
+      final Set<String> needed) {
+    if (needed.contains(node) || hop.getSourceVariable().equals(hop.getTargetVariable()))
+      return false;
+    for (final LogicalRelationship other : hops)
+      if (other != hop && (node.equals(other.getSourceVariable()) || node.equals(other.getTargetVariable())))
+        return false;
+    return true;
+  }
+
+  private static List<PatternPart> without(final PatternPart taken, final List<PatternPart> parts) {
+    final List<PatternPart> left = new ArrayList<>(parts.size());
+    for (final PatternPart part : parts) {
+      final List<String> nodes = new ArrayList<>(part.nodes());
+      nodes.removeAll(taken.nodes());
+      final List<LogicalRelationship> relationships = new ArrayList<>(part.relationships());
+      relationships.removeAll(taken.relationships());
+      left.add(new PatternPart(nodes, relationships));
+    }
+    return left;
+  }
+
   /** The MATCH clauses the plan is for: those of the segment, or all of the statement. */
   private List<MatchClause> matches() {
     return segment != null ? segment.matches() : statement.getMatchClauses();
@@ -1048,9 +1218,14 @@ public class CypherOptimizer {
    */
   private PhysicalOperator bindPathsReadBy(final LogicalRelationship group, final LogicalPlan logicalPlan, final PhysicalOperator root,
       final Set<String> boundNames) {
+    return bindPathsReadBy(name -> groupReads(group, Set.of(name)), logicalPlan, root, boundNames);
+  }
+
+  private PhysicalOperator bindPathsReadBy(final Predicate<String> reads, final LogicalPlan logicalPlan, final PhysicalOperator root,
+      final Set<String> boundNames) {
     final List<LogicalPlan.NamedPath> read = new ArrayList<>(0);
     for (final LogicalPlan.NamedPath path : logicalPlan.getNamedPaths())
-      if (!boundNames.contains(path.variable()) && groupReads(group, Set.of(path.variable())) && boundNames.containsAll(path.nodes())
+      if (!boundNames.contains(path.variable()) && reads.test(path.variable()) && boundNames.containsAll(path.nodes())
           && path.hops().stream().allMatch(
           hop -> boundNames.contains(hop.isVariableLength() ? hop.getPathVariable() : hop.getVariable())))
         read.add(new LogicalPlan.NamedPath(path.variable(), path.nodes(), path.hops(), path.acyclic(), List.of()));
@@ -3241,6 +3416,10 @@ public class CypherOptimizer {
         reads.add(variable);
     for (final LogicalRelationship relationship : logicalPlan.getRelationships())
       for (final String variable : relationship.getBoundNames())
+        if (CypherVariableUsage.expressionReferencesVariable(expression, variable))
+          reads.add(variable);
+    for (final LogicalShortestPath search : logicalPlan.getShortestPaths())
+      for (final String variable : search.boundNames())
         if (CypherVariableUsage.expressionReferencesVariable(expression, variable))
           reads.add(variable);
     return reads;

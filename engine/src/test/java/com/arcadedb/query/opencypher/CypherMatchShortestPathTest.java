@@ -20,10 +20,15 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.opencypher.paths.LegacySteps;
+import com.arcadedb.query.opencypher.paths.Outcome;
+import com.arcadedb.query.opencypher.paths.Verdict;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -33,7 +38,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.TimeUnit;
 import java.util.TreeSet;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -133,6 +140,76 @@ class CypherMatchShortestPathTest extends TestHelper {
     }
   }
 
+  /** Ends found and bound in every way, with the conditions a search takes. */
+  @ParameterizedTest
+  @ValueSource(strings = { "shortestPath", "allShortestPaths" })
+  void isPlannedAsTheStepsAnswer(final String function) {
+    for (final String relationship : new String[] { "-[:R*]->", "<-[:R*]-", "-[*]-", "-[:R]->", "-[r:R|T*..3]-", "-[:R*2..]->", "-[r*0..2]-",
+        "-[:R* {w: 2}]-", "-[r:R* WHERE r.w > 0]->" })
+      for (final String query : new String[] { "MATCH p = %s((a:A {id: 4})%s(b:B {id: 5})) RETURN p", "MATCH p = %s((a:A {id: 4})%s(b)) RETURN p, b.id AS i",
+          "MATCH p = %s((a:A {id: 4})%s(:B)) RETURN length(p) AS l", "MATCH p = %s(({id: 4})%s(:B {x: 2})) RETURN p",
+          "MATCH (a:A {id: 4}), (b:B) MATCH p = %s((a)%s(b)) RETURN p", "MATCH (a:A {id: 4}), p = %s((a)%s(b)), (b:B {x: 1}) RETURN p",
+          "MATCH (a:A {id: 4})-[:R]->(c), p = %s((a)%s(b:A)) RETURN c.id AS c, p", "MATCH (c:A {id: 4})-[:R]->(a), p = %s((a)%s(b:A)) RETURN c.id AS c, p",
+          "MATCH (a:A {id: 4})-[:R]->(b), p = %s((a)%s(b)) RETURN b.id AS i, p", "MATCH p = %s((a:A {id: 4})%s(b:A)) MATCH (b)-[:T]->(c) RETURN c.id AS c, p",
+          "MATCH p = %s((a:A {id: 4})%s(b)), (b)-[:T]->(c)-[:R]->(d:B) RETURN d.id AS d, p", "UNWIND [4, 6, 99] AS i MATCH p = %s((a:A {id: i})%s(b:B)) RETURN i, p",
+          "MATCH (a:A) OPTIONAL MATCH p = %s((a)%s(b:B {id: 5})) RETURN a.id AS i, length(p) AS l", "MATCH p = %s((a:A {id: 4})%s(b)) RETURN count(*) AS n",
+          "MATCH (a:A) WHERE EXISTS { MATCH q = %s((a)%s(:B {id: 5})) WHERE length(q) > 1 } RETURN a.id AS i", "MATCH p = %s((a:A {id: 4})%s(a)) RETURN p",
+          "MATCH (a:A) RETURN a.id AS i, COUNT { MATCH %s((a)%s(:B)) } AS n" })
+        assertPlannedAlike(query.formatted(function, relationship));
+  }
+
+  /** A condition on the path limits the search, with what else it reads bound first, wherever the clause writes it. */
+  @ParameterizedTest
+  @ValueSource(strings = { "shortestPath", "allShortestPaths" })
+  void aConditionOnThePathLimitsTheSearch(final String function) {
+    final String search = function + "((a:A {id: 4})-[r:R*..5]-(b:B {id: 5}))";
+    for (final String condition : new String[] { "length(p) > 2", "size(r) = 3", "all(e IN r WHERE e.w > 0)", "length(p) > 2 AND a.x = 1",
+        "none(n IN nodes(p) WHERE n.id = 8)", "length(p) = 99" })
+      for (final String query : new String[] { "MATCH p = %s WHERE %s RETURN p", "MATCH (a:A {id: 4}) MATCH p = %s WHERE %s RETURN p",
+          "MATCH p = %s WHERE %s MATCH (b)-[:R]->(c) RETURN p, c", "UNWIND [1, 2] AS k MATCH p = %s WHERE %s RETURN k, p" })
+        assertPlannedAlike(query.formatted(search, condition));
+
+    // The other node written before the path or after it, on both paths
+    for (final String condition : new String[] { "length(p) > c.x", "length(p) = c.x + 1", "all(e IN r WHERE e.w >= c.x)", "c.x < size(r)" }) {
+      final String expected = "MATCH (c:B {id: 11}) MATCH p = " + search + " WHERE " + condition + " RETURN p";
+      assertSame("MATCH p = " + search + ", (c:B {id: 11}) WHERE " + condition + " RETURN p", expected);
+      assertSame("MATCH (c:B {id: 11}), p = " + search + " WHERE " + condition + " RETURN p", expected);
+      assertPlannedAlike("MATCH p = " + search + ", (c:B)-[:T]->(d) WHERE " + condition + " AND d.id > 3 RETURN p, c");
+      assertPlannedAlike("MATCH p = " + search + ", q = (c:B)-[:T]->(d) WHERE " + condition + " AND length(q) = 1 RETURN p, c");
+      // The named path the condition reads is made before the search
+      assertPlannedAlike("MATCH p = " + search + ", q = (a)-[:R]->(c) WHERE " + condition + " AND length(p) > length(q) RETURN p, c");
+    }
+    // A later clause filters the path that was found
+    assertSame("MATCH p = " + search + " MATCH (c:B {id: 11}) WHERE length(p) > 2 RETURN p",
+        "MATCH p = " + search + " WITH p WHERE length(p) > 2 RETURN p", true);
+  }
+
+  /** The hops a graph analytical view answers load a node only when it is read, which the search of a path between two of them does. */
+  @ParameterizedTest
+  @ValueSource(strings = { "shortestPath", "allShortestPaths" })
+  void theEndsOfAPathComeFromAView(final String function) throws Exception {
+    database.command("sql", "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (A, B) EDGE TYPES (R, T) PROPERTIES (id, x)");
+    assertThat(GraphAnalyticalViewRegistry.get(database, "v").awaitReady(60, TimeUnit.SECONDS)).isTrue();
+    for (final String query : new String[] { "MATCH (a:A)-[:R]->(b), p = %s((a)-[:T|R*]-(b)) RETURN length(p) AS l",
+        "MATCH (a:A)-[:T]->(c)-[:R]->(b), p = %s((a)-[:R*]-(b)) RETURN length(p) AS l",
+        "MATCH (a:A)-[:T]->(c)-[:R]->(b) MATCH p = %s((c)-[:R*..4]-(b)) RETURN count(p) AS n",
+        "MATCH (a:A)-[:T]->(c)-[:R]->(b), p = %s((a)-[:R*..4]-(b)) WHERE length(p) > c.x RETURN length(p) AS l",
+        "MATCH (a:A {id: 4})-[:R]->(b)-[:T]->(c), p = %s((a)-[:R*]-(b)) RETURN c.id AS c, length(p) AS l",
+        "MATCH (a:A {id: 4})-[:R]->(b)-[:T]->(c), p = %s((a)-[:R*]-(b)) RETURN length(p) AS l" })
+      assertPlannedAlike(query.formatted(function));
+    assertThat(rows(database.query("opencypher", "MATCH (a:A)-[:R]->(b), p = " + function + "((a)-[:R*]-(b)) RETURN length(p) AS l"))).isNotEmpty();
+  }
+
+  /** A relationship between two paths limits the one that is searched for last, the later one. */
+  @Test
+  void twoPathsInOneClause() {
+    for (final String condition : new String[] { "length(p) < length(q)", "length(p) = length(q)", "length(p) + length(q) > 4" })
+      for (final String query : new String[] {
+          "MATCH p = shortestPath((a:A {id: 4})-[:R*..4]-(b:B {id: 5})), q = shortestPath((a)-[:R*..4]-(c:A {id: 6})) WHERE %s RETURN p, q",
+          "MATCH p = shortestPath((a:A {id: 4})-[:R*..4]-(b:B)), q = allShortestPaths((b)-[*..4]-(c:A {id: 6})) WHERE %s RETURN p, q" })
+        assertPlannedAlike(query.formatted(condition));
+  }
+
   private void assertBoth(final String query, final List<String> expected) {
     assertThat(rows(database.query("opencypher", query))).as(query).isEqualTo(expected);
     assertThat(rows(LegacySteps.query(database, query))).as("%s on the steps", query).isEqualTo(expected);
@@ -140,9 +217,20 @@ class CypherMatchShortestPathTest extends TestHelper {
 
   /** The two statements have the same rows, each on both paths. */
   private void assertSame(final String query, final String other) {
+    assertSame(query, other, false);
+  }
+
+  private void assertSame(final String query, final String other, final boolean mayBeEmpty) {
     final List<String> expected = rows(database.query("opencypher", other));
-    assertThat(expected).as(other).isNotEmpty();
+    if (!mayBeEmpty)
+      assertThat(expected).as(other).isNotEmpty();
     assertBoth(query, expected);
+  }
+
+  /** The optimizer plans the statement and answers what the steps do: both search from the left end, so for the same path. */
+  private void assertPlannedAlike(final String query) {
+    final Outcome outcome = BothPaths.compare((DatabaseInternal) database, query, Map.of());
+    assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isEqualTo(Verdict.AGREE);
   }
 
   private static List<String> rows(final ResultSet resultSet) {

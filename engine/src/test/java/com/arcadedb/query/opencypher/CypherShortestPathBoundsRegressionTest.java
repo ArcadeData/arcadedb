@@ -314,14 +314,12 @@ class CypherShortestPathBoundsRegressionTest {
 
     // Regression: #7009
     @Test
-    void theMatchFormStillPlansAsAShortestPathStep() {
-      // The optimizer declines every ShortestPathPattern and falls back to the traditional plan, so the
-      // bound has exactly one evaluator to reach. Pin that, otherwise a future optimizer capability could
-      // route these queries past the fix without any test noticing.
+    void theMatchFormIsPlannedAsASearchWithItsBounds() {
+      // The operator of the optimizer and the step share one search, so the bound has exactly one evaluator to reach (#15593)
       try (final ResultSet rs = database.query("opencypher",
           "EXPLAIN MATCH (s:N {k:'a'}), (e:N {k:'b'}), p = shortestPath((s)-[:LINK*..2]-(e)) RETURN p")) {
         assertThat(rs.hasNext()).isTrue();
-        assertThat(rs.next().<Object>getProperty("executionPlanAsString").toString()).contains("SHORTEST PATH");
+        assertThat(rs.next().<Object>getProperty("executionPlanAsString").toString()).contains("ShortestPathJoin (s)-[:LINK*1..2]-(e)");
       }
     }
 
