@@ -1880,6 +1880,9 @@ public class DocumentValidator {
    * The day a MIN or MAX bound of a DATE held as a {@link Date} or a {@link Calendar} names: the one the write path stores when it
    * is given the same text, so a value written as the text of its own bound is never outside it (issue #16381). An all-digits bound
    * stays the instant it has always been read as, epoch milliseconds, and is the UTC day of it.
+   * <p>
+   * The bound was accepted by {@link #unreadableBound}, which reads it as an instant. A text only that reading takes is the UTC
+   * day of that instant, so a bound accepted then never fails a write now.
    */
   private static long boundAsDay(final Document document, final Property p, final String bound, final String side) {
     if (FileUtils.isLong(bound))
@@ -1887,9 +1890,9 @@ public class DocumentValidator {
     try {
       return DateUtils.dateToEpochDays(Type.convert(document.getDatabase(), bound, Date.class, p));
     } catch (final IllegalArgumentException e) {
-      // an unreadable bound is the schema's own and violates no constraint
-      throwValidationException(document.getType(), p, null, "has a " + side + " that is not a readable date: " + bound);
-      return 0; // unreachable: throwValidationException always throws
+      // a bound the declaration accepted, read without the property, whose day is before the first one the write path takes
+      // (within a day of the first instant a Date holds): the day of the instant it was accepted as, so it never fails a write
+      return Math.floorDiv(boundAsDate(document, p, bound, side).getTime(), DateUtils.MS_IN_A_DAY);
     }
   }
 

@@ -336,6 +336,18 @@ class DateTextDayTest extends TestHelper {
     assertThat(daysAs("java.time.LocalDate")).containsExactly(DAY, DAY, DAY.plusDays(1), DAY.plusDays(1), DAY);
   }
 
+  /** A bound the declaration accepts never fails a write: the first instant a {@link Date} holds is a MIN every day is above. */
+  @ParameterizedTest(name = "{0} {1}")
+  @MethodSource("instantImplementationsAndZones")
+  void theFirstInstantOfADateIsAReadableBound(final String implementation, final String zone) {
+    declare(implementation, zone, null);
+    final String first = Instant.ofEpochMilli(Long.MIN_VALUE).toString();
+    assertThat(first).isEqualTo("-292275055-05-16T16:47:04.192Z");
+    database.command("sql", "ALTER PROPERTY A.v MIN '" + first + "'").close();
+    database.transaction(() -> database.command("sql", "INSERT INTO A SET id = 1, v = '2026-03-01'").close());
+    assertThat(daysAs("java.time.LocalDate")).containsExactly(DAY);
+  }
+
   /** A bound written as a number stays the epoch milliseconds it was read as. */
   @ParameterizedTest(name = "{0} {1}")
   @MethodSource("instantImplementationsAndZones")
