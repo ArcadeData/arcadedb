@@ -140,7 +140,14 @@ class CrossDatabaseLinkEquivalenceTest {
       "MATCH (o:Order)-[:Contains]->(p) CALL path.subgraphNodes(p, {relationshipFilter: 'Has>', maxLevel: 3}) YIELD node RETURN p.name, node.name",
       "MATCH (o:Order)-[:Contains]->(p) CALL path.spanningTree(p, {relationshipFilter: 'Has>', maxLevel: 3}) YIELD path RETURN p.name, length(path)",
       "MATCH (o:Order)-[:Contains]->(p) CALL neighbors.tohop(p, 'Has>', 2) YIELD node RETURN p.name, node.name",
-      "MATCH (o:Order)-[:Contains]->(p) RETURN p.name, node.degree(p, 'Has>'), node.degree(p)", };
+      "MATCH (o:Order)-[:Contains]->(p) RETURN p.name, node.degree(p, 'Has>'), node.degree(p)",
+      "MATCH (o:Order)((m)-[r:Contains|Has]->(n)){1,3}(q:Product) RETURN o.name, q.name, [k IN n | k.name], size(r)",
+      "MATCH (o)((m)-[r:Contains|Has]->(n)){1,3}(q:Product {name: 'spoke'}) WHERE o.name STARTS WITH 'o' RETURN o.name, [k IN n | k.name]",
+      "MATCH (o)((m)-->(n)){2,3}(q:Product {name: 'spoke'}) WHERE o.name STARTS WITH 'o' RETURN o.name, [k IN n | k.name]",
+      "MATCH (q:Product {name: 'spoke'})((m)<-[r:Contains|Has]-(n)){1,3}(o) WHERE o.name STARTS WITH 'o' RETURN o.name, [k IN n | k.name]",
+      "MATCH (o:Order)-[:Contains]->(p)((m)-[r:Has]->(n) WHERE m.name <> n.name){1,2}(q) RETURN o.name, q.name, [k IN m | k.name]",
+      "MATCH path = (o:Order)((m)-[r:Contains]->(n)-[s:Has]->(k)){1}(q) RETURN length(path), [x IN nodes(path) | x.name]",
+      "MATCH (o:Order)((m)-[r:Contains]->(n) WHERE n.name <> o.name)+(q) RETURN o.name, q.name", };
 
   private static final String[] ALGORITHMS = {
       "MATCH (o:Order {name: 'o1'})-[:Contains]->(b {name: 'bike'})-[:Has]->(w)-[:Has]->(s) CALL algo.dijkstra(o, s, '', 'weight') YIELD path RETURN length(path) AS v",
@@ -275,7 +282,12 @@ class CrossDatabaseLinkEquivalenceTest {
       "MATCH (x:Product {name: 'spoke'}), (o)-[:Contains]->(p) RETURN x.name, o.name, p.name",
       "MATCH (x:Product {name: 'spoke'}), (o)-[:Contains]->(p:Product) RETURN x.name, o.name, p.name",
       "MATCH (x:Product {name: 'spoke'}), (o)-[:Contains]->(p)-[:Has]->(q) RETURN x.name, o.name, p.name, q.name",
-      "MATCH (x:Product {name: 'spoke'}), (a)-[:Has]->(b)<-[:Has]-(c) RETURN x.name, a.name, b.name, c.name", };
+      "MATCH (x:Product {name: 'spoke'}), (a)-[:Has]->(b)<-[:Has]-(c) RETURN x.name, a.name, b.name, c.name",
+      "MATCH (o:Order)((m)-[r:Contains|Has]->(n)){1,3}(q:Product) RETURN o.name, q.name, [k IN m | k.name], size(r)",
+      "MATCH (o:Order)((m)-[r:Contains|Has]->(n)){1,3}(q:Product {name: 'spoke'}) RETURN o.name, [k IN n | k.name]",
+      "MATCH (q:Product)((m)<-[r:Has|Contains]-(n)){1,3}(o:Order) RETURN o.name, q.name, [k IN n | k.name]",
+      "MATCH path = (o:Order)((m)-[r:Contains]->(n)-[s:Has]->(k)){1}(q:Product) RETURN length(path), [x IN nodes(path) | x.name]",
+      "MATCH (o:Order)((m)-[r:Contains]->(n) WHERE n.name <> o.name)+(q:Product) RETURN o.name, q.name", };
 
   private static final String[] SQL_FROM_DESTINATION = {
       "SELECT name, in('Contains').name AS a, inE('Contains').size() AS b FROM Product",

@@ -265,8 +265,7 @@ final class DisconnectedPatternJoinPlanner {
     // A conjunct that reads another node of the pattern is no key of a candidate, nor decided by it
     allVariables.addAll(logicalPlan.getPatternNodes().keySet());
     for (final LogicalRelationship relationship : logicalPlan.getRelationships()) {
-      if (relationship.getVariable() != null && !relationship.getVariable().isEmpty())
-        allVariables.add(relationship.getVariable());
+      allVariables.addAll(relationship.getBoundNames());
       if (relationship.getPathVariable() != null && !relationship.getPathVariable().isEmpty())
         allVariables.add(relationship.getPathVariable());
     }

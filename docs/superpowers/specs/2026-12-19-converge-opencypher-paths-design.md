@@ -258,9 +258,18 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - Nodes that tell each other's labels are entered by any of them, as no order serves them all.
    - The types of a resolved label are refused as written ones are, whether a row reaches the pattern or not: time-series types, and types the user may not read. The steps refused them only once a row did.
    - `NODE_WHERE_OR_DYNAMIC_LABELS` and `ANONYMOUS_NODE_PROPERTIES` are gone, and so are `NODE_PROPERTIES_PARAMETER` and `RELATIONSHIP_PROPERTIES_PARAMETER`, which nothing could reach: the parser refuses `(n $props)` and `[r $props]` in a `MATCH`.
-9. Quantified path patterns (line 303). Deletes `QuantifiedPathStep`.
+9. Quantified path patterns (line 303).
+
+   **Done in step 5e:** a group, `(a)((m)-[r:R]->(n) WHERE r.w > 1){1,3}(b)`, is planned as a `QuantifiedExpand`. `QUANTIFIED_PATH` is gone.
+
+   - The search is one class, `QuantifiedPathWalk`, for the operator and the step. It walks from either end, so a group is found from its right end by an index.
+   - The conditions of a group are sorted by when the names they read are known (`QuantifiedPathConditions`): while a repetition is matched, at the far end of the walk, or on the finished row, one repetition at a time. The step does the same, which fixes wrong answers: a property map or a `WHERE` inside the group that read the other end, a later part of the pattern, or a later name of its own repetition was judged before that name had a value, and lost rows. A name written twice in the group, `((m)-[r]->(n)-[s]->(m))`, did not have to be one node. A condition that can fail, `10 / n.x > 1`, is not judged before the ones written before it.
+   - A name of a group that names something else in the same run too keeps the run on the steps (`GROUP_NAME_BOUND_TWICE`): each group binds it anew, so what reads it depends on the order of the walks.
+   - `(()-[:R {w: b.x}]->())+` is a group now. The parser read it as `-[:R*]->`, whose filter still finds no value for a name bound later.
+   - A condition judged late does not prune the walk. So a group with no upper bound is not walked from an end that costs it a condition the other end would judge: that other end is found on its own, crossed with the rows, and walked from. With an upper bound, plans from the other nodes are compared by cost.
+   - `QuantifiedPathStep` stays, as a thin step over the same search: a statement on the steps for another reason can hold a group too. It goes with the last step.
 10. `shortestPath`/`allShortestPaths` (line 279). Deletes `ShortestPathStep`.
-11. The routes the items above left (step 5g): `DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE`, `RELATIONSHIP_FILTER_READS_THE_PATTERN`, `NAME_BOUND_BY_LATER_CLAUSE`, `FILTER_JOINS_ON_A_PATH`, `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `FUNCTION_THAT_MAY_WRITE`, `MATCH_AFTER_COMMITTED_BATCHES`, `UNKNOWN_COLUMNS_OF_A_CALL`.
+11. The routes the items above left (step 5g): `DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE`, `RELATIONSHIP_FILTER_READS_THE_PATTERN`, `NAME_BOUND_BY_LATER_CLAUSE`, `FILTER_JOINS_ON_A_PATH`, `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `FUNCTION_THAT_MAY_WRITE`, `MATCH_AFTER_COMMITTED_BATCHES`, `UNKNOWN_COLUMNS_OF_A_CALL`, `LINE_OF_A_CSV`, `GROUP_NAME_BOUND_TWICE`.
 
 **Last step: delete the gate and the legacy `MATCH` machinery.** This removes `MatchNodeStep`, `MatchRelationshipStep` and `MatchStepBuilder`, and the optimizer-failure fallback to the legacy path goes with them. See "Open" below.
 

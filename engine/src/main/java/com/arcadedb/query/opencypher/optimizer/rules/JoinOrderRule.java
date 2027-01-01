@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.optimizer.rules;
 
+import com.arcadedb.query.opencypher.optimizer.QuantifiedGroups;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalNode;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalRelationship;
@@ -58,6 +59,9 @@ import java.util.Set;
 public class JoinOrderRule implements OptimizationRule {
   private final StatisticsProvider statisticsProvider;
   private final CostModel costModel;
+
+  /** Of a walk no other hop is worse than: it is left to the last, when a hop before it may have bound its other end. */
+  private static final double UNPRUNED_WALK_COST = Double.MAX_VALUE / 2;
 
   public JoinOrderRule(final StatisticsProvider statisticsProvider, final CostModel costModel) {
     this.statisticsProvider = statisticsProvider;
@@ -136,7 +140,7 @@ public class JoinOrderRule implements OptimizationRule {
         }
 
         // Estimate cost of this expansion
-        final double cost = estimateExpansionCost(rel, sourceIsBound, targetIsBound, logicalPlan);
+        final double cost = estimateExpansionCost(rel, sourceIsBound, targetIsBound, bound, logicalPlan);
 
         if (cost < lowestCost) {
           lowestCost = cost;
@@ -168,6 +172,7 @@ public class JoinOrderRule implements OptimizationRule {
    * @param rel            the relationship to expand
    * @param sourceIsBound  whether source vertex is bound
    * @param targetIsBound  whether target vertex is bound
+   * @param bound          the nodes that are bound
    * @param logicalPlan    the logical plan (for node label lookup)
    * @return estimated cost
    */
@@ -175,11 +180,22 @@ public class JoinOrderRule implements OptimizationRule {
       final LogicalRelationship rel,
       final boolean sourceIsBound,
       final boolean targetIsBound,
+      final Set<String> bound,
       final LogicalPlan logicalPlan) {
 
     if (sourceIsBound && targetIsBound) {
       // Both bound - use ExpandInto (cheap)
       return 1.0;
+    }
+
+    if (rel.isGroup()) {
+      if (QuantifiedGroups.losesPruning(logicalPlan, rel, !sourceIsBound, bound))
+        return UNPRUNED_WALK_COST;
+      final double degree = QuantifiedGroups.averageDegree(rel, QuantifiedGroups.conditions(logicalPlan, rel, !sourceIsBound, bound),
+          type -> statisticsProvider.getAverageDegree(type, List.of(), List.of()));
+      return CostModel.saturatingMultiply(
+          costModel.estimateVariableLengthExpansionFactor(degree, rel.getEffectiveMinHops(), rel.getEffectiveMaxHops()),
+          CostModel.EXPAND_COST_PER_ROW);
     }
 
     // One endpoint bound - use ExpandAll

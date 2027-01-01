@@ -75,7 +75,6 @@ import com.arcadedb.query.opencypher.executor.steps.MergeStep;
 import com.arcadedb.query.opencypher.executor.steps.OptionalMatchStep;
 import com.arcadedb.query.opencypher.executor.steps.OrderByStep;
 import com.arcadedb.query.opencypher.executor.steps.ProjectReturnStep;
-import com.arcadedb.query.opencypher.executor.steps.QuantifiedPathStep;
 import com.arcadedb.query.opencypher.executor.steps.RemoveStep;
 import com.arcadedb.query.opencypher.executor.steps.RowAtATimeStep;
 import com.arcadedb.query.opencypher.executor.steps.SeededBindingsStep;
@@ -1826,6 +1825,8 @@ final class CypherStepBuilder {
           // The WHERE conjuncts a node step of this clause already decides (issue #11102)
           final Set<BooleanExpression> pushedConjuncts = Collections.newSetFromMap(new IdentityHashMap<>());
 
+          final List<BooleanExpression> postponedConditions = new ArrayList<>(0);
+
           // For optional match, we build the match chain separately (not chained to stepBeforeMatch)
           // Then wrap it in OptionalMatchStep which manages the input
           AbstractExecutionStep matchChainStart = null;
@@ -2064,18 +2065,9 @@ final class CypherStepBuilder {
                 AbstractExecutionStep nextStep;
                 if (relPattern instanceof QuantifiedPathPattern quantified) {
                   // GQL Quantified Path Pattern, Phase B (issue #4531) - see the ordered builder above
-                  for (final String groupVariable : quantified.getGroupVariables())
-                    if (!legacyBoundVariables.contains(groupVariable))
-                      matchVariables.add(groupVariable);
-                  final String[] anonymousRelationships = QuantifiedPathStep.anonymousRelationshipVariables(quantified,
-                      hopNeedsEdgeTrackingLegacy[i], matchSteps::nextAnonymousId);
-                  if (anonymousRelationships != null)
-                    for (final String hidden : anonymousRelationships)
-                      if (hidden != null)
-                        matchVariables.add(hidden);
-                  nextStep = new QuantifiedPathStep(currentSourceVar, targetVar, pathVariable,
-                      quantified, targetNode, uniquenessScope, clauseRelVariables,
-                      anonymousRelationships, pathPattern.getEffectivePathMode(), context);
+                  nextStep = matchSteps.quantifiedPathStep(currentSourceVar, targetVar, targetNode, pathPattern, quantified, pathPatterns,
+                      hopNeedsEdgeTrackingLegacy[i], legacyBoundVariables, matchVariables, uniquenessScope, clauseRelVariables,
+                      postponedConditions, context);
                 } else if (relPattern.isVariableLength()) {
                   // Variable-length path - pass path variable, relationship variable, and target node for label
                   // filtering.
@@ -2118,6 +2110,8 @@ final class CypherStepBuilder {
               currentStep = AcyclicPathCheckStep.appendIfNeeded(pathPattern, pathVariable, currentStep, context);
             }
           }
+
+          currentStep = MatchStepBuilder.appendFilters(postponedConditions, currentStep, context);
 
           // Apply WHERE clause scoped to this MATCH (if present)
           // For OPTIONAL MATCH, this filters within the optional match chain

@@ -66,6 +66,10 @@ class LegacyRouteTest extends TestHelper {
         Arguments.of("MATCH (a:A)-[r:KNOWS*1..2 WHERE r.since > a.x]->(b) RETURN b", LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
         Arguments.of("MATCH p = (a:A), (a)-[r:KNOWS*1..2 WHERE r.since > length(p)]->(b) RETURN b",
             LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
+        // a quantified group is planned, unless one of its names names something else too
+        Arguments.of("MATCH (a:A)((m)-[r:R]->(n))+(b)((u)-[s:R]->(v))+(c) RETURN c", null),//
+        Arguments.of("MATCH (a:A)((m)-[r:R]->(n))+(b)((u)-[r:R]->(v))+(c) RETURN c", LegacyRoute.GROUP_NAME_BOUND_TWICE),//
+        Arguments.of("MATCH (a:A)((m)-[r:R]->(n))+(b) MATCH (b)((u)-[s:R]->(n))+(c) RETURN c", LegacyRoute.GROUP_NAME_BOUND_TWICE),//
         // a path joined to a pattern that shares no node with it: the steps look the nodes of that one up by it
         Arguments.of("MATCH p = (a:A)-[:R]->(b), (d:B {x: length(p)}) RETURN d", LegacyRoute.FILTER_JOINS_ON_A_PATH),//
         Arguments.of("MATCH (d:B), p = (a:A)-[:R]->(b) WHERE a.x = 1 AND d.x > length(p) RETURN d", LegacyRoute.FILTER_JOINS_ON_A_PATH),//

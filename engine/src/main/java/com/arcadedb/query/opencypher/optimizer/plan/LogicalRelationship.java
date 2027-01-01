@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.optimizer.plan;
 
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.PathMode;
+import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 
 import java.util.Collections;
@@ -93,6 +94,18 @@ public class LogicalRelationship {
 
   public String getVariable() {
     return variable;
+  }
+
+  /** The names it binds on a row besides its path: its own variable, or the variables inside a quantified group (#15593). */
+  public List<String> getBoundNames() {
+    if (isGroup())
+      return pattern.getBoundNames();
+    return variable == null || variable.isEmpty() ? List.of() : List.of(variable);
+  }
+
+  /** Whether it is a quantified group, {@code ((x)-[r]->(y)){1,3}}, which repeats a pattern of its own. */
+  public boolean isGroup() {
+    return pattern instanceof QuantifiedPathPattern;
   }
 
   public String getSourceVariable() {
