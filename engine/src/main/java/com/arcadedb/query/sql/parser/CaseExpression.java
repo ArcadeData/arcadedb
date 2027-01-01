@@ -57,6 +57,8 @@ public class CaseExpression extends MathExpression {
   private volatile String recordFreeKey;
   /** The property the operand reads, asked when a WHEN is a text compared with a date (issue #16391). Built at first use. */
   private transient volatile DateDayOperand caseDay;
+  /** The property each WHEN reads, asked when the operand is a text compared with a date. Built at first use. */
+  private transient volatile DateDayOperand[] whenDays;
 
   /**
    * Constructor for simple CASE form (no case expression).
@@ -101,7 +103,7 @@ public class CaseExpression extends MathExpression {
         final Object whenValue = alternative.getWhenExpression().execute(currentRecord, context);
 
         // Check equality
-        if (valuesEqual(context, caseValue, dayOfCase(currentRecord, caseValue, whenValue, context), recordFree[0], recordFree[i + 1]))
+        if (caseEqualsWhen(currentRecord, context, caseValue, whenValue, i, recordFree))
           return alternative.getThenExpression().execute(currentRecord, context);
       }
     }
@@ -137,7 +139,7 @@ public class CaseExpression extends MathExpression {
         final Object whenValue = alternative.getWhenExpression().execute(currentRecord, context);
 
         // Check equality
-        if (valuesEqual(context, caseValue, dayOfCase(currentRecord, caseValue, whenValue, context), recordFree[0], recordFree[i + 1]))
+        if (caseEqualsWhen(currentRecord, context, caseValue, whenValue, i, recordFree))
           return alternative.getThenExpression().execute(currentRecord, context);
       }
     }
@@ -292,19 +294,34 @@ public class CaseExpression extends MathExpression {
   }
 
   /**
-   * The value of a WHEN to compare with the operand of {@code CASE <expression>}: a text against a DATE property held as a
-   * {@code java.util.Date} or a {@code Calendar} is the day it names, as {@code =} reads it (issue #16391).
+   * Whether the operand of {@code CASE <expression>} equals the value of the WHEN at {@code index}. A text against a DATE property
+   * held as a {@code java.util.Date} or a {@code Calendar} is the day it names, as {@code =} reads it, whichever of the two the
+   * property is (issue #16391).
    *
    * @param currentRecord the row the expression is evaluated on, an {@link Identifiable} or a {@link Result}
    */
-  private Object dayOfCase(final Object currentRecord, final Object caseValue, final Object whenValue, final CommandContext context) {
-    if (!DateDayOperand.applies(caseValue, whenValue))
-      return whenValue;
-    final DateDayOperand current = caseDay;
-    final DateDayOperand day = DateDayOperand.of(current, caseExpression);
-    if (day != current)
-      caseDay = day;
-    return day.dayOf(currentRecord, whenValue, null, context);
+  private boolean caseEqualsWhen(final Object currentRecord, final CommandContext context, Object caseValue, Object whenValue,
+      final int index, final boolean[] recordFree) {
+    if (DateDayOperand.applies(caseValue, whenValue)) {
+      final DateDayOperand current = caseDay;
+      final DateDayOperand day = DateDayOperand.of(current, caseExpression);
+      if (day != current)
+        caseDay = day;
+      whenValue = day.dayOf(currentRecord, whenValue, null, context);
+    } else if (DateDayOperand.applies(whenValue, caseValue)) {
+      DateDayOperand[] days = whenDays;
+      if (days == null || days.length != alternatives.size()) {
+        days = new DateDayOperand[alternatives.size()];
+        whenDays = days;
+      }
+      final DateDayOperand current = days[index];
+      final DateDayOperand day = DateDayOperand.of(current, alternatives.get(index).getWhenExpression());
+      if (day != current)
+        // a benign race: two threads compute the same answer
+        days[index] = day;
+      caseValue = day.dayOf(currentRecord, caseValue, null, context);
+    }
+    return valuesEqual(context, caseValue, whenValue, recordFree[0], recordFree[index + 1]);
   }
 
   /**

@@ -27,6 +27,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -128,6 +129,16 @@ class DateTextComparisonTest extends TestHelper {
       assertThat(count(form, "v = #", "2026-03-05")).as(form + " = no record").isZero();
       assertThat(count(form, "v IN [#]", "2026-03-05")).as(form + " IN no record").isZero();
 
+      // the property in parentheses reads what the property reads
+      assertThat(count(form, "(v) = #", "2026-03-01")).as(form + " (v) =").isEqualTo(4);
+      assertThat(count(form, "(v) >= #", "2026-03-01")).as(form + " (v) >=").isEqualTo(5);
+      assertThat(count(form, "(v) BETWEEN # AND #", "2026-03-01", "2026-03-01")).as(form + " (v) BETWEEN").isEqualTo(4);
+      assertThat(count(form, "(v) IN [#]", "2026-03-01")).as(form + " (v) IN").isEqualTo(4);
+      assertThat(count(form, "# = (v)", "2026-03-01")).as(form + " = (v) mirrored").isEqualTo(4);
+      // a list that holds a text that is no date beside one that is
+      assertThat(count(form, "v IN [#, #]", "not a date", "2026-03-01")).as(form + " IN with no date").isEqualTo(4);
+      assertThat(count(form, "v NOT IN [#, #]", "not a date", "2026-03-01")).as(form + " NOT IN with no date").isEqualTo(2);
+
       // the text on the left
       assertThat(count(form, "# = v", "2026-03-01")).as(form + " = mirrored").isEqualTo(4);
       assertThat(count(form, "# <> v", "2026-03-01")).as(form + " <> mirrored").isEqualTo(2);
@@ -149,6 +160,31 @@ class DateTextComparisonTest extends TestHelper {
       assertThat(rows.stream().map(row -> row.<String>getProperty("c")).toList()).containsExactly("day", "day", "day", "day", "other",
           "other");
     }
+    try (final ResultSet rows = database.query("sql", "SELECT CASE '2026-03-01' WHEN v THEN 'day' ELSE 'other' END AS c FROM A ORDER BY id")) {
+      assertThat(rows.stream().map(row -> row.<String>getProperty("c")).toList()).containsExactly("day", "day", "day", "day", "other",
+          "other");
+    }
+
+    // the texts of the rows of a sub-query
+    database.command("sql", "CREATE DOCUMENT TYPE Texts").close();
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO Texts SET s = '2026-03-01'").close();
+      database.command("sql", "INSERT INTO Texts SET s = '2026-03-02'").close();
+      database.command("sql", "INSERT INTO Texts SET s = 'not a date'").close();
+    });
+    assertThat(countOf("A", "k = 1 AND v IN (SELECT s FROM Texts)")).as("IN a sub-query").isEqualTo(5);
+    assertThat(countOf("A", "k = 1 AND v NOT IN (SELECT s FROM Texts)")).as("NOT IN a sub-query").isEqualTo(1);
+
+    // an UPDATE and a DELETE find the records the SELECT finds
+    database.transaction(() -> {
+      try (final ResultSet updated = database.command("sql", "UPDATE A SET k = 2 WHERE v = '2026-03-01'")) {
+        assertThat(updated.next().<Number>getProperty("count").longValue()).as("UPDATE").isEqualTo(4);
+      }
+      try (final ResultSet deleted = database.command("sql", "DELETE FROM A WHERE v >= '2026-03-01' AND k = 2")) {
+        assertThat(deleted.next().<Number>getProperty("count").longValue()).as("DELETE").isEqualTo(4);
+      }
+    });
+    assertThat(countOf("A", "v <> '2026-03-01'")).isEqualTo(2);
   }
 
   /**
@@ -274,6 +310,43 @@ class DateTextComparisonTest extends TestHelper {
       assertThat(count(form, "t = # AND v = #", "2026-03-01", "2026-03-01")).as(form + " t AND v").isEqualTo(atJvmMidnight - 1);
       assertThat(count(form, "v = # OR t = #", "2026-03-02", "2026-03-01")).as(form + " v OR t").isEqualTo(atJvmMidnight == 3 ? 3 : 2);
     }
+    // a row that answers v from a value of its own, the DATETIME, and not from its record
+    assertThat(countOf("(SELECT *, t AS v FROM A)", "v = '2026-03-01'")).as("a projection over the record").isEqualTo(atJvmMidnight);
+  }
+
+  /**
+   * An entry of a seek widened for a number is checked against the condition on its keys, with no record: the text is the day there
+   * too, or the check drops the entry the seek found.
+   */
+  @ParameterizedTest(name = "{0} {1}")
+  @MethodSource("implementationsAndZones")
+  void theKeysOfAWidenedSeekAreCheckedAsTheRecordIs(final String implementation, final String zone) {
+    declare(implementation, zone, "none");
+    database.command("sql", "CREATE PROPERTY A.m DECIMAL").close();
+    database.command("sql", "CREATE DOCUMENT TYPE Plain").close();
+    database.command("sql", "CREATE PROPERTY Plain.v DATE").close();
+    database.command("sql", "CREATE PROPERTY Plain.m DECIMAL").close();
+    database.command("sql", "CREATE INDEX ON A (v, m) NOTUNIQUE").close();
+    database.transaction(() -> {
+      for (final String type : List.of("A", "Plain")) {
+        database.command("sql", "INSERT INTO " + type + " SET v = ?, m = 0.3", valueOf(implementation, DAY)).close();
+        database.command("sql", "INSERT INTO " + type + " SET v = ?, m = 0.3", valueOf(implementation, DAY.plusDays(1))).close();
+        database.command("sql", "INSERT INTO " + type + " SET v = ?, m = 0.5", valueOf(implementation, DAY)).close();
+      }
+    });
+    for (final Object number : new Object[] { 0.3d, 0.3f, new BigDecimal("0.3") })
+      for (final String condition : List.of("v = '2026-03-01' AND m = ?", "v = '2026-03-01' AND m >= ?", "v >= '2026-03-01' AND m = ?"))
+        assertThat(countOf("A", condition, number)).as(condition + " with " + number.getClass().getSimpleName()).isEqualTo(
+            countOf("Plain", condition, number));
+    assertThat(countOf("A", "v = '2026-03-01' AND m = ?", new BigDecimal("0.3"))).isEqualTo(1);
+  }
+
+  static List<Object[]> implementationsAndZones() {
+    final List<Object[]> cases = new ArrayList<>();
+    for (final String implementation : IMPLEMENTATIONS)
+      for (final String zone : ZONES)
+        cases.add(new Object[] { implementation, zone });
+    return cases;
   }
 
   /** A property nothing declares holds what it was given: a text compared with it is read as it was. */

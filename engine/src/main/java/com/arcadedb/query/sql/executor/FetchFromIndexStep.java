@@ -52,6 +52,7 @@ import com.arcadedb.query.sql.parser.ContainsAllCondition;
 import com.arcadedb.query.sql.parser.ContainsCondition;
 import com.arcadedb.query.sql.parser.ContainsTextCondition;
 import com.arcadedb.query.sql.parser.ContainsValueCondition;
+import com.arcadedb.query.sql.parser.DateDayOperand;
 import com.arcadedb.query.sql.parser.EqualsCompareOperator;
 import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.GeOperator;
@@ -1675,6 +1676,29 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   }
 
   /**
+   * The row {@link #keysSatisfyCondition} evaluates the condition on. It holds the keys of an entry and no record, so it names the
+   * type of the index: a condition that asks how a property is declared is answered as it is on the record that holds the key. A
+   * text compared with a DATE key held as a {@code java.util.Date} is then the day it names, as the seek read it, and not the
+   * midnight of the JVM, which dropped the entry the seek had found (issue #16391).
+   */
+  private static final class KeyRow extends ResultInternal implements DateDayOperand.DeclaredRow {
+    private final DocumentType type;
+
+    KeyRow(final Database database, final String typeName) {
+      super(database);
+      // the schema of one run: a row is made for each
+      this.type = typeName != null && database != null && database.getSchema().existsType(typeName) ?
+          database.getSchema().getType(typeName) :
+          null;
+    }
+
+    @Override
+    public DocumentType declaringType() {
+      return type;
+    }
+  }
+
+  /**
    * Evaluates the condition of the step on the key of an entry, the way a scan evaluates it on the record that holds that key
    * (issue #8970). Only for the entries of a seek widened by {@link #widenLossyFloatingBounds}.
    *
@@ -1684,7 +1708,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private boolean keysSatisfyCondition(final Object[] keys, final Object[] sought) {
     if (keyRow == null) {
       keyPropertyNames = index.getPropertyNames();
-      keyRow = new ResultInternal(context.getDatabase());
+      keyRow = new KeyRow(context.getDatabase(), index.getTypeName());
     }
     // One row for the whole run: a key shorter than the index (a prefix) must not leave the values of the previous entry behind
     for (int i = 0; i < keyPropertyNames.size(); i++)

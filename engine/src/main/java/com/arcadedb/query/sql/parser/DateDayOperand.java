@@ -18,16 +18,17 @@
  */
 package com.arcadedb.query.sql.parser;
 
-import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
@@ -81,10 +82,12 @@ public final class DateDayOperand {
    * @param memo   the memo of the operand when it is the same text on every record, or null
    */
   Object dayOf(final Object record, final Object text, final ConstantOperandConversion memo, final CommandContext context) {
-    final Document owner = ownerOf(record);
-    if (owner == null)
+    // every caller asks applies() first; a text is tested all the same, so a new caller cannot hand anything else to the parser
+    if (!(text instanceof String string) || !readsDate(record, memo))
       return text;
-    return dayOf(context != null ? context.getDatabase() : owner.getDatabase(), owner, path[path.length - 1], text, memo);
+    final Date day = ConstantOperandConversion.dateDayOrNull(memo, context != null ? context.getDatabase() : null, string);
+    // a text that is no date stays a text: the operator answers for it as it did
+    return day != null ? day : text;
   }
 
   /**
@@ -93,32 +96,24 @@ public final class DateDayOperand {
    * @param memo a memo of the execution, which keeps the answer of the last type asked, or null
    */
   boolean readsDate(final Object record, final ConstantOperandConversion memo) {
-    final Document owner = ownerOf(record);
-    final DocumentType type = owner != null ? owner.getType() : null;
+    final DocumentType type = declaringType(record);
     if (type == null)
       return false;
     final String name = path[path.length - 1];
     return memo != null ? memo.isDateProperty(type, name) : isDateProperty(type, name);
   }
 
-  /** The document that holds the property the expression reads from {@code record}, or null when there is none. */
-  private Document ownerOf(final Object record) {
+  /** The type that declares the property the expression reads from {@code record}, or null when nothing says which it is. */
+  private DocumentType declaringType(final Object record) {
     if (path.length == 0)
       return null;
     Object owner = record;
     for (int i = 0; i < path.length - 1 && owner != null; ++i)
       owner = read(owner, path[i]);
-    return documentOf(owner);
-  }
-
-  private static Object dayOf(final Database database, final Document owner, final String name, final Object text,
-      final ConstantOperandConversion memo) {
-    final DocumentType type = owner.getType();
-    if (type == null || !(memo != null ? memo.isDateProperty(type, name) : isDateProperty(type, name)))
-      return text;
-    final Date day = ConstantOperandConversion.dateDayOrNull(memo, database, (String) text);
-    // a text that is no date stays a text: the operator answers for it as it did
-    return day != null ? day : text;
+    if (owner instanceof DeclaredRow row)
+      return row.declaringType();
+    final Document document = documentOf(owner);
+    return document != null ? document.getType() : null;
   }
 
   static boolean isDateProperty(final DocumentType type, final String name) {
@@ -127,18 +122,25 @@ public final class DateDayOperand {
   }
 
   private static Object read(final Object owner, final String name) {
+    if (owner instanceof Result row)
+      return row.getProperty(name);
     final Document document = documentOf(owner);
-    if (document != null)
-      return document.get(name);
-    return owner instanceof Result row ? row.getProperty(name) : null;
+    return document != null ? document.get(name) : null;
   }
 
-  /** The document {@code value} is: a record, a row that holds one, or a link to one. Null for anything else. */
+  /**
+   * The document the properties of {@code value} are read from: a record, a row that is one, or a link to one. Null for anything
+   * else, and for a row that holds values of its own beside its record ({@code SELECT *, t AS v}): such a row answers a name from
+   * those values, which have no declaration, and not from the record.
+   */
   private static Document documentOf(final Object value) {
     if (value instanceof Document document)
       return document;
-    if (value instanceof Result row)
+    if (value instanceof Result row) {
+      if (row.getClass() == ResultInternal.class && !ResultInternal.isPlainRecordRow(row))
+        return null;
       return row.isElement() ? row.toElement() : null;
+    }
     if (value instanceof Identifiable link)
       try {
         return link.getRecord() instanceof Document document ? document : null;
@@ -147,6 +149,15 @@ public final class DateDayOperand {
         return null;
       }
     return null;
+  }
+
+  /**
+   * A row that is no record and whose values are the ones of the properties of a type all the same: the keys of an index entry,
+   * which a step checks against the condition in place of the record that holds them.
+   */
+  public interface DeclaredRow {
+    /** The type that declares the properties the row is read by, or null when there is none. */
+    DocumentType declaringType();
   }
 
   /** The chain of property names {@code expression} reads, or none when it is anything but a chain of plain member reads. */
@@ -158,11 +169,21 @@ public final class DateDayOperand {
     if (!(math instanceof BaseExpression base))
       return NO_PROPERTY;
 
-    final BaseIdentifier identifier = base.getIdentifier();
-    if (identifier == null || identifier.levelZero != null || !isPropertyName(identifier.suffix))
-      return NO_PROPERTY;
     final List<String> names = new ArrayList<>(2);
-    names.add(identifier.suffix.getMemberName());
+    final BaseIdentifier identifier = base.getIdentifier();
+    if (identifier != null) {
+      if (identifier.levelZero != null || !isPropertyName(identifier.suffix))
+        return NO_PROPERTY;
+      names.add(identifier.suffix.getMemberName());
+    } else if (base.expression != null && base.number == null && base.string == null) {
+      // (v) reads what v reads: the parentheses hold an expression of their own
+      final String[] inner = pathOf(base.expression);
+      if (inner.length == 0)
+        return NO_PROPERTY;
+      names.addAll(Arrays.asList(inner));
+    } else
+      return NO_PROPERTY;
+
     for (Modifier modifier = base.getModifier(); modifier != null; modifier = modifier.next) {
       if (modifier.squareBrackets || modifier.arrayRange != null || modifier.condition != null || modifier.arraySingleValues != null
           || modifier.rightBinaryCondition != null || modifier.methodCall != null || modifier.nestedProjection != null

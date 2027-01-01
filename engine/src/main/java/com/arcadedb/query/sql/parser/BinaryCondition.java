@@ -107,6 +107,8 @@ public class BinaryCondition extends BooleanExpression {
         rightVal = day.dayOf(currentRecord, rightVal, isRightLiteral() ? rightConversion(context) : null, context);
       }
     } else if (DateDayOperand.applies(rightVal, leftVal) && comparesValues()) {
+      // the memo is the one of the operand that is a literal, on whichever side it is written: compare(), below, converts a
+      // literal on the left through the same one
       final DateDayOperand current = rightDay;
       final DateDayOperand day = DateDayOperand.of(current, right);
       if (day != current)
