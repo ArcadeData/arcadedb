@@ -236,10 +236,19 @@ class CypherOptionalMatchPlanTest extends TestHelper {
   /** One clause the optimizer has no plan for keeps the whole statement on the steps. */
   @Test
   void aShapeTheOptimizerRefusesKeepsTheStatementOnTheSteps() {
-    assertThat(explain("MATCH (a:A) OPTIONAL MATCH p = shortestPath((a)-[:R*]->(b:B)) RETURN b")).doesNotContain("OPTIMIZED");
-    assertThat(explain("MATCH p = shortestPath((a:A)-[:R*]->(b:B)) OPTIONAL MATCH (b)-[:S]->(c) RETURN a, c")).doesNotContain("OPTIMIZED");
+    assertThat(explain("MATCH (a:A) OPTIONAL MATCH (a)-[:R {w: 1}]->(b), (:A)-[:R]->(:B) RETURN b")).doesNotContain("OPTIMIZED");
+    assertThat(explain("MATCH (a:A)-[:R {w: 1}]->(b:B), (:A)-[:R]->(:B) OPTIONAL MATCH (b)-[:S]->(c) RETURN a, c")).doesNotContain("OPTIMIZED");
     // a range the input row bounds is read in the index for each row (#15778)
     assertThat(explain("UNWIND [1, 50, 2] AS k OPTIONAL MATCH (a:A) WHERE a.id > k RETURN k, a.id")).doesNotContain("OPTIMIZED");
+  }
+
+  /** A shortest path is no such shape any more (#15593). */
+  @Test
+  void aShortestPathIsPlanned() {
+    assertThat(explain("MATCH (a:A) OPTIONAL MATCH p = shortestPath((a)-[:R*]->(b:B)) RETURN b"))
+        .contains("OPTIMIZED OPTIONAL MATCH (physical operators, clause 1)").contains("ShortestPathJoin");
+    assertThat(explain("MATCH p = shortestPath((a:A)-[:R*]->(b:B)) OPTIONAL MATCH (b)-[:S]->(c) RETURN a, c"))
+        .contains("ShortestPathJoin").contains("OPTIMIZED OPTIONAL MATCH (physical operators, clause 1)");
   }
 
   /** A body that writes after it keeps it off the optimizer no more (#15593). */

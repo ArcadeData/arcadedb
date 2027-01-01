@@ -269,6 +269,16 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - A condition judged late does not prune the walk. So a group with no upper bound is not walked from an end that costs it a condition the other end would judge: that other end is found on its own, crossed with the rows, and walked from. With an upper bound, plans from the other nodes are compared by cost.
    - `QuantifiedPathStep` stays, as a thin step over the same search: a statement on the steps for another reason can hold a group too. It goes with the last step.
 10. `shortestPath`/`allShortestPaths` (line 279). Deletes `ShortestPathStep`.
+
+   **Done in step 5f:** the search is planned as a `ShortestPathJoin`. `SHORTEST_PATH` is gone.
+
+   - The search is one class, `ShortestPathSearch`, for the operator, the step and the expression `shortestPath(...)`.
+   - It joins no pattern to another. Its two ends are nodes like any other, found by the plan, and the search runs on the rows that hold both, always from the left end. So a statement with one is always planned by its runs, whose parts are joined one after the other.
+   - A `WHERE` on the path limits the search. What else it reads is bound first, wherever the clause writes it (`ShortestPathOrder`, which the steps ask too). Before, `p = shortestPath(...), (c) WHERE length(p) > c.min` only filtered the one path found, and gave another answer than with `(c)` written first. A `WHERE` of a later clause filters the path that was found.
+   - The parts that hold an end come first. A hop no condition is on, and that leads to no end, comes after the searches, which it would only repeat.
+   - A search whose path or relationship name is bound twice in the run keeps the steps, which refuse it (`RELATIONSHIP_BOUND_BEFORE`).
+   - Fixed on both paths: labels, properties and `WHERE` on an end that was bound already were not checked, the variable of a fixed relationship was a list, and a pattern of more than one relationship is refused as in Neo4j.
+   - `ShortestPathStep` stays, as a thin step over the same search, as `QuantifiedPathStep` does. It goes with the last step.
 11. The routes the items above left (step 5g): `DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE`, `RELATIONSHIP_FILTER_READS_THE_PATTERN`, `NAME_BOUND_BY_LATER_CLAUSE`, `FILTER_JOINS_ON_A_PATH`, `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `FUNCTION_THAT_MAY_WRITE`, `MATCH_AFTER_COMMITTED_BATCHES`, `UNKNOWN_COLUMNS_OF_A_CALL`, `LINE_OF_A_CSV`, `GROUP_NAME_BOUND_TWICE`.
 
 **Last step: delete the gate and the legacy `MATCH` machinery.** This removes `MatchNodeStep`, `MatchRelationshipStep` and `MatchStepBuilder`, and the optimizer-failure fallback to the legacy path goes with them. See "Open" below.
