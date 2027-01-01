@@ -142,6 +142,14 @@ public final class CypherExpressionWalker {
     }
 
     /**
+     * Called for each pattern handed to {@link #visitPattern}, once the expressions nested inside it were visited: for a check that
+     * takes the names of the pattern as bound in what follows it, but not in its own inline properties, which are evaluated ahead of it.
+     */
+    default void leavePattern(final PathPattern pattern) {
+      // Most visitors keep no names from one pattern to the next.
+    }
+
+    /**
      * Called once per predicate node the walk reaches - the condition of a {@code WHERE}, an inline pattern
      * predicate, and every predicate nested inside one. {@link #visit} does not see these: a
      * {@link BooleanExpression} is not an {@link Expression}, and the walk descends through a predicate into the
@@ -651,6 +659,8 @@ public final class CypherExpressionWalker {
           walk(group.getInnerWhere(), visitor);
         }
       }
+
+    visitor.leavePattern(pattern);
   }
 
   /**
