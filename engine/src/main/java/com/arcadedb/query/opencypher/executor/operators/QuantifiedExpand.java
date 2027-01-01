@@ -85,7 +85,12 @@ public class QuantifiedExpand extends AbstractPhysicalOperator {
     return group.getGroupVariables();
   }
 
-  /** Tests the end of a walk before its row is made. The condition may read what the input rows bind too. */
+  /** Whether conditions of the group are left for the finished row. */
+  public boolean hasPostponed() {
+    return conditions.hasPostponed();
+  }
+
+  /** Tests the end of a walk the group accepts, before its row is made. The condition may read what the input rows bind too. */
   public void addEndCondition(final BooleanExpression condition) {
     endConditions.add(condition);
   }
@@ -93,17 +98,14 @@ public class QuantifiedExpand extends AbstractPhysicalOperator {
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
     final QuantifiedPathWalk walk = new QuantifiedPathWalk(names, group, lists, backwards, conditions,
-        targetLabels == null && endConditions.isEmpty() ? null : input -> endTest(input, context), sameClausePrecedingRelVars, pathMode);
+        targetLabels == null ? null : input -> targetLabels::matches, endConditions.isEmpty() ? null : input -> endConditions(input, context),
+        sameClausePrecedingRelVars, pathMode);
     return walk.new Rows(() -> child.execute(context, nRecords), nRecords > 0 ? nRecords : 100, context);
   }
 
-  private Predicate<Vertex> endTest(final Result input, final CommandContext context) {
-    if (endConditions.isEmpty())
-      return targetLabels::matches;
+  private Predicate<Vertex> endConditions(final Result input, final CommandContext context) {
     final ResultInternal scope = ResultInternal.copyBindings(input, 1);
     return candidate -> {
-      if (targetLabels != null && !targetLabels.matches(candidate))
-        return false;
       scope.setProperty(names.end(), candidate);
       for (final BooleanExpression condition : endConditions)
         if (!condition.evaluate(scope, context))

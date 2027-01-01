@@ -130,6 +130,7 @@ public final class QuantifiedPathWalk {
   private final boolean                              backwards;
   private final QuantifiedPathConditions             conditions;
   private final Function<Result, Predicate<Vertex>>  endTest;
+  private final Function<Result, Predicate<Vertex>>  lastTest;
   private final Set<String>                          relationshipsBoundBefore;
   /** The path is ACYCLIC: the search leaves a branch as soon as it repeats a vertex, instead of walking every trail of it (#14826). */
   private final boolean                              acyclic;
@@ -144,19 +145,22 @@ public final class QuantifiedPathWalk {
    * @param backwards                whether the walk starts from the right end of the group
    * @param conditions               the conditions of the group, for a walk from the same end
    * @param endTest                  what the pattern asks of the node the walk goes to, made once per input row; null for nothing
+   * @param lastTest                 what the clause asks of that node once the group accepts the walk, made like {@code endTest}: one that
+   *                                 can fail is not asked of a node the group refuses; null for nothing
    * @param relationshipsBoundBefore the names on the row that may bind a relationship of the same {@code MATCH} clause, or a list or a
    *                                 path of them
    * @param pathMode                 the mode of the path the group belongs to
    */
   public QuantifiedPathWalk(final Names names, final QuantifiedPathPattern group, final Lists lists, final boolean backwards,
       final QuantifiedPathConditions conditions, final Function<Result, Predicate<Vertex>> endTest,
-      final Collection<String> relationshipsBoundBefore, final PathMode pathMode) {
+      final Function<Result, Predicate<Vertex>> lastTest, final Collection<String> relationshipsBoundBefore, final PathMode pathMode) {
     this.names = names;
     this.group = group;
     this.lists = lists;
     this.backwards = backwards;
     this.conditions = conditions;
     this.endTest = endTest;
+    this.lastTest = lastTest;
     this.acyclic = pathMode == PathMode.ACYCLIC;
 
     final Set<String> before = new HashSet<>(relationshipsBoundBefore);
@@ -337,6 +341,7 @@ public final class QuantifiedPathWalk {
     private final CommandContext                  context;
     private final WorkGuard                       guard;
     private final Predicate<Vertex>               endHolds;
+    private final Predicate<Vertex>               lastHolds;
     // NOT A Set<RID>: PARALLEL LIGHTWEIGHT TWINS SHARE THEIR RID AND ARE STILL TWO RELATIONSHIPS (ISSUE #9983)
     private final EdgeIdentityMultiset            usedEdges;
     // The vertices of the path up to the last repetition taken, null unless it is ACYCLIC
@@ -376,6 +381,7 @@ public final class QuantifiedPathWalk {
         if (conditions.isJudgedAlone(i))
           relationshipPredicates[i] = innerRelationships[i].buildInlineWherePredicate(input, context);
       this.endHolds = endTest != null ? endTest.apply(input) : null;
+      this.lastHolds = lastTest != null ? lastTest.apply(input) : null;
     }
 
     /** The vertices the segments before the group already visit, the end the walk starts from included. */
@@ -473,7 +479,7 @@ public final class QuantifiedPathWalk {
         for (final Repetition repetition : repetitions)
           if (!rowConditions.holdAtTheEnd(candidate, repetition.nodes(), repetition.edges()))
             return false;
-      return true;
+      return lastHolds == null || lastHolds.test(candidate);
     }
 
     /** Gives back what the stacked levels hold: when the search ends, or is dropped before it does. */

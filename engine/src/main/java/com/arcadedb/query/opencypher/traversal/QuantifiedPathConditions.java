@@ -45,6 +45,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * What a quantified group asks of each repetition, sorted by when the names it reads are known: the property maps and the {@code WHERE}
@@ -227,7 +228,7 @@ public final class QuantifiedPathConditions {
       final int judged = atTheEnd.size();
       final int postponed = afterTheWalk.size();
       int position = earliest;
-      if (!oneWaitsForTheEnd && !oneWaitsForAfterTheWalk || cannotFail(conjunct))
+      if (!oneWaitsForTheEnd && !oneWaitsForAfterTheWalk || cannotFail(conjunct, this::isRecord))
         position = addWhere(conjunct, earliest);
       else {
         final CypherReferencedVariables reads = CypherReferencedVariables.freeOf(conjunct);
@@ -293,21 +294,6 @@ public final class QuantifiedPathConditions {
       return position;
     }
 
-    /** Whether a predicate compares nothing but names, properties of records, literals and parameters, which answers for any value. */
-    private boolean cannotFail(final BooleanExpression predicate) {
-      if (predicate instanceof ComparisonExpression comparison)
-        return cannotFail(comparison.getLeft()) && cannotFail(comparison.getRight());
-      if (predicate instanceof LogicalExpression logical)
-        return cannotFail(logical.getLeft()) && (logical.getRight() == null || cannotFail(logical.getRight()));
-      return predicate instanceof IsNullExpression isNull && cannotFail(isNull.getExpression());
-    }
-
-    private boolean cannotFail(final Expression expression) {
-      return expression instanceof VariableExpression || expression instanceof LiteralExpression || expression instanceof ParameterExpression
-          || expression instanceof PropertyAccessExpression property && isRecord(property.getVariableName())
-          || expression instanceof BooleanWrapperExpression wrapper && cannotFail(wrapper.getBooleanExpression());
-    }
-
     /** Whether a name is known to be a node or a relationship: another one may be a value that has no properties, which fails. */
     private boolean isRecord(final String name) {
       return positions.containsKey(name) || name.equals(startVariable) || name.equals(endVariable);
@@ -329,6 +315,25 @@ public final class QuantifiedPathConditions {
       }
       return result;
     }
+  }
+
+  /**
+   * Whether a predicate compares nothing but names, properties of records, literals and parameters, which answers for any value.
+   *
+   * @param isRecord whether a name is known to be a node or a relationship
+   */
+  public static boolean cannotFail(final BooleanExpression predicate, final Predicate<String> isRecord) {
+    if (predicate instanceof ComparisonExpression comparison)
+      return cannotFail(comparison.getLeft(), isRecord) && cannotFail(comparison.getRight(), isRecord);
+    if (predicate instanceof LogicalExpression logical)
+      return cannotFail(logical.getLeft(), isRecord) && (logical.getRight() == null || cannotFail(logical.getRight(), isRecord));
+    return predicate instanceof IsNullExpression isNull && cannotFail(isNull.getExpression(), isRecord);
+  }
+
+  private static boolean cannotFail(final Expression expression, final Predicate<String> isRecord) {
+    return expression instanceof VariableExpression || expression instanceof LiteralExpression || expression instanceof ParameterExpression
+        || expression instanceof PropertyAccessExpression property && isRecord.test(property.getVariableName())
+        || expression instanceof BooleanWrapperExpression wrapper && cannotFail(wrapper.getBooleanExpression(), isRecord);
   }
 
   /** The share of the repetitions one condition is taken to let through. */

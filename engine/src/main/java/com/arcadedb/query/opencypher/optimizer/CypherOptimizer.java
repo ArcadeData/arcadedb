@@ -3104,6 +3104,9 @@ public class CypherOptimizer {
    * leaves out a GAV chain the fusion takes, which places the conjuncts itself (issue #9938). Anything else (a join, a
    * variable-length hop) keeps the whole predicate at the top, and so does a conjunct that reads no pattern variable, or one
    * that reads a variable the chain does not bind.
+   * <p>
+   * A conjunct that can fail, and reads what a quantified group binds or a hop after it, goes after the conditions the group left for
+   * the finished row ({@link #bindNamedPaths}): judged before them it would fail on a row the group refuses.
    *
    * @param boundByAnchor the variables the anchor operator binds besides {@code anchorVariable}, such as the join a chain of a segment
    *                      starts from (#15778); null for none
@@ -3167,6 +3170,12 @@ public class CypherOptimizer {
         for (int i = chain.size() - 1; i >= 0 && target < 0; i--)
           if (boundAt.get(i).containsAll(reads))
             target = i;
+      if (target >= 0
+          && chain.subList(target, chain.size()).stream().anyMatch(op -> op instanceof QuantifiedExpand group && group.hasPostponed())
+          && !QuantifiedPathConditions.cannotFail(conjunct, logicalPlan.getNodes()::containsKey)) {
+        postponedConditions.add(conjunct);
+        continue;
+      }
       // One that reads the node a quantified group goes to is tested there, before the lists of the row are made
       if (target >= 0 && chain.get(target) instanceof QuantifiedExpand group && Collections.disjoint(group.getGroupVariables(), reads)) {
         group.addEndCondition(conjunct);

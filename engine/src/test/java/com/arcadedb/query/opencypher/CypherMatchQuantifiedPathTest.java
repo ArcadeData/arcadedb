@@ -258,6 +258,28 @@ class CypherMatchQuantifiedPathTest extends TestHelper {
     assertThat(rows(LegacySteps.query(database, query))).as("%s on the steps", query).isEmpty();
   }
 
+  /** The group lets no path through, and the WHERE of the clause fails on the node each of them ends at. */
+  @ParameterizedTest
+  @ValueSource(strings = { "MATCH (a:A {id: 4}) WITH a MATCH (a)((m)-[r:R]->(n) WHERE b.id < 0){1}(b)",
+      "MATCH (a:A {id: 4})((m)-[r:R]->(n) WHERE b.id < 0){1}(b)", "MATCH (a:A {id: 4})((m)-[r:R {w: b.id + 9}]->(n)){1}(b)",
+      "MATCH (a:A {id: 4})((m)-[r:R]->(n) WHERE b.id < 0){1}(b)-[:R]->(c)",
+      "MATCH (a:A {id: 4})((m)-[r:R]->(n) WHERE c.id < 0){1}(b)-[:R]->(c)",
+      "MATCH p = (a:A {id: 4})((m)-[r:R]->(n) WHERE length(p) > 9){1}(b)" })
+  void theWhereOfTheClauseComesAfterTheConditionsOfTheGroup(final String match) {
+    for (final String where : new String[] { "6 / (b.id - 4) > 0", "b.id >= 0 AND 6 / (b.id - 4) > 0" }) {
+      final String query = match + " WHERE " + where + " RETURN a, b";
+      assertThat(rows(database.query("opencypher", query))).as(query).isEmpty();
+      assertThat(rows(LegacySteps.query(database, query))).as("%s on the steps", query).isEmpty();
+    }
+  }
+
+  /** A node the pattern does not accept at the end of the group is not asked the conditions of the group. */
+  @Test
+  void theLabelOfTheEndGuardsTheConditionsOfTheGroup() {
+    assertSame("MATCH (a:A {id: 4})((m)-[r:R]->(n) WHERE 6 / (b.id - 4) > 0){1}(b:B) RETURN a, b, r",
+        "MATCH (a:A {id: 4})((m)-[r:R]->(n) WHERE b.id > 4){1}(b:B) RETURN a, b, r");
+  }
+
   /** The WHERE of the clause sees the paths the group lets through, and no other. */
   @Test
   void aConditionOfTheGroupOnThePathComesBeforeTheWhereOfTheClause() {

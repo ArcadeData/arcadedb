@@ -115,7 +115,7 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
     final Set<String> relationshipsBoundBefore = new HashSet<>(clauseVariables);
     relationshipsBoundBefore.addAll(clauseRelationshipVariables);
     final QuantifiedPathWalk walk = new QuantifiedPathWalk(new QuantifiedPathWalk.Names(sourceVariable, targetVariable, pathVariable),
-        group, lists, false, conditions, targetNodePattern != null ? this::boundaryTest : null, relationshipsBoundBefore, pathMode);
+        group, lists, false, conditions, targetNodePattern != null ? this::boundaryTest : null, null, relationshipsBoundBefore, pathMode);
 
     final QuantifiedPathWalk.Rows rows = walk.new Rows(() -> prev.syncPull(context, nRecords), nRecords, context) {
       @Override
