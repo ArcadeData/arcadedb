@@ -1778,6 +1778,21 @@ class CypherEagerWriteRegressionTest {
         }
     }
 
+    /** The values a CREATE or a MERGE writes are evaluated before its entities exist: a subquery in them that uses such a name binds a new one. */
+    @Test
+    void anInlinePropertyReadsTheNodesCreatedForEveryRow() {
+      for (final String name : List.of("b", "u"))
+        for (final String read : List.of("CREATE (u:U {n: COUNT { MATCH (%s:P) }}) RETURN sum(u.n) AS c",
+            "MERGE (u:U {id: i, n: COUNT { MATCH (%s:P) }}) RETURN sum(u.n) AS c"))
+          assertCount(ROWS + "MERGE (p:P {id: i}) " + read.formatted(name), ALL);
+      for (final String pattern : List.of("(u:U {n: COUNT { MATCH (b:P) }})", "(h:H), (u:U {n: COUNT { MATCH (b:P) }})")) {
+        command("CREATE (:U {n: 150}), (:H)");
+        assertCount(ROWS + "MERGE (p:P {id: i}) MATCH " + pattern + " RETURN count(*) AS c", 150);
+      }
+      // in a MATCH the name is the node it finds, which is no read of P
+      assertThat(explain(ROWS + "MERGE (p:P {id: i}) MATCH (u:U {n: COUNT { MATCH (u:P) }}) RETURN count(*) AS c")).doesNotContain("EAGER");
+    }
+
     /** A top-k sort evaluates its key as each row arrives. */
     @Test
     void anOrderByReadsTheNodesCreatedForEveryRow() {

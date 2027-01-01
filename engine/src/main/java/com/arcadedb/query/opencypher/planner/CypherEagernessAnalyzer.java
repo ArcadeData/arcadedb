@@ -1147,7 +1147,7 @@ public final class CypherEagernessAnalyzer {
   /**
    * Finds a pattern that reads one of the {@code entities} created since the last barrier, in the expressions of a clause, in the body of
    * a subquery expression and in the clauses of a {@code CALL { ... }} body. The bodies are walked by {@link #walkBody}, which knows the
-   * names bound at each clause. A pattern binds its names for the patterns after it, until the end of the comprehension or of the clause
+   * names bound at each clause. A pattern binds its names for what comes after it, until the end of the comprehension or of the clause
    * that holds it. The one-element array is shared by every detector of one walk.
    */
   private final class CreatedReadDetector implements CypherExpressionWalker.Visitor, BodyVisitor {
@@ -1177,12 +1177,15 @@ public final class CypherEagernessAnalyzer {
     }
 
     private void weighMatch(final MatchClause matchClause, final Set<String> names) {
-      final CreatedReadDetector detector = with(names);
+      // each on its own: the planner picks the order they run in, so none can count on the names of another
       for (final PathPattern pathPattern : matchClause.getPathPatterns())
-        CypherExpressionWalker.walk(pathPattern, detector);
-      // after the patterns: it reads the names they bind
-      if (matchClause.hasWhereClause())
-        CypherExpressionWalker.walk(matchClause.getWhereClause().getConditionExpression(), detector);
+        CypherExpressionWalker.walk(pathPattern, with(names));
+      if (matchClause.hasWhereClause() && !found[0]) {
+        final CreatedReadDetector matched = with(names);
+        for (final PathPattern pathPattern : matchClause.getPathPatterns())
+          matched.leavePattern(pathPattern);
+        CypherExpressionWalker.walk(matchClause.getWhereClause().getConditionExpression(), matched);
+      }
     }
 
     /** @param pastItems whether what runs once the items are projected is evaluated while the clauses ahead still create */
@@ -1277,16 +1280,21 @@ public final class CypherEagernessAnalyzer {
         found[0] = true;
         return;
       }
-      for (final NodePattern node : pattern.getNodes())
-        bind(node.getVariable());
-      for (final RelationshipPattern relationship : pattern.getRelationships()) {
-        bind(relationship.getVariable());
+      for (final RelationshipPattern relationship : pattern.getRelationships())
         if (relationship instanceof QuantifiedPathPattern group && group.getInnerPattern() != null) {
           if (repeated == null)
             repeated = Collections.newSetFromMap(new IdentityHashMap<>());
           repeated.add(group.getInnerPattern());
         }
-      }
+    }
+
+    /** Not before: the values a CREATE or a MERGE writes are evaluated first, so a name of its pattern a subquery in them uses is a new one. */
+    @Override
+    public void leavePattern(final PathPattern pattern) {
+      for (final NodePattern node : pattern.getNodes())
+        bind(node.getVariable());
+      for (final RelationshipPattern relationship : pattern.getRelationships())
+        bind(relationship.getVariable());
     }
 
     private boolean isWritten(final PathPattern pattern) {
