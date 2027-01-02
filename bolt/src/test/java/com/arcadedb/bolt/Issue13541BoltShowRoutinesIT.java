@@ -112,6 +112,14 @@ public class Issue13541BoltShowRoutinesIT extends BaseBoltServerTest {
     assertThat(names("/* tool */ CYPHER 5 SHOW PROCEDURES YIELD name WHERE name = 'db.ping' RETURN name")).containsExactly("db.ping");
   }
 
+  /** A comment between SHOW and the routine keyword is skipped by the lexer, so the listing is the same: the Bolt layer's calls are in it. */
+  @Test
+  void aCommentBetweenShowAndTheKeywordDoesNotHideTheCallsOfTheBoltLayer() {
+    assertThat(names("SHOW /* metadata */ PROCEDURES YIELD name WHERE name = 'db.ping' RETURN name")).containsExactly("db.ping");
+    assertThat(names("SHOW // metadata\nPROCEDURES YIELD name WHERE name = 'dbms.components' RETURN name")).containsExactly("dbms.components");
+    assertThat(names("SHOW /* metadata */ FUNCTIONS YIELD name WHERE name = 'abs' RETURN name")).containsExactly("abs");
+  }
+
   private List<String> names(final String statement) {
     try (final Driver driver = driver(); final Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
       return session.run(statement).list(record -> record.get("name").asString());

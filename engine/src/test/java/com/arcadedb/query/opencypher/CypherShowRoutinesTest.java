@@ -27,8 +27,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -264,6 +266,36 @@ class CypherShowRoutinesTest {
   }
 
   // Regression: #13541
+  /**
+   * {@code RETURN sql.abs(-1)} runs, so the SQL functions are listed under the prefix that reaches them: user defined, as the registry's
+   * are, and aggregating when the call of one argument is one, as {@code sql.sum(x)} over rows is.
+   */
+  @Test
+  void theSqlFunctionsAreListedUnderTheSqlPrefix() {
+    try (final ResultSet rows = database.query("opencypher",
+        "SHOW FUNCTIONS YIELD name, isBuiltIn, aggregating WHERE name IN ['sql.abs', 'sql.sum', 'sql.count', 'sql.avg', 'sql.max', 'sql.ifnull', 'abs'] "
+            + "RETURN name, isBuiltIn, aggregating ORDER BY name")) {
+      final Map<String, Boolean> aggregating = new LinkedHashMap<>();
+      while (rows.hasNext()) {
+        final Result row = rows.next();
+        final String name = row.getProperty("name");
+        aggregating.put(name, row.getProperty("aggregating"));
+        assertThat(row.<Boolean>getProperty("isBuiltIn")).as(name).isEqualTo(name.equals("abs"));
+      }
+      assertThat(aggregating).containsOnlyKeys("abs", "sql.abs", "sql.avg", "sql.count", "sql.ifnull", "sql.max", "sql.sum");
+      assertThat(aggregating).containsEntry("abs", false).containsEntry("sql.abs", false).containsEntry("sql.ifnull", false)
+          .containsEntry("sql.sum", true).containsEntry("sql.count", true).containsEntry("sql.avg", true).containsEntry("sql.max", true);
+    }
+    assertThat(names("SHOW FUNCTIONS YIELD name, aggregating WHERE aggregating AND name STARTS WITH 'sql.' RETURN name")).contains("sql.sum",
+        "sql.count", "sql.avg", "sql.min", "sql.max", "sql.stddev");
+    assertThat(names("SHOW BUILT IN FUNCTIONS YIELD name WHERE name STARTS WITH 'sql.' RETURN name")).isEmpty();
+    // listed means callable, and the aggregates aggregate
+    try (final ResultSet rows = database.query("opencypher", "UNWIND [1, 2, 3] AS x RETURN sql.abs(-1) AS a, sql.sum(x) AS s")) {
+      assertThat(rows.next().<Number>getProperty("s").intValue()).isEqualTo(6);
+      assertThat(rows.hasNext()).isFalse();
+    }
+  }
+
   /**
    * {@code apoc.agg.median} runs as APOC's aggregate, while {@code agg.median} is the scalar function over a list: each row describes
    * the function its name executes.
