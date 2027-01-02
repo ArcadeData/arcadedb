@@ -879,14 +879,18 @@ class VectorConcurrentCommitTest {
 
     // Regression: #13396
     /**
-     * The other read the cache must not keep: the commit of the re-embed has replayed its index operations (the new id is live)
-     * and not yet published its pages, so the record still reads as the version before.
+     * The other read the cache must not keep: the commit of the re-embed has replayed its index operations and not yet published
+     * its pages, so the record still reads as the version before. The replay holds the new id back until the commit concludes
+     * (issue #11962): no reader can pair it with the version before, and the committed id goes on standing for the record.
      */
     @Test
     @Timeout(value = 2, unit = TimeUnit.MINUTES)
     void aReadWhileTheCommitOfTheVectorIsInFlightIsNotCached() throws Exception {
       withIndex((db, index) -> {
         final RID reEmbedded = rids.get(7);
+        final int[] committedIds = index.residentLocationsForTest().getVectorIdsForRid(reEmbedded);
+        assertThat(committedIds).hasSize(1);
+        final int committedId = committedIds[0];
         final float[] newVector = vector();
         final CountDownLatch replayed = new CountDownLatch(1);
         final CountDownLatch read = new CountDownLatch(1);
@@ -912,22 +916,24 @@ class VectorConcurrentCommitTest {
         assertThat(replayed.await(1, TimeUnit.MINUTES)).isTrue();
         assertThat(failure.get()).isNull();
 
-        final int[] liveIds = index.residentLocationsForTest().getVectorIdsForRid(reEmbedded);
-        assertThat(liveIds).as("the replay made the new id live").hasSize(1);
-        final int newId = liveIds[0];
         final FlatVectorCache cache = index.searchCaches().getSearchVectorCache();
         assertThat(cache).isNotNull();
         try {
-          // A search reader over the new id, as a graph holding it would read it: the record is not published yet
-          final VectorFloat<?> inFlight = searchReaderOf(db, index, newId).getVector(0);
-          assertThat(inFlight).isNotNull();
-          assertThat(cache.get(newId)).as("a read made while the commit is in flight is not cached").isNull();
+          assertThat(index.residentLocationsForTest().getVectorIdsForRid(reEmbedded)).as("the replay holds the new id back")
+              .containsExactly(committedId);
+          // A search reader over the id that stands for the record: the version before, which is committed
+          assertThat(searchReaderOf(db, index, committedId).getVector(0)).isNotNull();
         } finally {
           read.countDown();
           committer.join(TimeUnit.MINUTES.toMillis(1));
         }
         assertThat(committer.isAlive()).isFalse();
         assertThat(failure.get()).isNull();
+
+        final int[] liveIds = index.residentLocationsForTest().getVectorIdsForRid(reEmbedded);
+        assertThat(liveIds).as("the commit published the new id").hasSize(1).doesNotContain(committedId);
+        final int newId = liveIds[0];
+        assertThat(cache.get(newId)).as("no read made while the commit was in flight is cached for the new id").isNull();
 
         // Concluded: the read is the version the id stands for, and is cached
         final VectorFloat<?> committed = searchReaderOf(db, index, newId).getVector(0);

@@ -110,14 +110,19 @@ class VectorNeighborsInFlightInsertTest {
     });
   }
 
-  /** The record of an update in flight is there: its row is read, with the properties it has before the commit publishes. */
+  /**
+   * The record of an update in flight is there: its row is read, with the properties it has before the commit publishes. The
+   * replay holds the new vector back until the commit concludes (issue #11962), so the record is found by the vector it had
+   * committed, and by the new one once the commit has published.
+   */
   @Test
   @Timeout(value = 2, unit = TimeUnit.MINUTES)
   void aSearchDuringAnUpdateCommitAnswersTheRecordAsItWas() throws Exception {
     withIndex((db, index) -> {
       final float[] vector = vector();
+      final float[] committedVector = vector();
       final RID[] created = new RID[1];
-      db.transaction(() -> created[0] = db.newVertex("Chunk").set("external_id", "before").set("embedding", vector()).save().getIdentity());
+      db.transaction(() -> created[0] = db.newVertex("Chunk").set("external_id", "before").set("embedding", committedVector).save().getIdentity());
       final RID updated = created[0];
       duringCommitInFlight(db, () -> {
         final MutableDocument record = db.lookupByRID(updated, true).asVertex().modify();
@@ -125,12 +130,12 @@ class VectorNeighborsInFlightInsertTest {
       }, () -> {
         assertThat(index.isPutByCommitInFlight(updated)).isTrue();
 
-        final List<Result> during = rows(db, vector);
+        final List<Result> during = rows(db, committedVector);
         assertThat(during).hasSize(BASE + 1).allSatisfy(r -> assertThat(r.<String>getProperty("eid")).isNotNull());
         assertThat(during.getFirst().<RID>getProperty("r")).isEqualTo(updated);
         assertThat(during.getFirst().<String>getProperty("eid")).isEqualTo("before");
 
-        final List<ScoredRecordRow> rows = neighbours(db, vector);
+        final List<ScoredRecordRow> rows = neighbours(db, committedVector);
         assertThat(rows).hasSize(BASE + 1);
         assertThat(rows.getFirst().getRecord().getIdentity()).isEqualTo(updated);
         assertThat(isUnread(rows.getFirst())).as("the row of the commit in flight is read").isFalse();
@@ -173,6 +178,35 @@ class VectorNeighborsInFlightInsertTest {
       final List<Result> after = rows(db, vector);
       assertThat(after.getFirst().<String>getProperty("eid")).isEqualTo("bulk-0");
       assertThat(neighbours(db, vector)).allSatisfy(row -> assertThat(isUnread(row)).isTrue());
+    });
+  }
+
+  /**
+   * A delete commit in flight, for a record whose vector is still in the delta buffer (committed after the graph was built): the
+   * replay does not drop the entry, so the record is still found while the delete is in flight, and the publication drops it, so
+   * it is no longer found once the commit has concluded.
+   */
+  @Test
+  @Timeout(value = 2, unit = TimeUnit.MINUTES)
+  void aDeleteCommitInFlightOfADeltaBufferVectorKeepsTheRecordFoundUntilItPublishes() throws Exception {
+    withIndex((db, index) -> {
+      final float[] vector = vector();
+      final RID[] created = new RID[1];
+      // Committed after the graph build: the vector lives in the delta buffer
+      db.transaction(() -> created[0] = db.newVertex("Chunk").set("external_id", "delta").set("embedding", vector).save().getIdentity());
+      final RID deleted = created[0];
+      assertThat(rows(db, vector).getFirst().<RID>getProperty("r")).isEqualTo(deleted);
+
+      duringCommitInFlight(db, () -> db.lookupByRID(deleted, true).asVertex().delete(), () -> {
+        final List<Result> during = rows(db, vector);
+        assertThat(during).as("the delete is not published: the record is still found").hasSize(BASE + 1);
+        assertThat(during.getFirst().<RID>getProperty("r")).isEqualTo(deleted);
+        assertThat(during).allSatisfy(r -> assertThat(r.<String>getProperty("eid")).isNotNull());
+      });
+
+      final List<Result> after = rows(db, vector);
+      assertThat(after).as("the publication retired the delta buffer entry").hasSize(BASE)
+          .noneSatisfy(r -> assertThat(r.<RID>getProperty("r")).isEqualTo(deleted));
     });
   }
 
