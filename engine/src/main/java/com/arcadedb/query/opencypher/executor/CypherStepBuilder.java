@@ -80,7 +80,6 @@ import com.arcadedb.query.opencypher.executor.steps.RowAtATimeStep;
 import com.arcadedb.query.opencypher.executor.steps.SeededBindingsStep;
 import com.arcadedb.query.opencypher.executor.steps.SemiJoinStep;
 import com.arcadedb.query.opencypher.executor.steps.SetStep;
-import com.arcadedb.query.opencypher.executor.steps.ShortestPathStep;
 import com.arcadedb.query.opencypher.executor.steps.SkipStep;
 import com.arcadedb.query.opencypher.executor.steps.SubqueryStep;
 import com.arcadedb.query.opencypher.executor.steps.UnwindStep;
@@ -88,6 +87,7 @@ import com.arcadedb.query.opencypher.executor.steps.WithStep;
 import com.arcadedb.query.opencypher.executor.steps.ZeroLengthPathStep;
 import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
 import com.arcadedb.query.opencypher.planner.MatchSegment;
+import com.arcadedb.query.opencypher.planner.ShortestPathOrder;
 import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
@@ -1819,7 +1819,7 @@ final class CypherStepBuilder {
       for (final MatchClause matchClause : statement.getMatchClauses()) {
         if (matchClause.hasPathPatterns()) {
           // Phase 2+: Use parsed path patterns
-          final List<PathPattern> pathPatterns = matchClause.getPathPatterns();
+          final List<PathPattern> pathPatterns = ShortestPathOrder.ordered(matchClause.getPathPatterns(), matchClause, legacyBoundVariables);
 
           // Track the step before this MATCH clause for OPTIONAL MATCH wrapping
           final AbstractExecutionStep stepBeforeMatch = currentStep;
@@ -1844,81 +1844,12 @@ final class CypherStepBuilder {
             final PathPattern pathPattern = pathPatterns.get(patternIndex);
 
             if (pathPattern instanceof ShortestPathPattern) {
-              // Handle shortestPath or allShortestPaths patterns in legacy path
-              final ShortestPathPattern shortestPathPattern = (ShortestPathPattern) pathPattern;
-              final NodePattern sourceNode = pathPattern.getFirstNode();
-              final NodePattern targetNode = pathPattern.getLastNode();
-              final String sourceVar = sourceNode.getVariable() != null ? sourceNode.getVariable() :
-                  ("  src" + matchSteps.nextAnonymousId());
-              final String targetVar = targetNode.getVariable() != null ? targetNode.getVariable() :
-                  ("  tgt" + matchSteps.nextAnonymousId());
-              final String pathVariable = pathPattern.hasPathVariable() ? pathPattern.getPathVariable() : null;
-
-              // The path variable is tracked once its ShortestPathStep is planned: see the ordered builder above (issue #11102)
-
-              // Check both legacyBoundVariables (from previous MATCH clauses) and matchVariables (from earlier
-              // patterns in this same MATCH clause) to avoid re-matching already-bound variables
-
-              // Source node matching (if not already bound)
-              if (!legacyBoundVariables.contains(sourceVar) && !matchVariables.contains(sourceVar)) {
-                final WhereClause matchWhere = matchClause.hasWhereClause() ? matchClause.getWhereClause() :
-                    statement.getWhereClause();
-                final InListValues sourceIdFilter = CypherExecutionPlan.extractIdFilter(matchWhere, sourceVar);
-                final BooleanExpression sourcePushdown = filterPushdown.extractPushdownFilter(matchWhere, sourceVar,
-                    legacyBoundVariables, matchVariables, pushedConjuncts);
-                final MatchNodeStep sourceStep = FilterPushdown.takePushdown(new MatchNodeStep(sourceVar, sourceNode, context, sourceIdFilter,
-                    sourcePushdown), pushedConjuncts);
-                if (currentStep != null) {
-                  sourceStep.setPrevious(currentStep);
-                }
-                currentStep = sourceStep;
-                if (isOptional && matchChainStart == null)
-                  matchChainStart = sourceStep;
-                matchVariables.add(sourceVar);
-              }
-
-              // Target node matching (if not already bound)
-              if (!legacyBoundVariables.contains(targetVar) && !matchVariables.contains(targetVar)) {
-                final WhereClause matchWhere = matchClause.hasWhereClause() ? matchClause.getWhereClause() :
-                    statement.getWhereClause();
-                final InListValues targetIdFilter = CypherExecutionPlan.extractIdFilter(matchWhere, targetVar);
-                final BooleanExpression targetPushdown = filterPushdown.extractPushdownFilter(matchWhere, targetVar,
-                    legacyBoundVariables, matchVariables, pushedConjuncts);
-                final MatchNodeStep targetStep = FilterPushdown.takePushdown(new MatchNodeStep(targetVar, targetNode, context, targetIdFilter,
-                    targetPushdown), pushedConjuncts);
-                if (currentStep != null) {
-                  targetStep.setPrevious(currentStep);
-                }
-                currentStep = targetStep;
-                if (isOptional && matchChainStart == null)
-                  matchChainStart = targetStep;
-                matchVariables.add(targetVar);
-              }
-
-              // Now add the ShortestPathStep to compute the path; a WHERE conjunct on the path variable restricts the search
-              // (issue #13574)
-              final WhereClause pathWhere = matchClause.hasWhereClause() ? matchClause.getWhereClause() :
-                  statement.getWhereClause();
-              final String relationshipVariable = ShortestPathStep.newRelationshipVariableOf(shortestPathPattern, legacyBoundVariables, matchVariables);
-              final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable, shortestPathPattern,
-                  FilterPushdown.extractShortestPathPredicate(pathWhere, pathVariable, relationshipVariable, legacyBoundVariables, matchVariables,
-                      matchClause, statement), context);
-              if (currentStep != null) {
-                shortestStep.setPrevious(currentStep);
-              }
-              currentStep = shortestStep;
-              if (pathVariable != null) {
-                matchVariables.add(pathVariable);
-                shortestPathVariables.add(pathVariable);
-              }
-              if (relationshipVariable != null) {
-                matchVariables.add(relationshipVariable);
-                shortestPathVariables.add(relationshipVariable);
-              }
-
-              if (isOptional && matchChainStart == null) {
-                matchChainStart = shortestStep;
-              }
+              final MatchStepBuilder.ShortestPathSteps steps = matchSteps.planShortestPath((ShortestPathPattern) pathPattern, matchClause,
+                  matchClause.hasWhereClause() ? matchClause.getWhereClause() : statement.getWhereClause(), legacyBoundVariables,
+                  matchVariables, shortestPathVariables, pushedConjuncts, currentStep, context);
+              currentStep = steps.last();
+              if (isOptional && matchChainStart == null)
+                matchChainStart = steps.first();
             } else if (pathPattern.isSingleNode()) {
               // Simple node pattern: MATCH (n:Person) or MATCH (a), (b)
               final NodePattern nodePattern = pathPattern.getFirstNode();

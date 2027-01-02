@@ -82,6 +82,7 @@ final class ExpressionPatternParser {
     // Parse the inner pattern element
     final PathPattern innerPattern = parsePatternElement(patternCtx.patternElement());
 
+    ParserUtils.requireSingleRelationship(innerPattern);
     return new ShortestPathExpression(innerPattern, isAllPaths, ctx.getText());
   }
 

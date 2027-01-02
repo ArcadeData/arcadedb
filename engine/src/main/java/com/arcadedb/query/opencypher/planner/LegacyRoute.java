@@ -36,8 +36,6 @@ public enum LegacyRoute {
   NAME_BOUND_BY_LATER_CLAUSE,
   /** Disconnected patterns of one clause with an inline relationship predicate. */
   DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE,
-  /** shortestPath or allShortestPaths. */
-  SHORTEST_PATH,
   /**
    * A name of a quantified group names something else of the run too, or a column of its input rows: {@code MATCH (a)((m)-[r]->(n))+(b)
    * MATCH (b)((m)-[r]->(n))+(c)}. The second binds it anew, so a WHERE and a RETURN read the one of the clause before them, and a plan walks
@@ -87,7 +85,10 @@ public enum LegacyRoute {
    * of a procedure the engine does not know. A name of the pattern may be one of them.
    */
   UNKNOWN_COLUMNS_OF_A_CALL,
-  /** A run of MATCH clauses whose pattern names a path or a variable-length relationship an earlier clause bound (#15769). */
+  /**
+   * A run of MATCH clauses whose pattern names a path or a variable-length relationship an earlier clause bound (#15769), or a shortest
+   * path with the name of anything else, or its relationship.
+   */
   RELATIONSHIP_BOUND_BEFORE,
   /**
    * A run of MATCH clauses with a part of its pattern that holds no node of the input rows, bounded by a range or a

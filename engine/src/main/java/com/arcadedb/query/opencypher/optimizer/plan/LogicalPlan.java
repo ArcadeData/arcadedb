@@ -35,6 +35,7 @@ import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
+import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 
@@ -79,6 +80,7 @@ public class LogicalPlan {
    */
   private final Map<String, LogicalNode> patternNodes;
   private final List<LogicalRelationship> relationships;
+  private final List<LogicalShortestPath> shortestPaths = new ArrayList<>(0);
   // By identity: see isAPathOfItsOwn()
   private final Set<LogicalRelationship> pathsOfOneHop = Collections.newSetFromMap(new IdentityHashMap<>());
   private final List<WhereClause> whereFilters;
@@ -265,7 +267,7 @@ public class LogicalPlan {
       patternNodes.put(nodeVars[i], merged);
       addLabelGroups(nodeVars[i], np);
       // A nameless node that no relationship reaches is found by its properties, which are predicates on the name the plan makes up
-      if (variable != null || relPatterns.isEmpty() && np.hasProperties())
+      if (variable != null || (relPatterns.isEmpty() || pathPattern instanceof ShortestPathPattern) && np.hasProperties())
         nodes.put(nodeVars[i], merged);
 
       // Every occurrence's own property map is lowered, not just the merged one: two occurrences
@@ -278,6 +280,10 @@ public class LogicalPlan {
     // Each hop of a path the plan assembles binds what the path is made of, under a name the plan makes up when it has none
     final String path = pathPattern.hasPathVariable() && !unreadPaths.contains(pathPattern.getPathVariable()) ?
         pathPattern.getPathVariable() : null;
+    if (pathPattern instanceof ShortestPathPattern search) {
+      shortestPaths.add(new LogicalShortestPath(search, nodeVars[0], nodeVars[1], path, clauseIndex));
+      return;
+    }
     final boolean assembled = path != null && isAssembled(pathPattern);
     final List<LogicalRelationship> hops = assembled ? new ArrayList<>(relPatterns.size()) : null;
     final List<String> ownNames = assembled ? new ArrayList<>(relPatterns.size()) : null;
@@ -635,6 +641,11 @@ public class LogicalPlan {
    */
   public List<LogicalRelationship> getRelationships() {
     return relationships;
+  }
+
+  /** The shortest paths of the pattern, in the order they are written: {@link #getRelationships()} leaves them out. */
+  public List<LogicalShortestPath> getShortestPaths() {
+    return shortestPaths;
   }
 
   /** Whether the relationship is a path pattern by itself, and no path before it names one of its nodes. */

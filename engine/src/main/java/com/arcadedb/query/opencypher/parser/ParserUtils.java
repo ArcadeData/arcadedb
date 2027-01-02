@@ -27,7 +27,9 @@ import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
 import com.arcadedb.query.opencypher.ast.LabelPredicate;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
+import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
+import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
 
@@ -256,6 +258,16 @@ public class ParserUtils {
     if (index > 0 && ctx.getChild(index) instanceof Cypher25Parser.NodePatternContext
         && ctx.getChild(index - 1) instanceof Cypher25Parser.NodePatternContext)
       throw new CommandParsingException("InvalidSyntax: Juxtaposition is currently only supported for quantified path patterns");
+  }
+
+  /**
+   * Refuses a {@code shortestPath()} or {@code allShortestPaths()} pattern of other than one relationship, as Neo4j does: the search
+   * walks the relationships of one pattern, and took the first one of several for the whole path (#15593).
+   */
+  public static void requireSingleRelationship(final PathPattern pattern) {
+    if (pattern.getRelationshipCount() != 1 || pattern.getRelationship(0) instanceof QuantifiedPathPattern)
+      throw new CommandParsingException(
+          "InvalidSyntax: shortestPath(...) and allShortestPaths(...) require a pattern containing a single relationship");
   }
 
   /**
