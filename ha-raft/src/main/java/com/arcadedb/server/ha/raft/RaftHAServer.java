@@ -4084,7 +4084,7 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       throw new NotTheLeaderRefusalException("Refusing to step down", getLeaderId());
 
     final List<RaftPeer> candidates = StepDownTargets.selectStepDownTargets(getLivePeers(), localPeerId, clusterMonitor,
-        handoffReachablePeers());
+        handoffReachablePeers(), peerCapabilities, advertisedCapabilities);
 
     boolean attempted = false;
     for (final RaftPeer peer : candidates) {

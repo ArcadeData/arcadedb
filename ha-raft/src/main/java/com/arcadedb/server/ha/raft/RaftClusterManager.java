@@ -489,7 +489,8 @@ class RaftClusterManager {
     // heartbeat. The candidates and their order are the ones stepDown() uses.
     final long deadline = System.currentTimeMillis() + timeoutMs;
     final List<RaftPeer> candidates = StepDownTargets.selectStepDownTargets(raftHAServer.getLivePeers(), selfId,
-        raftHAServer.getClusterMonitor(), raftHAServer.handoffReachablePeers());
+        raftHAServer.getClusterMonitor(), raftHAServer.handoffReachablePeers(),
+        raftHAServer.peerCapabilities, raftHAServer.getAdvertisedCapabilities());
     for (final RaftPeer candidate : candidates) {
       final long remaining = deadline - System.currentTimeMillis();
       if (remaining <= 0)
