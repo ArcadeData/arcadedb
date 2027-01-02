@@ -42,6 +42,8 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Map;
 import java.util.function.Consumer;
@@ -95,8 +97,16 @@ class BothPathsTest extends TestHelper {
 
   @Test
   void reportsNotOptimized() {
-    assertThat(BothPaths.compare((DatabaseInternal) database, "MATCH (n:A)-[:R {w: 1}]->(:A), (:A)-[:R]->(:A) RETURN n", Map.of()).verdict())
-        .isEqualTo(Verdict.NOT_OPTIMIZED);
+    assertThat(BothPaths.compare((DatabaseInternal) database, "UNWIND [1] AS k MATCH (n:A) WHERE n.x > rand() RETURN n", Map.of())
+        .verdict()).isEqualTo(Verdict.NOT_OPTIMIZED);
+  }
+
+  /** The plan of a part that is counted on its own is the only one of the statement, and the steps have no row of such a filter. */
+  @ParameterizedTest
+  @ValueSource(strings = { "CALL { MATCH (a:A)-[r:R*1..1 WHERE b.id >= 0]->(b), (c:A) RETURN count(*) AS n } RETURN n",
+      "RETURN COUNT { MATCH (a:A)-[r:R*1..1 WHERE b.id >= 0]->(b), (c:A) } AS n" })
+  void aPartCountedInABodyIsPlannedOnOnePathOnly(final String query) {
+    assertThat(BothPaths.compare((DatabaseInternal) database, query, Map.of()).verdict()).isEqualTo(Verdict.MISMATCH);
   }
 
   @Test
@@ -320,8 +330,8 @@ class BothPathsTest extends TestHelper {
 
   @Test
   void aWriteTheOptimizerDoesNotPlanIsNotOptimized() {
-    assertThat(BothPaths.compareWrites(BothPathsTest::pairs, "MATCH (a:A)-[:R {w: 1}]->(:A), (:A)-[:R]->(:A) SET a.x = 1", Map.of()).verdict())
-        .isEqualTo(Verdict.NOT_OPTIMIZED);
+    assertThat(BothPaths.compareWrites(BothPathsTest::pairs, "UNWIND [1] AS k MATCH (a:A) WHERE a.x > rand() SET a.x = 1", Map.of())
+        .verdict()).isEqualTo(Verdict.NOT_OPTIMIZED);
   }
 
   /** The second node fails after the first one was written: the harness itself checks that nothing of it stayed. */

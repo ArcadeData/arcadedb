@@ -21,7 +21,7 @@ package com.arcadedb.query.opencypher.planner;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.query.opencypher.LoadCSVRowContext;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
@@ -182,35 +182,110 @@ public class CypherExecutionPlanner {
 
   /**
    * Whether the statement is planned by its runs of MATCH clauses (#15769, #15799): the gate refused it for the order of its
-   * clauses, a MATCH after another clause, a write after one that makes rows, a CALL or a FOREACH, several MERGE (#15593). Or for a pattern of its
-   * MATCH clauses, taken all together, that shares no node with the others, where the order of its clauses alone would have refused
-   * it for that: connected is a property of the patterns of one run, which {@link #segmentRoute} judges for each run on its own,
-   * and so is what the filter of a relationship reads, or what a path is joined to, a name an earlier run bound being one of the
-   * input row (#15593). A statement refused for the shape of one of its clauses keeps its
-   * steps, every run of it. One the gate lets through, but with a path a clause reads before its MATCH clauses are over, is planned
-   * by its runs too ({@link MatchSegment#lastClauseOf}). So is one with a shortest path, and one with a quantified group that reads a part of the pattern no node
-   * joins it to: only a run plans its parts one after the other, and the walk of the group is pruned by what the earlier ones bind.
+   * clauses, a MATCH after another clause, a write after one that makes rows, a CALL or a FOREACH, several MERGE (#15593). A statement
+   * refused for the shape of one of its clauses keeps its steps, every run of it. One the gate lets through is planned by its runs too
+   * when its MATCH clauses are more than one run ({@link MatchSegment#lastClauseOf}), and when the parts of its pattern are to be joined
+   * one after the other ({@link #joinsItsPartsInOrder}), which only a run does.
    */
   private boolean plansBySegments(final LegacyRoute route) {
-    final LegacyRoute orderRoute = (route == LegacyRoute.DISCONNECTED_MULTI_HOP || route == LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN
-        || route == LegacyRoute.FILTER_JOINS_ON_A_PATH || route == LegacyRoute.GROUP_NAME_BOUND_TWICE
-        || route == LegacyRoute.RELATIONSHIP_BOUND_BEFORE)
-        && patternRoute(statement.getMatchClauses(), false, Set.of()) == null ? clauseOrderRoute() : route;
-    return orderRoute == LegacyRoute.MATCH_AFTER_NON_MATCH || orderRoute == LegacyRoute.WRITE_AFTER_ROW_SOURCE
-        || orderRoute == LegacyRoute.CALL_OR_FOREACH || orderRoute == LegacyRoute.SEVERAL_MERGES_OR_MERGE_WITH_DELETE
-        || (orderRoute == null && (MatchSegment.splitsARun(statement.getClausesInOrder())
-        || joinsItsPartsInOrder(statement.getMatchClauses())));
+    return route == LegacyRoute.MATCH_AFTER_NON_MATCH || route == LegacyRoute.WRITE_AFTER_ROW_SOURCE
+        || route == LegacyRoute.CALL_OR_FOREACH || route == LegacyRoute.SEVERAL_MERGES_OR_MERGE_WITH_DELETE
+        || (route == null && (MatchSegment.splitsARun(statement.getClausesInOrder())
+        || joinsItsPartsInOrder(statement.getMatchClauses(), database)));
   }
 
   /**
-   * Whether the parts of the pattern are joined one after the other, which only a run does: a quantified group reads another of them, or
-   * a shortest path is searched for between their nodes (#15593).
+   * Whether the parts of the pattern are joined one after the other, which only a run does: a quantified group reads another of them,
+   * whose names prune its walk then, a shortest path is searched for between their nodes, a filter compares one with a named path of
+   * another, which finds its nodes by the path then, or the few rows of one are the keys of an index on the other (#15593).
    */
-  public static boolean joinsItsPartsInOrder(final List<MatchClause> matches) {
-    return ShortestPathOrder.hasShortestPath(matches) || aGroupReadsAnotherPart(matches);
+  public static boolean joinsItsPartsInOrder(final List<MatchClause> matches, final DatabaseInternal database) {
+    return ShortestPathOrder.hasShortestPath(matches) || aGroupReadsAnotherPart(matches)
+        || matches != null && (MatchSegment.joinsOnAPath(matches) || anEarlierPartGivesTheKeyOf(matches, database));
   }
 
-  /** Whether a pattern with a quantified group reads a name of a pattern that no node joins to it. */
+  /**
+   * Whether a pattern an index finds by a value of the statement gives the key of an index on a node of a pattern written after it, which
+   * has relationships and which no node joins to it. Planned apart, the later one would be read whole to be joined.
+   */
+  private static boolean anEarlierPartGivesTheKeyOf(final List<MatchClause> matches, final DatabaseInternal database) {
+    final List<PathPattern> patterns = new ArrayList<>();
+    final Map<String, String> labels = new HashMap<>();
+    for (final MatchClause match : matches)
+      for (final PathPattern pattern : patternsOf(match)) {
+        patterns.add(pattern);
+        for (final NodePattern node : pattern.getNodes())
+          if (node.getVariable() != null && node.getLabels() != null && node.getLabels().size() == 1 && !node.hasDynamicLabels())
+            labels.putIfAbsent(node.getVariable(), node.getFirstLabel());
+      }
+    if (patterns.size() < 2 || labels.isEmpty() || patterns.stream().skip(1).allMatch(PathPattern::isSingleNode))
+      return false;
+
+    // By the variable of a node an index can find, the names each value it is found by reads: none for a value of the statement
+    final Map<String, List<Set<String>>> sought = new HashMap<>();
+    for (final MatchClause match : matches) {
+      for (final PathPattern pattern : patternsOf(match))
+        for (final NodePattern node : pattern.getNodes())
+          if (node.getVariable() != null && node.hasProperties())
+            for (final Map.Entry<String, Object> entry : node.getProperties().entrySet())
+              addSought(sought, node.getVariable(), entry.getKey(), entry.getValue(), labels, database);
+      if (match.getWhereClause() != null && match.getWhereClause().getConditionExpression() != null)
+        for (BooleanExpression conjunct : WhereClause.conjuncts(match.getWhereClause().getConditionExpression())) {
+          while (conjunct instanceof BooleanWrapperExpression wrapper)
+            conjunct = wrapper.getBooleanExpression();
+          if (conjunct instanceof ComparisonExpression equality && equality.getOperator() == ComparisonExpression.Operator.EQUALS) {
+            if (equality.getLeft() instanceof PropertyAccessExpression left)
+              addSought(sought, left.getVariableName(), left.getPropertyName(), equality.getRight(), labels, database);
+            if (equality.getRight() instanceof PropertyAccessExpression right)
+              addSought(sought, right.getVariableName(), right.getPropertyName(), equality.getLeft(), labels, database);
+          }
+        }
+    }
+    if (sought.size() < 2)
+      return false;
+
+    for (int i = 1; i < patterns.size(); i++) {
+      if (patterns.get(i).isSingleNode())
+        continue;
+      final List<PathPattern> apart = patternsApartFrom(patterns.get(i), patterns, Set.of());
+      for (final PathPattern earlier : patterns.subList(0, i)) {
+        if (!apart.contains(earlier)
+            || pathVariables(earlier).stream().noneMatch(node -> sought.getOrDefault(node, List.of()).stream().anyMatch(Set::isEmpty)))
+          continue;
+        final Set<String> names = new HashSet<>();
+        addNamesOf(earlier, names);
+        if (pathVariables(patterns.get(i)).stream().anyMatch(
+            node -> sought.getOrDefault(node, List.of()).stream().anyMatch(read -> !Collections.disjoint(read, names))))
+          return true;
+      }
+    }
+    return false;
+  }
+
+  /** Adds the names {@code value} reads to those of {@code variable}, when an index of its label finds the node by {@code property}. */
+  private static void addSought(final Map<String, List<Set<String>>> sought, final String variable, final String property,
+      final Object value, final Map<String, String> labels, final DatabaseInternal database) {
+    final String label = labels.get(variable);
+    if (label == null || !(database.getSchema().getTypeOrNull(label) instanceof VertexType type))
+      return;
+    Set<String> names = Set.of();
+    if (value instanceof Expression expression) {
+      final CypherReferencedVariables reads = CypherReferencedVariables.of(expression);
+      if (!reads.isComplete())
+        return;
+      names = reads.getNames();
+    }
+    for (final TypeIndex index : WithoutKeyIndexes.filterReadyForQueries(type.getAllIndexes(true)))
+      if (property.equals(index.getPropertyNames().getFirst())) {
+        sought.computeIfAbsent(variable, ignored -> new ArrayList<>(2)).add(names);
+        return;
+      }
+  }
+
+  /**
+   * Whether a pattern with a quantified group, or a variable-length hop with a filter, reads a name of a pattern that no node joins to
+   * it.
+   */
   public static boolean aGroupReadsAnotherPart(final List<MatchClause> matches) {
     if (matches == null)
       return false;
@@ -221,15 +296,23 @@ public class CypherExecutionPlanner {
       return false;
 
     for (final PathPattern pattern : patterns) {
-      if (pattern.getRelationships().stream().noneMatch(QuantifiedPathPattern.class::isInstance))
+      if (pattern.getRelationships().stream().noneMatch(CypherExecutionPlanner::testsAConditionAsItWalks))
         continue;
       final Set<String> names = new HashSet<>();
       for (final PathPattern other : patternsApartFrom(pattern, patterns, Set.of()))
         addNamesOf(other, names);
+      // A name bound in two groups is the group's own in each of them
+      for (final RelationshipPattern relationship : pattern.getRelationships())
+        relationship.getBoundNames().forEach(names::remove);
       if (!names.isEmpty() && CypherReferencedVariables.of(pattern).referencesAny(names))
         return true;
     }
     return false;
+  }
+
+  private static boolean testsAConditionAsItWalks(final RelationshipPattern relationship) {
+    return relationship instanceof QuantifiedPathPattern
+        || relationship.isVariableLength() && (relationship.hasProperties() || relationship.hasWhereExpression());
   }
 
   /**
@@ -313,11 +396,9 @@ public class CypherExecutionPlanner {
   /**
    * Why one segment of the statement stays on the step path, or null when the optimizer plans it on its own (#15769). Consulted
    * only for a statement planned by its segments (see {@link #plansBySegments}). A segment moves when
-   * {@link MatchSegment} knows what the clauses before it bind ({@link LegacyRoute#UNKNOWN_COLUMNS_OF_A_CALL}), its patterns pass the
-   * checks the gate makes on a statement's patterns, and it names no path or variable-length relationship the input row holds. A
-   * part of its pattern that holds no node of the input rows is joined onto them (#15778), unless it is bounded by a range or a
-   * STARTS WITH the input row gives on a property an ordered index covers ({@link LegacyRoute#RANGE_FROM_THE_INPUT_ROW}).
-   * One that reads the line of a LOAD CSV stays too ({@link LegacyRoute#LINE_OF_A_CSV}).
+   * {@link MatchSegment} knows what the clauses before it bind ({@link LegacyRoute#UNKNOWN_COLUMNS_OF_A_CALL}) and each of its clauses
+   * has a pattern. A part of its pattern that holds no node of the input rows is joined onto them (#15778), unless it is bounded by a
+   * range or a STARTS WITH the input row gives on a property an ordered index covers ({@link LegacyRoute#RANGE_FROM_THE_INPUT_ROW}).
    * What the statement writes keeps a segment on the steps in two cases only. Where a write after the segment, in a body too, can
    * change what the segment still reads, or one before it what it is about to read (#15593), the step builder has every row read, or
    * written, first, whoever plans the segment. The exceptions are a segment after a CALL { } IN TRANSACTIONS that writes ({@link
@@ -338,36 +419,13 @@ public class CypherExecutionPlanner {
     if (!segment.knowsItsInput())
       return LegacyRoute.UNKNOWN_COLUMNS_OF_A_CALL;
 
-    final LegacyRoute patternRoute = patternRoute(segment.matches(), true, segment.boundNames());
+    final LegacyRoute patternRoute = patternRoute(segment.matches());
     if (patternRoute != null)
       return patternRoute;
 
-    final Set<String> boundNames = segment.boundNames();
-    if (!boundNames.isEmpty())
-      for (final MatchClause match : segment.matches())
-        for (final PathPattern path : patternsOf(match)) {
-          if (path.hasPathVariable() && boundNames.contains(path.getPathVariable()))
-            return LegacyRoute.RELATIONSHIP_BOUND_BEFORE;
-          for (final RelationshipPattern relationship : path.getRelationships())
-            // A relationship of its own is matched as the row holds it, a list of them is not (#15593)
-            if (relationship.isVariableLength() && relationship.getVariable() != null && boundNames.contains(relationship.getVariable()))
-              return LegacyRoute.RELATIONSHIP_BOUND_BEFORE;
-        }
-
     // A part of the pattern that holds no node of the input rows is joined onto them by the optimizer (#15778), unless an ordered
     // index answers a range the input row bounds, which the steps read for each input row
-    if (readsARangeFromTheInputRow(segment))
-      return LegacyRoute.RANGE_FROM_THE_INPUT_ROW;
-    return readsTheLineOfACsv(segment) ? LegacyRoute.LINE_OF_A_CSV : null;
-  }
-
-  private boolean readsTheLineOfACsv(final MatchSegment segment) {
-    if (!segment.readsInputRows())
-      return false;
-    for (int i = segment.firstClause(); i <= segment.lastClause(); i++)
-      if (LoadCSVRowContext.isReadBy(statement.getClausesInOrder().get(i)))
-        return true;
-    return false;
+    return readsARangeFromTheInputRow(segment) ? LegacyRoute.RANGE_FROM_THE_INPUT_ROW : null;
   }
 
   private static boolean commitsBatches(final SubqueryClause subquery) {
@@ -622,222 +680,11 @@ public class CypherExecutionPlanner {
    * segments (#15769): null when the optimizer can plan them.
    */
   static LegacyRoute patternRoute(final List<MatchClause> matches) {
-    return patternRoute(matches, true, Set.of());
-  }
-
-  /**
-   * @param oneRun     whether the patterns of {@code matches} are planned together: the patterns of one clause have to be connected then, and the filter
-   *                   of a relationship may not read a name another hop binds
-   * @param boundNames the names the rows the patterns start from bind already
-   */
-  private static LegacyRoute patternRoute(final List<MatchClause> matches, final boolean oneRun, final Set<String> boundNames) {
-    // Multiple MATCH clauses: supported when the patterns form a connected graph via shared variables,
-    // or when the pattern that does not connect is a single node (handled via CartesianProduct).
-    // Connectivity is read over all the patterns of all the clauses, in any order: a clause may write several
-    // comma-separated patterns, and a pattern may reach the rest of the statement only through a later one -
-    // `MATCH (t:Tag {..}), (p:Person)<-[:HAS_CREATOR]-(m) MATCH (m)-[:HAS_TAG]->(t)` names t first and reaches p
-    // through the second clause, `MATCH (t), (p)<-[]-(m), (m)-[]->(t)` through the third pattern. The logical plan
-    // keeps every relationship's MATCH clause (LogicalRelationship#getClauseIndex), so relationship uniqueness stays
-    // scoped to each clause, as in a statement of one MATCH clause.
-    if (oneRun && matches.size() > 1) {
-      final List<PathPattern> pending = new ArrayList<>();
-      for (final MatchClause match : matches) {
+    if (matches.size() > 1)
+      for (final MatchClause match : matches)
         if (!match.hasPathPatterns())
           return LegacyRoute.MATCH_WITHOUT_PATTERN;
-        pending.addAll(match.getPathPatterns());
-      }
-      // The ends of a shortest path are found like nodes of their own: it joins no pattern to another
-      pending.removeIf(ShortestPathPattern.class::isInstance);
-
-      // Each pattern's variables are collected once: the fixed point below may visit a pattern on every pass
-      final List<Set<String>> pendingVariables = new ArrayList<>(pending.size());
-      for (final PathPattern path : pending)
-        pendingVariables.add(pathVariables(path));
-
-      final Set<String> allVariables = new HashSet<>(boundNames);
-      boolean progressed = true;
-      while (progressed && !pending.isEmpty()) {
-        progressed = false;
-        for (int i = 0; i < pending.size(); ) {
-          final Set<String> pathVars = pendingVariables.get(i);
-          // The first pattern of the statement always connects; every later one must share a variable with
-          // what is connected so far
-          if (allVariables.isEmpty() || !Collections.disjoint(allVariables, pathVars)) {
-            allVariables.addAll(pathVars);
-            pending.remove(i);
-            pendingVariables.remove(i);
-            progressed = true;
-          } else
-            ++i;
-        }
-      }
-      // Whatever is left shares no variable with the rest of the run: only a single node is supported there (CartesianProduct). A run
-      // ends before a clause with such a pattern (MatchSegment), so here the patterns of one clause are apart, and a later clause goes
-      // on from them. Each is planned from an anchor of its own then, and none is looked up by a value of the other, as the steps do:
-      // onto the rows of an earlier clause it is (planFreeParts)
-      for (final PathPattern path : pending)
-        if (!path.isSingleNode() && boundNames.isEmpty() && !ShortestPathOrder.hasShortestPath(matches))
-          return LegacyRoute.DISCONNECTED_MULTI_HOP;
-    }
-
-    // The optimizer pools the WHERE of every MATCH clause and pushes each conjunct onto the scan of the variables it names. A name
-    // the WHERE of a clause reads although only a LATER clause binds it is a name of its own there (declared by an EXISTS / COUNT /
-    // COLLECT body or a pattern comprehension), so pushing it onto the later scan decided the predicate on the wrong variable (issue
-    // #14180). The ordered pipeline evaluates each WHERE on the row as it is at its own clause
-    if (matches.size() > 1 && readsANameOnlyALaterClauseBinds(matches))
-      return LegacyRoute.NAME_BOUND_BY_LATER_CLAUSE;
-
-    if (oneRun && bindsAGroupNameTwice(matches, boundNames))
-      return LegacyRoute.GROUP_NAME_BOUND_TWICE;
-    if (oneRun && bindsANameOfASearchTwice(matches, boundNames))
-      return LegacyRoute.RELATIONSHIP_BOUND_BEFORE;
-
-    // For Phase 4: Start with simple queries only
-    // Disable optimizer for queries with features not yet fully integrated:
-    // - Complex write operations after MATCH
-    // - Variable-length forms without a native physical capability
-
-    for (final MatchClause match : matches) {
-      // Independently planned relationship components cannot evaluate an inline edge expression
-      // that may read a sibling component's bindings. Keep that combined shape on the ordered
-      // traditional evaluator until correlated component planning exists.
-      if (match.hasDisconnectedPathPatterns() && hasInlineRelationshipPredicates(match))
-        return LegacyRoute.DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE;
-
-      // Check that there are no unsupported label or property constraints
-      if (match.hasPathPatterns()) {
-        for (final PathPattern path : match.getPathPatterns()) {
-          // The search of a shortest path waits for what the filter of its relationship reads
-          if (path instanceof ShortestPathPattern)
-            continue;
-
-          // The hop tests the property map and the WHERE of its relationship itself (#5093, #15593), on a row that
-          // binds the input names and both its ends: a filter that reads any other name of the pattern waits for a
-          // hop the plan may put after it.
-          for (int ri = 0; ri < path.getRelationshipCount(); ri++) {
-            final RelationshipPattern relP = path.getRelationship(ri);
-            if (oneRun && readsAnotherNameOfThePattern(relP, path.getNode(ri), path.getNode(ri + 1), matches, boundNames))
-              return LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN;
-          }
-        }
-      }
-    }
-
-    return oneRun && MatchSegment.joinsOnAPath(matches, boundNames) ? LegacyRoute.FILTER_JOINS_ON_A_PATH : null;
-  }
-
-  /** Whether a name written inside a quantified group is also one of {@code boundNames}, of another group or of the pattern around it. */
-  private static boolean bindsAGroupNameTwice(final List<MatchClause> matches, final Set<String> boundNames) {
-    Set<String> ofGroups = null;
-    for (final MatchClause match : matches)
-      for (final PathPattern path : patternsOf(match))
-        for (final RelationshipPattern relationship : path.getRelationships())
-          if (relationship instanceof QuantifiedPathPattern group) {
-            if (ofGroups == null)
-              ofGroups = new HashSet<>();
-            for (final String name : group.getGroupVariables())
-              if (!ofGroups.add(name) || boundNames.contains(name))
-                return true;
-          }
-    if (ofGroups == null)
-      return false;
-
-    for (final MatchClause match : matches)
-      for (final PathPattern path : patternsOf(match)) {
-        if (path.hasPathVariable() && ofGroups.contains(path.getPathVariable()))
-          return true;
-        for (final NodePattern node : path.getNodes())
-          if (node.getVariable() != null && ofGroups.contains(node.getVariable()))
-            return true;
-        for (final RelationshipPattern relationship : path.getRelationships())
-          if (!(relationship instanceof QuantifiedPathPattern) && relationship.getVariable() != null
-              && ofGroups.contains(relationship.getVariable()))
-            return true;
-      }
-    return false;
-  }
-
-  /** Whether a name the search of a shortest path binds is also one of {@code boundNames}, or of another pattern of {@code matches}. */
-  private static boolean bindsANameOfASearchTwice(final List<MatchClause> matches, final Set<String> boundNames) {
-    if (!ShortestPathOrder.hasShortestPath(matches))
-      return false;
-    final Set<String> ofSearches = new HashSet<>();
-    final Set<String> others = new HashSet<>(boundNames);
-    for (final MatchClause match : matches)
-      for (final PathPattern path : patternsOf(match))
-        if (path instanceof ShortestPathPattern search) {
-          for (final String name : ShortestPathOrder.namesOf(search))
-            if (!ofSearches.add(name))
-              return true;
-          others.addAll(pathVariables(path));
-        } else
-          addNamesOf(path, others);
-    return !Collections.disjoint(ofSearches, others);
-  }
-
-  private static boolean readsANameOnlyALaterClauseBinds(final List<MatchClause> matches) {
-    final List<Set<String>> bound = new ArrayList<>(matches.size());
-    for (final MatchClause match : matches) {
-      final Set<String> variables = new HashSet<>();
-      if (match.hasPathPatterns())
-        for (final PathPattern path : match.getPathPatterns())
-          addNamesOf(path, variables);
-      bound.add(variables);
-    }
-
-    final Set<String> boundSoFar = new HashSet<>();
-    for (int i = 0; i < matches.size() - 1; i++) {
-      boundSoFar.addAll(bound.get(i));
-      final Set<String> boundLater = new HashSet<>();
-      for (int j = i + 1; j < matches.size(); j++)
-        boundLater.addAll(bound.get(j));
-      boundLater.removeAll(boundSoFar);
-      if (boundLater.isEmpty())
-        continue;
-
-      // referencesAny() answers yes when the reads cannot all be listed (a body with RETURN *, WITH * or CALL { })
-      final MatchClause match = matches.get(i);
-      final WhereClause where = match.getWhereClause();
-      if (where != null && where.getConditionExpression() != null
-          && CypherReferencedVariables.freeOf(where.getConditionExpression()).referencesAny(boundLater))
-        return true;
-      // the inline property maps of the patterns are predicates the optimizer pools with the WHERE ones
-      if (match.hasPathPatterns())
-        for (final PathPattern path : match.getPathPatterns())
-          if (CypherReferencedVariables.of(path).referencesAny(boundLater))
-            return true;
-    }
-    return false;
-  }
-
-  /**
-   * Whether the property map or the {@code WHERE} of a relationship reads a name the patterns of {@code matches} bind that is neither
-   * its own, nor one of the ends of its hop when that has a fixed length, nor bound before them (#15593). Yes when the names it reads cannot all be listed.
-   */
-  private static boolean readsAnotherNameOfThePattern(final RelationshipPattern relationship, final NodePattern left,
-      final NodePattern right, final List<MatchClause> matches, final Set<String> boundNames) {
-    if (!relationship.hasProperties() && !relationship.hasWhereExpression())
-      return false;
-    final Set<String> others = new HashSet<>();
-    for (final MatchClause match : matches)
-      if (match.hasPathPatterns())
-        for (final PathPattern path : match.getPathPatterns())
-          addNamesOf(path, others);
-    others.removeAll(boundNames);
-    // The map is read before the far node is reached. One that reads a name of its own clause is in the WHERE of the clause by now
-    if (relationship.hasProperties())
-      for (final Object value : relationship.getProperties().values())
-        if (value instanceof Expression expression && CypherReferencedVariables.of(expression).referencesAny(others))
-          return true;
-    if (!relationship.hasWhereExpression())
-      return false;
-    others.remove(relationship.getVariable());
-    // A hop of variable length tests it at every step of the walk, when only the end the walk started from is bound: either of them
-    if (!relationship.isVariableLength()) {
-      others.remove(left.getVariable());
-      others.remove(right.getVariable());
-    }
-    return CypherReferencedVariables.freeOf(relationship.getWhereExpression()).referencesAny(others);
+    return null;
   }
 
   public static void addNamesOf(final PathPattern path, final Set<String> names) {
@@ -856,17 +703,6 @@ public class CypherExecutionPlanner {
       if (node.getVariable() != null)
         variables.add(node.getVariable());
     return variables;
-  }
-
-  private static boolean hasInlineRelationshipPredicates(final MatchClause match) {
-    if (!match.hasPathPatterns())
-      return false;
-    for (final PathPattern path : match.getPathPatterns())
-      if (!(path instanceof ShortestPathPattern))
-        for (final RelationshipPattern relationship : path.getRelationships())
-          if (relationship.hasProperties() || relationship.hasWhereExpression())
-            return true;
-    return false;
   }
 
   /**

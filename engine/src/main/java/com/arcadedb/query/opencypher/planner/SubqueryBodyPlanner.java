@@ -84,6 +84,15 @@ public class SubqueryBodyPlanner {
     }
   }
 
+  /**
+   * The plan of a part of a count over patterns that share nothing, which starts from no row. It is not cached: the statement of a part
+   * is made again for each execution, so a plan left in the cache would never be found again.
+   */
+  public PhysicalPlan planCountPart(final DatabaseInternal database, final CypherStatement part, final Map<String, Object> parameters,
+      final boolean readsViews) {
+    return planNow(database, part, parameters, Set.of(), false, readsViews);
+  }
+
   protected final PhysicalPlan planNow(final DatabaseInternal database, final CypherStatement body, final Map<String, Object> parameters,
       final Set<String> seedNames, final boolean seedsGlobal, final boolean readsViews) {
     return new CypherExecutionPlanner(database, body, parameters, OpenCypherQueryEngine.getExpressionEvaluator()).planAsBody(seedNames,

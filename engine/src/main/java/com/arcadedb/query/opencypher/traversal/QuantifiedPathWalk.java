@@ -40,6 +40,7 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
@@ -99,6 +100,27 @@ public final class QuantifiedPathWalk {
           relationships[i] = anonymousRelationships[i];
       }
       return new Lists(nodes, relationships);
+    }
+
+    /** Every name a list is bound under. */
+    public Set<String> names() {
+      final Set<String> names = new HashSet<>(Arrays.asList(nodes));
+      names.addAll(Arrays.asList(relationships));
+      names.remove(null);
+      return names;
+    }
+
+    /** The same names without those that are not among {@code kept}, for the variables another group binds on the row. */
+    public Lists only(final Collection<String> kept) {
+      return new Lists(among(nodes, kept), among(relationships, kept));
+    }
+
+    private static String[] among(final String[] names, final Collection<String> kept) {
+      final String[] all = names.clone();
+      for (int i = 0; i < all.length; i++)
+        if (all[i] != null && !kept.contains(all[i]))
+          all[i] = null;
+      return all;
     }
 
     /** The same names, with one that {@code namer} makes up for each relationship that has none. */
@@ -166,7 +188,8 @@ public final class QuantifiedPathWalk {
     final Set<String> before = new HashSet<>(relationshipsBoundBefore);
     before.remove(names.end());
     before.remove(names.path());
-    group.getGroupVariables().forEach(before::remove);
+    // A name of the group this walk does not bind is the list of another group of the clause, whose relationships are taken
+    before.removeAll(lists.names());
     this.relationshipsBoundBefore = before;
 
     final List<NodePattern> nodes = group.getInnerPattern().getNodes();

@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.query.opencypher.LoadCSVRowContext;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 
 import java.util.Arrays;
@@ -264,6 +265,8 @@ public final class CypherReferencedVariables {
       case CountExpression count -> requireParsedBody(count.getParsedSubquery());
       case CollectExpression collect -> requireParsedBody(collect.getParsedSubquery());
       default -> {
+        // file() and linenumber() answer for the row, under a name the query does not write
+        add(LoadCSVRowContext.propertyReadBy(expression));
         if (!NAMELESS_EXPRESSIONS.contains(expression.getClass()))
           complete = false;
       }

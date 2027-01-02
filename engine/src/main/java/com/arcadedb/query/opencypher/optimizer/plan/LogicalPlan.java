@@ -18,35 +18,38 @@
  */
 package com.arcadedb.query.opencypher.optimizer.plan;
 
+import com.arcadedb.query.opencypher.ast.BooleanCoercionExpression;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
+import com.arcadedb.query.opencypher.ast.ListPredicateExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
-import com.arcadedb.query.opencypher.ast.ParameterExpression;
-import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
+import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
+import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
+import com.arcadedb.query.opencypher.planner.KnownLabels;
+import com.arcadedb.query.opencypher.planner.MatchSegment;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
-import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
-import com.arcadedb.query.opencypher.planner.KnownLabels;
-
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -105,6 +108,15 @@ public class LogicalPlan {
   /** The named paths of the patterns nothing reads: planned as patterns with no path (#15593). */
   private final Set<String> unreadPaths;
   private final KnownLabels knownLabels;
+  /** The names the rows hold before the patterns: a filter of a relationship that reads no other can be tested as it is matched. */
+  private final Set<String> namesBefore;
+  /** The names the patterns bind, which the rows do not hold before them; null until a relationship has a filter. */
+  private Set<String> namesOfThePatterns;
+  /** Per clause, the filters of its relationships that read another name of the patterns: predicates of the clause, like its WHERE. */
+  private final Map<Integer, List<BooleanExpression>> relationshipFilters = new HashMap<>();
+  // By identity: see isReadByAFilter() and getWalkAsWritten()
+  private final Set<LogicalRelationship> readByAFilter = Collections.newSetFromMap(new IdentityHashMap<>());
+  private final Map<LogicalRelationship, LogicalRelationship> walksAsWritten = new IdentityHashMap<>();
   private final ReturnClause returnClause;
   private int anonNodeCounter = 0;
   /** Its rows hold the names of the segments before it, so no two segments of a statement may make up the same one. */
@@ -127,8 +139,9 @@ public class LogicalPlan {
   }
 
   private LogicalPlan(final CypherStatement statement, final List<MatchClause> matchClauses, final boolean wholeStatement,
-      final Set<String> unreadPaths, final KnownLabels knownLabels) {
+      final Set<String> unreadPaths, final KnownLabels knownLabels, final Set<String> namesBefore) {
     this.statement = statement;
+    this.namesBefore = namesBefore;
     this.unreadPaths = unreadPaths;
     this.knownLabels = knownLabels;
     this.matchClauses = matchClauses;
@@ -148,6 +161,7 @@ public class LogicalPlan {
    */
   LogicalPlan(final Map<String, LogicalNode> nodes) {
     this.statement = null;
+    this.namesBefore = Set.of();
     this.unreadPaths = Set.of();
     this.knownLabels = KnownLabels.NONE;
     this.matchClauses = null;
@@ -185,7 +199,7 @@ public class LogicalPlan {
    * {@code knownLabels} written out.
    */
   public static LogicalPlan fromAST(final CypherStatement statement, final Set<String> unreadPaths, final KnownLabels knownLabels) {
-    return build(new LogicalPlan(statement, statement.getMatchClauses(), true, unreadPaths, knownLabels));
+    return build(new LogicalPlan(statement, statement.getMatchClauses(), true, unreadPaths, knownLabels, Set.of()));
   }
 
   /**
@@ -198,10 +212,11 @@ public class LogicalPlan {
    *                    those of the other segments
    * @param unreadPaths the named paths nothing reads, which the plan leaves out
    * @param knownLabels the dynamic labels the plan is made for
+   * @param namesBefore the names the input rows hold
    */
   public static LogicalPlan fromMatches(final CypherStatement statement, final List<MatchClause> matches, final int firstClause,
-      final Set<String> unreadPaths, final KnownLabels knownLabels) {
-    final LogicalPlan plan = new LogicalPlan(statement, matches, false, unreadPaths, knownLabels);
+      final Set<String> unreadPaths, final KnownLabels knownLabels, final Set<String> namesBefore) {
+    final LogicalPlan plan = new LogicalPlan(statement, matches, false, unreadPaths, knownLabels, namesBefore);
     plan.anonNodePrefix = "  __anon" + firstClause + "_";
     plan.pathHopPrefix = HOP_NAME + firstClause + "_";
     return build(plan);
@@ -290,7 +305,15 @@ public class LogicalPlan {
 
     // Extract relationships using the resolved (never-null) variable names.
     for (int i = 0; i < relPatterns.size(); i++) {
-      final RelationshipPattern relPattern = relPatterns.get(i);
+      final RelationshipPattern written = relPatterns.get(i);
+      RelationshipPattern relPattern = written;
+      final boolean filterWaits = readsAnotherName(written, nodePatterns.get(i), nodePatterns.get(i + 1));
+      final boolean walkedAsAGroup = filterWaits && written.isVariableLength()
+          && (written.getVariable() == null || !namesBefore.contains(written.getVariable()));
+      if (walkedAsAGroup)
+        relPattern = asGroup(written);
+      else if (filterWaits)
+        relPattern = withoutFilter(written);
       String variable = relPattern.getVariable();
       String pathVariable = path;
       if (assembled) {
@@ -303,7 +326,8 @@ public class LogicalPlan {
           else
             variable = ownName;
         }
-      }
+      } else if (filterWaits && !written.isVariableLength() && (variable == null || variable.isEmpty()))
+        variable = pathHopPrefix + pathHopCounter++;
       final LogicalRelationship logicalRel = new LogicalRelationship(
           variable,
           nodeVars[i],
@@ -316,9 +340,18 @@ public class LogicalPlan {
           pathPattern.getEffectivePathMode(),
           clauseIndex,
           relPattern,
-          pathVariable
+          pathVariable,
+          relPattern instanceof QuantifiedPathPattern && !walkedAsAGroup ? namesBoundAgainAfter(written, clauseIndex) : Set.of()
       );
       relationships.add(logicalRel);
+      if (walkedAsAGroup)
+        walksAsWritten.put(logicalRel, new LogicalRelationship(written.getVariable(), nodeVars[i], nodeVars[i + 1], written.getTypes(),
+            written.getDirection(), written.getProperties(), written.getMinHops(), written.getMaxHops(), pathPattern.getEffectivePathMode(),
+            clauseIndex, written, pathVariable));
+      else if (filterWaits) {
+        readByAFilter.add(logicalRel);
+        relationshipFilters.computeIfAbsent(clauseIndex, ignored -> new ArrayList<>(1)).add(filterOf(written, variable));
+      }
       if (assembled)
         hops.add(logicalRel);
       if (relPatterns.size() == 1 && namesOnlyNewNodes)
@@ -327,6 +360,90 @@ public class LogicalPlan {
     if (assembled)
       namedPaths.add(new NamedPath(path, List.of(nodeVars), List.copyOf(hops),
           pathPattern.needsAcyclicPathCheck(), List.copyOf(ownNames)));
+  }
+
+  /**
+   * Whether the property map or the {@code WHERE} of a relationship reads a name the patterns bind that is neither its own, nor one of
+   * the ends of its hop when that has a fixed length, nor on the rows before them (#15593): the hop cannot test it, wherever the plan
+   * puts it. Yes when the names it reads cannot all be listed.
+   */
+  private boolean readsAnotherName(final RelationshipPattern relationship, final NodePattern left, final NodePattern right) {
+    // A quantified group sorts its own conditions by what they read
+    if (relationship instanceof QuantifiedPathPattern || !relationship.hasProperties() && !relationship.hasWhereExpression())
+      return false;
+    if (namesOfThePatterns == null) {
+      namesOfThePatterns = MatchSegment.variablesOf(matchClauses);
+      namesOfThePatterns.removeAll(namesBefore);
+    }
+    // The map is read before the far node is reached. One that reads a name of its own clause is in the WHERE of the clause by now
+    for (final Object value : relationship.getProperties().values())
+      if (value instanceof Expression expression && CypherReferencedVariables.of(expression).referencesAny(namesOfThePatterns))
+        return true;
+    if (!relationship.hasWhereExpression())
+      return false;
+    final Set<String> others = new HashSet<>(namesOfThePatterns);
+    others.remove(relationship.getVariable());
+    // A hop of variable length tests it at every step of the walk, when only the end the walk started from is bound: either of them
+    if (!relationship.isVariableLength()) {
+      others.remove(left.getVariable());
+      others.remove(right.getVariable());
+    }
+    return CypherReferencedVariables.freeOf(relationship.getWhereExpression()).referencesAny(others);
+  }
+
+  /**
+   * {@code -[r:R*1..3 WHERE f]-} as the group it is the short form of, {@code (()-[r:R]-() WHERE f){1,3}}: its walk tests a condition as
+   * soon as what it reads is bound, and leaves the one that reads a name bound later to the finished row (#15593).
+   */
+  private static QuantifiedPathPattern asGroup(final RelationshipPattern written) {
+    final NodePattern any = new NodePattern(null, null, null);
+    return new QuantifiedPathPattern(new PathPattern(any, new RelationshipPattern(written.getVariable(), written.getTypes(),
+        written.getDirection(), written.getProperties(), written.getPropertiesParameterName(), null, null), any),
+        written.getWhereExpression(), written.getEffectiveMinHops(), written.getMaxHops());
+  }
+
+  private static RelationshipPattern withoutFilter(final RelationshipPattern written) {
+    // The entries of a map given as a parameter read no name: they are never what makes the filter wait, and the hop keeps them
+    return new RelationshipPattern(written.getVariable(), written.getTypes(), written.getDirection(), null,
+        written.getPropertiesParameterName(), written.getMinHops(), written.getMaxHops());
+  }
+
+  /**
+   * The property map and the {@code WHERE} of a relationship as a predicate on the row that holds it as {@code variable}. A list of
+   * relationships the rows hold before the patterns is asked for each of its elements.
+   */
+  private static BooleanExpression filterOf(final RelationshipPattern written, final String variable) {
+    BooleanExpression filter = null;
+    for (final String property : new TreeSet<>(written.getProperties().keySet()))
+      filter = and(filter, new ComparisonExpression(new PropertyAccessExpression(variable, property), ComparisonExpression.Operator.EQUALS,
+          toExpression(written.getProperties().get(property))));
+    if (written.hasWhereExpression())
+      filter = and(filter, written.getWhereExpression());
+    return written.isVariableLength() ? new BooleanCoercionExpression(
+        new ListPredicateExpression(ListPredicateExpression.PredicateType.ALL, variable, new VariableExpression(variable),
+            new BooleanWrapperExpression(filter), "all(" + variable + " IN " + variable + " WHERE " + filter.getText() + ")")) : filter;
+  }
+
+  private static BooleanExpression and(final BooleanExpression left, final BooleanExpression right) {
+    return left == null ? right : new LogicalExpression(LogicalExpression.Operator.AND, left, right);
+  }
+
+  /** The names of the quantified group {@code group} that one written after it in its clause binds as well. */
+  private Set<String> namesBoundAgainAfter(final RelationshipPattern group, final int clauseIndex) {
+    Set<String> names = null;
+    boolean after = false;
+    for (final PathPattern path : matchClauses.get(clauseIndex).getPathPatterns())
+      for (final RelationshipPattern other : path.getRelationships())
+        if (other == group) // NOPMD: by identity, two groups may be written alike
+          after = true;
+        else if (after && other instanceof QuantifiedPathPattern)
+          for (final String name : other.getBoundNames())
+            if (group.getBoundNames().contains(name)) {
+              if (names == null)
+                names = new HashSet<>();
+              names.add(name);
+            }
+    return names != null ? names : Set.of();
   }
 
   /** Every type a relationship of the group can have, none when one of its hops takes any. */
@@ -503,8 +620,10 @@ public class LogicalPlan {
 
     // MATCH-level WHERE clauses
     if (matchClauses != null) {
-      for (final MatchClause matchClause : matchClauses) {
-        final WhereClause matchWhere = matchClause.getWhereClause();
+      for (int i = 0; i < matchClauses.size(); i++) {
+        for (final BooleanExpression filter : relationshipFilters.getOrDefault(i, List.of()))
+          whereFilters.add(new WhereClause(filter));
+        final WhereClause matchWhere = matchClauses.get(i).getWhereClause();
         if (matchWhere != null) {
           whereFilters.add(matchWhere);
         }
@@ -641,6 +760,19 @@ public class LogicalPlan {
    */
   public List<LogicalRelationship> getRelationships() {
     return relationships;
+  }
+
+  /** Whether a filter of the plan reads the relationship, which the statement shows as its own inline filter: the hop must bind it. */
+  public boolean isReadByAFilter(final LogicalRelationship relationship) {
+    return readByAFilter.contains(relationship);
+  }
+
+  /**
+   * The variable-length hop the group {@code relationship} was written as (#15593), or null when it was written as a group. Where the
+   * rows bind all that its filter reads, the plain walk tests it on every relationship.
+   */
+  public LogicalRelationship getWalkAsWritten(final LogicalRelationship relationship) {
+    return walksAsWritten.get(relationship);
   }
 
   /** The shortest paths of the pattern, in the order they are written: {@link #getRelationships()} leaves them out. */

@@ -28,28 +28,6 @@ public enum LegacyRoute {
   /** One of several MATCH clauses has no path pattern. */
   MATCH_WITHOUT_PATTERN,
   /**
-   * Patterns of several hops of one clause share no node, and the run of MATCH clauses goes on after it: {@code MATCH (a)-->(b),
-   * (c)-->(d) MATCH (b)-->(e)}. A run ends before a clause whose patterns share none with the clauses before it (#15593).
-   */
-  DISCONNECTED_MULTI_HOP,
-  /** The WHERE of a MATCH clause reads a name only a later MATCH clause binds (#14180). */
-  NAME_BOUND_BY_LATER_CLAUSE,
-  /** Disconnected patterns of one clause with an inline relationship predicate. */
-  DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE,
-  /**
-   * A name of a quantified group names something else of the run too, or a column of its input rows: {@code MATCH (a)((m)-[r]->(n))+(b)
-   * MATCH (b)((m)-[r]->(n))+(c)}. The second binds it anew, so a WHERE and a RETURN read the one of the clause before them, and a plan walks
-   * the groups in an order of its own (#15593).
-   */
-  GROUP_NAME_BOUND_TWICE,
-  /** The property map or the WHERE of a relationship reads a name another part of the pattern binds (#15593). */
-  RELATIONSHIP_FILTER_READS_THE_PATTERN,
-  /**
-   * A filter that reads a named path and a pattern that shares no node with it: {@code MATCH p = (a)-->(b), (d:B {id: length(p)})}. A
-   * plan reads the path above the product of the two, where the steps look the other nodes up for each path (#15593).
-   */
-  FILTER_JOINS_ON_A_PATH,
-  /**
    * A write after a clause that introduces or reshapes rows (WITH, UNWIND, LOAD CSV, ...). Planned by its runs of MATCH clauses, as
    * {@link #MATCH_AFTER_NON_MATCH} is (#15799).
    */
@@ -86,20 +64,10 @@ public enum LegacyRoute {
    */
   UNKNOWN_COLUMNS_OF_A_CALL,
   /**
-   * A run of MATCH clauses whose pattern names a path or a variable-length relationship an earlier clause bound (#15769), or a shortest
-   * path with the name of anything else, or its relationship.
-   */
-  RELATIONSHIP_BOUND_BEFORE,
-  /**
    * A run of MATCH clauses with a part of its pattern that holds no node of the input rows, bounded by a range or a
    * {@code STARTS WITH} whose value the input row gives, on a property an ordered index covers:
    * {@code UNWIND $rows AS lo MATCH (n:T) WHERE n.id > lo}. The steps read the range in the index for each input row (#15778). It
    * is the only route of a part that holds no node of the input rows: every other such part is joined onto them by the optimizer.
    */
-  RANGE_FROM_THE_INPUT_ROW,
-  /**
-   * A run of MATCH clauses that calls {@code linenumber()} or {@code file()} (#15593). They answer for the row of the LOAD CSV and name no
-   * variable of it, so a plan takes a filter with one for a filter that reads no row, and tests it where the row is not at hand.
-   */
-  LINE_OF_A_CSV
+  RANGE_FROM_THE_INPUT_ROW
 }

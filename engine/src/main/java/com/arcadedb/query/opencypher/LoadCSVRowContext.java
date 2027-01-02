@@ -76,13 +76,20 @@ public final class LoadCSVRowContext {
     return detector.found;
   }
 
+  /** The property of the row {@code node} answers, when it is a call of {@code file()} or {@code linenumber()} itself, or null. */
+  public static String propertyReadBy(final Expression node) {
+    if (!(node instanceof FunctionCallExpression call))
+      return null;
+    return "linenumber".equalsIgnoreCase(call.getFunctionName()) ? LINE_NUMBER :
+        "file".equalsIgnoreCase(call.getFunctionName()) ? FILE : null;
+  }
+
   private static final class Detector implements CypherExpressionWalker.Visitor {
     private boolean found;
 
     @Override
     public void visit(final Expression node) {
-      found |= node instanceof FunctionCallExpression call
-          && ("linenumber".equalsIgnoreCase(call.getFunctionName()) || "file".equalsIgnoreCase(call.getFunctionName()));
+      found |= propertyReadBy(node) != null;
     }
   }
 

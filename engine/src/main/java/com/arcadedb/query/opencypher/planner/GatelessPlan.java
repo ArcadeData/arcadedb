@@ -33,6 +33,6 @@ public enum GatelessPlan {
   SEEDED_UNION_BRANCH,
   /** The count push-down form of a statement. */
   FOLDED_COUNT,
-  /** A part of a count over disconnected patterns. */
+  /** A part of a count over disconnected patterns, unless a filter of a relationship in it reads another name of the pattern. */
   DISCONNECTED_COUNT_PART
 }

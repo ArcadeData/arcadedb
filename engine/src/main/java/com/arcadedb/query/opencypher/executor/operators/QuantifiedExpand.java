@@ -80,9 +80,11 @@ public class QuantifiedExpand extends AbstractPhysicalOperator {
     return names.end();
   }
 
-  /** The variables of the group, each of which binds a list. */
+  /** The variables of the group that bind a list on the row: all but those a group after it in its clause binds again. */
   public List<String> getGroupVariables() {
-    return group.getGroupVariables();
+    final List<String> variables = new ArrayList<>(group.getGroupVariables());
+    variables.retainAll(lists.names());
+    return variables;
   }
 
   /** Whether conditions of the group are left for the finished row. */

@@ -144,6 +144,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 /**
@@ -248,9 +249,12 @@ public class CypherExecutionPlan {
 
   /**
    * Whether this plan counts a part of a disconnected pattern, which runs with a seed row as a body does and is none: its statement is
-   * made again for each execution, so planning it would cost each of them and leave a plan in the cache nothing finds again.
+   * made again for each execution, so planning it would cost each of them and leave a plan in the cache nothing finds again. It is
+   * planned only when the steps could miss rows of it, see {@link #countPartIsPlanned}.
    */
   private boolean countPart;
+  /** Whether a filter of a relationship of the count part reads another name, which the steps may not have bound yet (#15593). */
+  private boolean countPartIsPlanned;
 
   /**
    * Sets who plans the subquery bodies of the statement, before the plan is run.
@@ -1058,7 +1062,7 @@ public class CypherExecutionPlan {
     if (clausesInOrder != null && !clausesInOrder.isEmpty())
       rootStep = stepBuilder.buildExecutionStepsWithOrder(context, clausesInOrder, seedStep, correlation, seedNames,
           seedGlobalToBody ? seedStep::currentSeed : null,
-          plans != null && !countPart ? () -> seededPlan(plans, seedNames, context) : null);
+          planOfMatches(plans, seedNames, context));
     else
       rootStep = seedStep; // Fallback: just return the seed
 
@@ -1074,6 +1078,17 @@ public class CypherExecutionPlan {
     }
 
     return rootStep.syncPull(context, batchSize);
+  }
+
+  /** Who makes the plans of the runs of MATCH clauses of a seeded run, null when they all stay on the steps. */
+  private Supplier<PhysicalPlan> planOfMatches(final SubqueryPlans plans, final Set<String> seedNames, final CommandContext context) {
+    if (countPart) {
+      final SubqueryBodyPlanner planner = plans != null ? plans.getBodyPlanner() : bodyPlanner;
+      return countPartIsPlanned ?
+          () -> planner.planCountPart(database, statement, parameters, !GraphViewPins.withholdsNodes(context)) :
+          null;
+    }
+    return plans != null ? () -> seededPlan(plans, seedNames, context) : null;
   }
 
   /**
@@ -1234,6 +1249,7 @@ public class CypherExecutionPlan {
     inheritCommandDeadline(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
     inheritGraphViewPins(context, outerContext);
+    SubqueryPlans.install(context, outerContext, statement, bodyPlanner);
 
     final AbstractExecutionStep countStep = tryCountPushDown(context, true, correlation);
     if (countStep == null) {
@@ -2584,7 +2600,10 @@ public class CypherExecutionPlan {
       final CypherExecutionPlan partPlan = new CypherExecutionPlan(database, part, parameters, configuration, null,
           expressionEvaluator);
       partPlan.countPart = true;
-      CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.DISCONNECTED_COUNT_PART, part);
+      partPlan.bodyPlanner = bodyPlanner;
+      partPlan.countPartIsPlanned = aRelationshipFilterReadsAnotherName(part);
+      if (!partPlan.countPartIsPlanned)
+        CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.DISCONNECTED_COUNT_PART, part);
       counted.add(new ProductCountStep.Part() {
         @Override
         public long count(final CommandContext ctx) {
@@ -2598,6 +2617,31 @@ public class CypherExecutionPlan {
       });
     }
     return new ProductCountStep(counted, alias, context);
+  }
+
+  /** Whether the property map or the WHERE of a relationship reads a name that is not its own, or names that cannot be listed. */
+  private static boolean aRelationshipFilterReadsAnotherName(final CypherStatement part) {
+    for (final MatchClause match : part.getMatchClauses())
+      for (final PathPattern path : match.getPathPatterns())
+        for (final RelationshipPattern relationship : path.getRelationships()) {
+          if (relationship.hasProperties())
+            for (final Object value : relationship.getProperties().values())
+              if (value instanceof Expression expression && readsAnotherName(CypherReferencedVariables.of(expression), relationship))
+                return true;
+          if (relationship.hasWhereExpression()
+              && readsAnotherName(CypherReferencedVariables.freeOf(relationship.getWhereExpression()), relationship))
+            return true;
+        }
+    return false;
+  }
+
+  private static boolean readsAnotherName(final CypherReferencedVariables reads, final RelationshipPattern relationship) {
+    if (!reads.isComplete())
+      return true;
+    for (final String name : reads.getNames())
+      if (!name.equals(relationship.getVariable()))
+        return true;
+    return false;
   }
 
   /** How {@link #countRows} would count this statement's rows, for EXPLAIN: the push-down it takes, or the pipeline. */

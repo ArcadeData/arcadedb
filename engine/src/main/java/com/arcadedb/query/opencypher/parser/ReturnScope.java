@@ -319,6 +319,15 @@ public final class ReturnScope {
   }
 
   /**
+   * Adds the names {@code entry} binds to {@code scope}, which a WITH without a star clears first.
+   *
+   * @return false when it binds names only the run knows
+   */
+  public static boolean bind(final ClauseEntry entry, final Set<String> scope) {
+    return bindClause(entry, scope, true) != ScopeWalk.UNKNOWN;
+  }
+
+  /**
    * Adds the names one clause binds to the scope. A switch expression with no default on purpose: a new
    * {@link ClauseEntry.ClauseType} does not compile until it says what it binds, so {@code RETURN *} cannot silently miss it.
    *

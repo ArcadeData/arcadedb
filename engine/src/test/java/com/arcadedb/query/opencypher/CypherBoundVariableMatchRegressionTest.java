@@ -239,11 +239,10 @@ class CypherBoundVariableMatchRegressionTest {
     // Regression: #9828
     @Test
     void costBasedPlanReversingTheConsumingPatternReadsTheListFromItsEnd() {
-      // The optimizer expands the second clause first, from (y:A), binding r; the first clause's pattern then runs
-      // reversed from the bound (c), so it must read r from its last relationship. a->d->c binds an OTHER list the
-      // :Y filter refuses, and the longer trails through the BACK edge are refused by the *2 bound.
+      // The second clause is planned from the rows of the first (#15593), which hold r and (c): its pattern runs reversed
+      // from the bound (c), so it must read r from its last relationship.
       final String query = "MATCH (a:A)-[r:Y*2]->(c:C) MATCH (y:A)-[r*]->(c) RETURN y.n AS f, c.n AS s";
-      assertThat(explain(query)).contains("Cost-Based").contains("VarLengthExpand(c)<-[r:Y*2..2]-(a");
+      assertThat(explain(query)).contains("Cost-Based").contains("VarLengthExpand(c)<-[r*1..]-(y");
       assertThat(pairs(query)).containsExactly("a->c");
     }
 
