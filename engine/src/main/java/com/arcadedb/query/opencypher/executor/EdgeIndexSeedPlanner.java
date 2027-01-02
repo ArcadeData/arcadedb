@@ -51,6 +51,7 @@ import com.arcadedb.schema.Schema;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -81,6 +82,9 @@ public final class EdgeIndexSeedPlanner {
   private static final double OPEN_RANGE_SELECTIVITY   = 0.3;
   /** The values a list parameter is taken to hold. */
   private static final long   WHOLE_LIST_KEYS          = 10L;
+  /** Which seek to prefer when nothing tells how many edges they find: one edge at most, the longest prefix, the narrower index. */
+  private static final Comparator<KeySeek> BY_SHAPE = Comparator.comparing((KeySeek candidate) -> !candidate.seek().exact())
+      .thenComparingInt(candidate -> -candidate.seek().propertyNames().length).thenComparingInt(KeySeek::keySize);
 
   /**
    * One bound the {@code WHERE} clause puts on a property of the relationship: a comparison, or a {@code STARTS WITH}, whose prefix
@@ -244,14 +248,17 @@ public final class EdgeIndexSeedPlanner {
         return;
       List<Expression> list = inExpr.getList();
       // A list literal (x IN [a, b, c]) is parsed as a single ListExpression element: unwrap it to its values.
-      if (list != null && list.size() == 1 && list.getFirst() instanceof ListExpression listExpr)
-        list = listExpr.getElements();
+      final boolean literal = list != null && list.size() == 1 && list.getFirst() instanceof ListExpression;
+      if (literal)
+        list = ((ListExpression) list.getFirst()).getElements();
       if (list == null || list.isEmpty())
         return;
       for (final Expression element : list)
         if (!RowIndependentValues.isRowIndependent(element))
           return;
-      addPredicate(predicates, prop.getPropertyName(), new InListValues(list));
+      addPredicate(predicates, prop.getPropertyName(), new InListValues(list, Collections.emptySet(),
+          // IN $ids is a list of a length the plan does not know, IN [$id] one value
+          literal || list.size() != 1 ? Collections.emptySet() : Collections.singleton(list.getFirst())));
       return;
     }
 
@@ -405,10 +412,6 @@ public final class EdgeIndexSeedPlanner {
           && Arrays.asList(seek.propertyNames()).containsAll(Arrays.asList(other.seek.propertyNames()));
     }
   }
-
-  /** Which seek to prefer when nothing tells how many edges they find: one edge at most, the longest prefix, the narrower index. */
-  private static final Comparator<KeySeek> BY_SHAPE = Comparator.comparing((KeySeek candidate) -> !candidate.seek().exact())
-      .thenComparingInt(candidate -> -candidate.seek().propertyNames().length).thenComparingInt(KeySeek::keySize);
 
   /**
    * The equality and {@code IN}-list seeks of the indexes of the type, the one estimated to find the fewest edges first (issue #16410);

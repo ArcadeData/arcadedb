@@ -353,6 +353,26 @@ class CypherEqualityBesideRangeTest extends TestHelper {
     assertThat(values(query, few)).containsExactlyInAnyOrder(300L, 301L);
   }
 
+  /** The plan does not know the length of a list parameter: it is not taken for the one value an equality has. */
+  @Test
+  void aListParameterIsNotPlannedAsOneValue() {
+    final EdgeType type = database.getSchema().createEdgeType("L");
+    for (final String property : List.of("i", "one", "five"))
+      type.createProperty(property, Type.INTEGER);
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "one");
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "five");
+    database.transaction(() -> {
+      final MutableVertex v = database.newVertex("N").set("i", -2).save();
+      for (int i = 0; i < 1_000; i++)
+        v.newEdge("L", v).set("i", i).set("one", i).set("five", i / 5).save();
+    });
+    final String query = "MATCH ()-[r:L]->() WHERE r.one IN %s AND r.five = 1 RETURN r.i AS v";
+    assertThat(explain(query.formatted("$ones"))).contains("[index: L[five] on five]");
+    assertThat(explain(query.formatted("[$ones]"))).contains("[index: L[one] on one]");
+    assertThat(values(query.formatted("$ones"), Map.of("ones", List.of(5, 6, 700)))).containsExactlyInAnyOrder(5L, 6L);
+    assertThat(values(query.formatted("[$ones]"), Map.of("ones", 7))).containsExactly(7L);
+  }
+
   @Test
   void aRelationshipKeyOfMoreColumnsIsPreferredWhenItFindsNoMore() {
     createTypeOfTwoKeys(0);
