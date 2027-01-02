@@ -75,7 +75,7 @@ function renderedTable(records) {
   };
   $.fn = { dataTable: { isDataTable: () => false } };
 
-  const sandbox = { $: $, globalResultset: { records: records }, globalStorageLoad: (key, fallback) => fallback, studioAction: () => "" };
+  const sandbox = { $: $, globalResultset: { records: records }, globalStorageLoad: (key, fallback) => fallback, studioAction: () => "", splitViewTableRendered() {} };
   // everything renderTable() calls that is defined in the table and utility sources, taken as they are
   const code = [
     utilsSrc.includes("function escapeHtml(") ? extractFn(utilsSrc, "escapeHtml") : "",

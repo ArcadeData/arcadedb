@@ -21,6 +21,7 @@ function applyTheme(pref) {
   globalStorageSave('studio-theme', pref);
   renderStudioTheme(pref);
   updateThemeButtons(pref);
+  if (typeof graphRefreshTheme === 'function') graphRefreshTheme(); // a graph on screen repaints its labels for the new theme
 }
 
 function updateThemeButtons(pref) {

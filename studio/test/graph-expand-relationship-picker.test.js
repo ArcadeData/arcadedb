@@ -186,7 +186,7 @@ test("two failed count requests do not open a picker claiming the node has no co
 
   // One direction failing must still open the picker: the other's answer is usable on its own.
   const guard = prompt.slice(prompt.indexOf("if (failed.out && failed.in) return;"));
-  assert.match(guard, /showExpandNodeModal\(safeRid, counts\.out, counts\.in\);/);
+  assert.match(guard, /showExpandNodeModal\(safeRid, counts\.out, counts\.in, canvas\);/);
 });
 
 test("the count query asks for the serializer whose shape is the counts", () => {

@@ -79,7 +79,7 @@ function jqueryStub(state) {
  * The engine runs in this realm (not a vm context) on purpose: Cytoscape recognises a plain object by its
  * constructor, and an object made in another realm is not one, so the positions would silently be dropped.
  */
-function buildPage(elements, settings, stored) {
+function buildPage(elements, settings, stored, styled) {
   const state = { buttonActive: null, buttonPressed: null, checkboxChecked: null, saved: null, stored: stored };
 
   const globals = Object.assign(
@@ -106,14 +106,21 @@ function buildPage(elements, settings, stored) {
       " physicsScheduleSync, physicsAttach, physicsSetEnabled, physicsUpdateControls, physicsReheat," +
       " physicsSettings, physicsLoadSettings, physicsRepulsionSetting, physicsGravitySetting, togglePhysics," +
       " physicsEdgeLengthSetting, physicsPaddingSetting, physicsUnpinAll," +
-      " physicsLinks, get globalPhysics() { return globalPhysics; } }; }"
+      " physicsLinks, physicsLinkDistance, physicsNodeCharge, physicsFit, physicsReleaseViewport, get globalPhysics() { return globalPhysics; } }; }"
   );
 
   const engine = factory(globals);
   globals.globalCy = cytoscape({
     headless: true,
+    // a styled graph is drawn with labels, as the page renders it; it keeps a render loop alive until destroyed
+    styleEnabled: styled === true,
     elements: elements,
-    style: [{ selector: "node", style: { width: 10, height: 10 } }],
+    style: [
+      { selector: "node", style: { width: "data(size)", height: "data(size)" } },
+      // what the graph widget writes: an em label size, and a vertex type with a size of its own
+      { selector: "node.Sized", style: { width: 500, height: 500 } },
+      { selector: "edge[label]", style: { label: "data(label)", "font-size": "0.7em", "text-outline-width": 8 } },
+    ],
   });
 
   // The page the test drives: the engine's functions, and the globals it reads.
@@ -146,16 +153,17 @@ function positions(sandbox) {
   return out;
 }
 
-/** d3 keeps the charge strength as a function (it can be a different one per node), so the number is read through it. */
+/** The charge is a function of the node (a big node repels harder), so the base strength is read on a reference-size node. */
 function chargeStrength(sandbox) {
   const strength = sandbox.globalPhysics.sim.force("charge").strength();
-  return typeof strength === "function" ? strength() : strength;
+  return typeof strength === "function" ? strength({ r: constants.PHYSICS_REFERENCE_RADIUS }) : strength;
 }
 
-/** d3 keeps the link distance as a function too (it can be a different one per link), so the number is read through it. */
+/** The link distance is a function of the link (it grows with the two radii), so it is read on two reference-size nodes. */
 function linkDistance(sandbox) {
   const distance = sandbox.globalPhysics.sim.force("link").distance();
-  return typeof distance === "function" ? distance() : distance;
+  const node = { r: constants.PHYSICS_REFERENCE_RADIUS };
+  return typeof distance === "function" ? distance({ source: node, target: node, labelGap: 0 }) : distance;
 }
 
 test("the simulation starts on the nodes of the graph and moves them", () => {
@@ -443,6 +451,59 @@ test("the edge length slider reaches the running simulation", () => {
   assert.equal(linkDistance(sandbox), 300);
 });
 
+test("big nodes stay far enough apart to show the label of the edge between them", () => {
+  // A hub with big neighbours, the shape of the reported graph: the gravity and the springs pull them all inwards
+  // The hub's type sets its own size in the graph settings, so it is drawn far bigger than data(size) says
+  const elements = [{ data: { id: "hub", size: 40 }, classes: "Sized" }];
+  for (let i = 0; i < 6; i++) {
+    elements.push({ data: { id: "n" + i, size: 300 } });
+    elements.push({ data: { id: "e" + i, source: "hub", target: "n" + i, label: "applies_to" } });
+  }
+  const { sandbox } = buildPage(elements, {}, null, true);
+
+  try {
+    sandbox.physicsStart();
+    settle(sandbox, 500);
+
+    const nodes = sandbox.globalPhysics.byId;
+    assert.equal(nodes.hub.r, 250, "the hub is as big as it is drawn, not as data(size) says");
+    const labelGap = sandbox.globalPhysics.sim.force("link").links()[0].labelGap;
+    // 0.7em of a 16px font: the ten characters of the label alone take more than 10 * 11.2 * 0.5 pixels
+    assert.ok(labelGap > 10 * 11.2 * 0.5 + 2 * 8, "the label needs room: " + labelGap);
+    for (let i = 0; i < 6; i++) {
+      const hub = nodes.hub;
+      const leaf = nodes["n" + i];
+      const borderGap = Math.hypot(hub.x - leaf.x, hub.y - leaf.y) - hub.r - leaf.r;
+      assert.ok(borderGap >= labelGap - 1, "the borders of hub and n" + i + " ended " + borderGap + " apart, the label needs " + labelGap);
+    }
+  } finally {
+    sandbox.physicsStop();
+    sandbox.globalCy.destroy();
+  }
+});
+
+test("an edge label that does not wrap needs the room of all its text on one line", () => {
+  // Edges keep Cytoscape's text-wrap: none, so the canvas draws the newline as a space and both halves side by side
+  const { sandbox } = buildPage(
+    [
+      { data: { id: "a", size: 25 } },
+      { data: { id: "b", size: 25 } },
+      { data: { id: "ab", source: "a", target: "b", label: "relationship\nrelationship" } },
+      { data: { id: "ba", source: "b", target: "a", label: "relationship relationship" } },
+    ],
+    {},
+    null,
+    true
+  );
+
+  try {
+    const links = sandbox.physicsLinks(sandbox.globalCy.edges(), { a: {}, b: {} });
+    assert.equal(links[0].labelGap, links[1].labelGap, "the newline takes the room of the space it is drawn as");
+  } finally {
+    sandbox.globalCy.destroy();
+  }
+});
+
 test("the settings of the graph keep the physics ones", () => {
   const { sandbox } = buildPage([{ data: { id: "a", size: 25 } }], {
     physicsRepulsion: 11,
@@ -604,4 +665,136 @@ test("a layout that never announces its end still hands the nodes to the simulat
   // A TAB IN THE BACKGROUND NEVER FINISHES AN ANIMATION: THE FALLBACK TIMER HANDS THE NODES OVER
   await new Promise((resolve) => setTimeout(resolve, 1800));
   assert.ok(sandbox.globalPhysics != null, "the simulation took the nodes over");
+});
+
+/** Runs the simulation the way d3's timer does: a step, then the 'tick' handler. */
+function run(sandbox, ticks) {
+  for (let i = 0; i < ticks; i++) {
+    sandbox.globalPhysics.sim.tick();
+    sandbox.physicsTick();
+  }
+}
+
+test("a hub with big circles settles with its links at their length, not stretched by the collision force", () => {
+  // A hub of radius 120 and leaves of radius 60: the two radii alone are 180, more than the 150 ideal edge length.
+  // A spring that ignores the radii pulls each leaf in while the collision force pushes it out, and the link
+  // settles 1.37 times longer than the length the spring wants; with the radii in the length it settles at 1.1
+  const elements = [{ data: { id: "hub", size: 240 } }];
+  for (let i = 0; i < 8; i++) {
+    elements.push({ data: { id: "leaf" + i, size: 120 } });
+    elements.push({ data: { id: "e" + i, source: "hub", target: "leaf" + i } });
+  }
+  const { sandbox } = buildPage(elements);
+  sandbox.globalCy.nodes().forEach((n, i) => n.position({ x: Math.cos(i) * 40, y: Math.sin(i) * 40 }));
+
+  sandbox.physicsStart();
+  run(sandbox, 600);
+
+  const link = sandbox.globalPhysics.sim.force("link");
+  for (const l of link.links()) {
+    const strain = Math.hypot(l.source.x - l.target.x, l.source.y - l.target.y) / link.distance()(l);
+    assert.ok(strain <= 1.2, "a link settled " + strain.toFixed(2) + " times its length");
+  }
+});
+
+test("a big node repels harder than a small one, and none below the reference size repels less than the base", () => {
+  const parameters = { chargeStrength: -400 };
+  const ref = constants.PHYSICS_REFERENCE_RADIUS;
+  const { sandbox } = buildPage([{ data: { id: "a", size: 25 } }]);
+
+  assert.equal(sandbox.physicsNodeCharge(parameters, ref), -400, "the reference node keeps the base strength");
+  assert.equal(sandbox.physicsNodeCharge(parameters, ref / 4), -400, "a smaller node is not weaker than the base");
+  assert.equal(sandbox.physicsNodeCharge(parameters, ref * 4), -800, "four times the radius repels twice as hard");
+});
+
+test("a link is as long as the two radii plus the gap between surfaces the slider asks for", () => {
+  const { sandbox } = buildPage([{ data: { id: "a", size: 240 } }]);
+  const parameters = sandbox.physicsForceParameters({ graphSpacing: 50 });
+
+  // Radius 120 twice, and the 150 ideal edge length is the gap between two DEFAULT-size nodes: 150 - 2 * 12.5 of surface gap
+  assert.equal(sandbox.physicsLinkDistance(parameters, 120, 120), 240 + 125);
+  assert.equal(sandbox.physicsLinkDistance(parameters, 12.5, 12.5), 150, "two default-size nodes keep the documented length");
+  assert.equal(sandbox.physicsLinkDistance(parameters, 7.5, 7.5), 140, "smaller nodes keep the same gap between surfaces, so the centres come closer");
+});
+
+test("every level of the edge length slider above the floor lengthens a link", () => {
+  const { sandbox } = buildPage([{ data: { id: "a", size: 25 } }]);
+  const lengths = [];
+  for (let level = 1; level <= constants.PHYSICS_MAX_LEVEL; level++) {
+    const parameters = sandbox.physicsForceParameters({ graphSpacing: 50, physicsEdgeLength: level });
+    lengths.push(sandbox.physicsLinkDistance(parameters, 20, 20));
+  }
+  for (let i = 1; i < lengths.length; i++) assert.ok(lengths[i] >= lengths[i - 1], "level " + (i + 1) + " is not shorter than " + i);
+  // The surface gap is floored at twice the padding (25 at spacing 50), which levels 1 to 3 share
+  for (let level = 4; level <= constants.PHYSICS_MAX_LEVEL; level++)
+    assert.ok(lengths[level - 1] > lengths[level - 2], "level " + level + " is longer than " + (level - 1));
+});
+
+test("the viewport follows the settling graph until the user takes it with a drag on the background", () => {
+  const { sandbox } = buildPage([
+    { data: { id: "a", size: 25 } },
+    { data: { id: "b", size: 25 } },
+    { data: { id: "e", source: "a", target: "b" } },
+  ]);
+  let fits = 0;
+  sandbox.globalCy.fit = () => fits++;
+  sandbox.physicsAttach();
+  sandbox.physicsStart();
+
+  run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
+  assert.equal(fits, 3, "the viewport was refitted every " + constants.PHYSICS_FIT_EVERY_TICKS + " steps");
+
+  sandbox.globalCy.emit("tapstart"); // a tap that starts on the background: a pan
+  run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
+  sandbox.physicsFit();
+  assert.equal(fits, 3, "the pan ends the following, the final fit included");
+});
+
+test("a tap on a node, a plain click, or a fit by a layout or the fullscreen button is not the user taking the viewport", () => {
+  const { sandbox } = buildPage([{ data: { id: "a", size: 25 } }, { data: { id: "b", size: 25 } }]);
+  let fits = 0;
+  sandbox.globalCy.fit = () => {
+    fits++;
+    sandbox.globalCy.emit("zoom"); // a real fit announces its zoom and pan, whoever asks for it
+    sandbox.globalCy.emit("pan");
+  };
+  sandbox.physicsAttach();
+  sandbox.physicsStart();
+
+  sandbox.globalCy.nodes()[0].emit("tapstart"); // a press on a node
+  sandbox.globalCy.nodes()[0].emit("grab"); // a click: grabbed and freed without moving
+  sandbox.globalCy.nodes()[0].emit("free");
+  run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
+  assert.equal(fits, 3, "the following went on");
+});
+
+test("a node the user really drags ends the following", () => {
+  const { sandbox } = buildPage([{ data: { id: "a", size: 25 } }, { data: { id: "b", size: 25 } }]);
+  let fits = 0;
+  sandbox.globalCy.fit = () => fits++;
+  sandbox.physicsAttach();
+  sandbox.physicsStart();
+
+  sandbox.globalCy.nodes()[0].emit("drag");
+  run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
+  assert.equal(fits, 0);
+});
+
+test("the user's viewport survives the physics being switched off and on, and a new graph is followed again", () => {
+  const { sandbox } = buildPage([{ data: { id: "a", size: 25 } }, { data: { id: "b", size: 25 } }]);
+  let fits = 0;
+  sandbox.globalCy.fit = () => fits++;
+  sandbox.physicsAttach();
+  sandbox.physicsStart();
+  sandbox.physicsReleaseViewport();
+
+  sandbox.physicsSetEnabled(false);
+  sandbox.physicsSetEnabled(true);
+  run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
+  assert.equal(fits, 0, "the switch did not take the viewport back");
+
+  sandbox.physicsAttach(); // what a new query does to the graph that is on screen
+  sandbox.physicsStart();
+  run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
+  assert.equal(fits, 3, "a new graph is followed");
 });
