@@ -28,11 +28,13 @@ class AlterPropertyStatementTestParserTest extends AbstractParserTest {
   void plain() {
     checkRightSyntax("ALTER PROPERTY Foo.foo NAME Bar");
     checkRightSyntax("alter property Foo.foo NAME Bar");
-    checkRightSyntax("ALTER PROPERTY Foo.foo RENAME Bar");
-    checkRightSyntax("alter property Foo.foo rename `bar baz`");
+    checkRightSyntax("ALTER PROPERTY Foo.foo NAME Bar SYNC");
+    checkRightSyntax("alter property Foo.foo name `bar baz` sync");
 
-    final AlterPropertyStatement stmt = (AlterPropertyStatement) checkRightSyntax("ALTER PROPERTY Foo.foo RENAME Bar");
-    assertThat(stmt.toString()).isEqualTo("ALTER PROPERTY Foo.foo rename Bar");
+    final AlterPropertyStatement stmt = (AlterPropertyStatement) checkRightSyntax("ALTER PROPERTY Foo.foo NAME Bar SYNC");
+    assertThat(stmt.toString()).isEqualTo("ALTER PROPERTY Foo.foo name Bar SYNC");
     assertThat(stmt.copy()).isEqualTo(stmt);
+
+    checkWrongSyntax("ALTER PROPERTY Foo.foo RENAME Bar SYNC");
   }
 }

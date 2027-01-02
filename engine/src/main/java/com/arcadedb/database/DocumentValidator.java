@@ -248,12 +248,15 @@ public class DocumentValidator {
   private static final class ExistenceScope implements ExistenceDeferral {
     private final Thread          owner = Thread.currentThread();
     private final MutableDocument document;
+    // null defers every property
+    private final Set<String>     properties;
     private final ExistenceScope  enclosing;
     // Plain: only the owner thread reads and writes it, close() refuses any other thread before touching it
     private       boolean         closed;
 
-    private ExistenceScope(final MutableDocument document, final ExistenceScope enclosing) {
+    private ExistenceScope(final MutableDocument document, final Set<String> properties, final ExistenceScope enclosing) {
       this.document = document;
+      this.properties = properties;
       this.enclosing = enclosing;
     }
 
@@ -300,15 +303,24 @@ public class DocumentValidator {
    * The scope belongs to the thread that opened it: close it on that thread, in the same try-with-resources.
    */
   public static ExistenceDeferral deferExistenceChecks(final MutableDocument document) {
+    return openExistenceScope(document, null);
+  }
+
+  /** As {@link #deferExistenceChecks(MutableDocument)}, for the named properties only: every other one is still checked. */
+  public static ExistenceDeferral deferExistenceChecks(final MutableDocument document, final Set<String> properties) {
+    return openExistenceScope(document, Objects.requireNonNull(properties, "properties"));
+  }
+
+  private static ExistenceDeferral openExistenceScope(final MutableDocument document, final Set<String> properties) {
     Objects.requireNonNull(document, "document");
-    final ExistenceScope scope = new ExistenceScope(document, EXISTENCE_DEFERRALS.get());
+    final ExistenceScope scope = new ExistenceScope(document, properties, EXISTENCE_DEFERRALS.get());
     EXISTENCE_DEFERRALS.set(scope);
     return scope;
   }
 
-  private static boolean existenceCheckDeferred(final MutableDocument document) {
+  private static boolean existenceCheckDeferred(final MutableDocument document, final Property p) {
     for (ExistenceScope scope = EXISTENCE_DEFERRALS.get(); scope != null; scope = scope.enclosing)
-      if (!scope.closed && scope.covers(document))
+      if (!scope.closed && (scope.properties == null || scope.properties.contains(p.getName())) && scope.covers(document))
         return true;
     return false;
   }
@@ -507,7 +519,8 @@ public class DocumentValidator {
     validateStoredValue(document, p, constraints, document.get(p.getName()));
   }
 
-  public static void validateStoredValue(final Document document, final Property p, final StoredValueConstraints constraints,
+  /** As the check above, of a value the record does not hold under the name of {@code p} (yet). */
+  static void validateStoredValue(final Document document, final Property p, final StoredValueConstraints constraints,
       final Object stored) {
     if (stored == null)
       return;
@@ -1172,7 +1185,7 @@ public class DocumentValidator {
 
     final ExistenceConstraint unmetExistence = unmetExistenceConstraint(document, p);
     if (unmetExistence != null) {
-      if (existenceCheckDeferred(document) || DeferredExistenceChecks.defer(document))
+      if (existenceCheckDeferred(document, p) || DeferredExistenceChecks.defer(document))
         deferred = true;
       else if (unmetExistence == ExistenceConstraint.MANDATORY)
         throwValidationException(document.getType(), p, ValidationException.Kind.MANDATORY, "is mandatory, but not found on record: " + document);
@@ -1322,7 +1335,7 @@ public class DocumentValidator {
    * touch the property. Arrays are compared by content, and lists, maps and embedded documents element by element, so
    * an array nested inside them is compared the same way.
    */
-  static boolean sameReadonlyValue(final Object a, final Object b) {
+  public static boolean sameReadonlyValue(final Object a, final Object b) {
     if (a == b)
       return true;
     if (a == null || b == null)

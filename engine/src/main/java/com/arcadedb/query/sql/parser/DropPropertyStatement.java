@@ -55,6 +55,12 @@ public class DropPropertyStatement extends DDLStatement {
     return !sync;
   }
 
+  /** {@code SYNC} commits its rewrite in batches, so it cannot run in the transaction of a caller (issue #7648). */
+  @Override
+  public boolean managesItsOwnTransactions() {
+    return sync;
+  }
+
   @Override
   public ResultSet executeDDL(final CommandContext context) {
     // The schema permission is required for the whole statement, IF [NOT] EXISTS included

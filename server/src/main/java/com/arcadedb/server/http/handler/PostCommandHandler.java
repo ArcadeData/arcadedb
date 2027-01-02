@@ -107,10 +107,11 @@ public class PostCommandHandler extends AbstractQueryHandler {
       return false;
 
     // A repartition (REBUILD TYPE or ALTER TYPE ... WITH repartition) clears needsRepartition only outside a caller's
-    // transaction (#14703)
+    // transaction (#14703). ALTER PROPERTY ... NAME ... SYNC and DROP PROPERTY ... SYNC commit in batches (#7648)
     final int start = skipLeadingSpaceAndComments(command);
     if (!command.regionMatches(true, start, "import", 0, 6) && !command.regionMatches(true, start, "rebuild", 0, 7)
-        && !command.regionMatches(true, start, "alter", 0, 5))
+        && !command.regionMatches(true, start, "alter", 0, 5)
+        && !command.regionMatches(true, start, "drop", 0, 4))
       return false;
 
     try {

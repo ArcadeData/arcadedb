@@ -45,7 +45,7 @@ import java.util.Set;
 
 public class AlterPropertyStatement extends DDLStatement {
   /** The settings ALTER PROPERTY can change, in the order its documentation lists them. */
-  private static final List<String> SUPPORTED_SETTINGS = List.of("name", "rename", "readonly", "mandatory", "notnull", "hidden",
+  private static final List<String> SUPPORTED_SETTINGS = List.of("name", "readonly", "mandatory", "notnull", "hidden",
       "external", "compression", "max", "min", "default", "regexp");
 
   /**
@@ -60,17 +60,25 @@ public class AlterPropertyStatement extends DDLStatement {
   public Identifier customPropertyName;
   public Expression customPropertyValue;
   public Identifier settingName;
+  /** {@code NAME <name> SYNC}: the rename is applied to the stored records too (issue #7648). */
+  public boolean    sync = false;
 
   public AlterPropertyStatement() {
   }
 
   /**
-   * Batchable into a DDL script's bulk schema scope (issue #6990) when metadata-only. Eager {@code RENAME} rewrites
-   * existing data records (issue #7648) and opts out.
+   * Batchable into a DDL script's bulk schema scope (issue #6990) when metadata-only. {@code NAME ... SYNC} rewrites
+   * the stored records (issue #7648) and opts out.
    */
   @Override
   public boolean isBulkSchemaScopeSafe(final DatabaseInternal database) {
-    return settingName == null || !"rename".equalsIgnoreCase(settingName.getStringValue());
+    return !sync;
+  }
+
+  /** {@code NAME ... SYNC} commits its rewrite in batches, so it cannot run in the transaction of a caller (issue #7648). */
+  @Override
+  public boolean managesItsOwnTransactions() {
+    return sync;
   }
 
   @Override
@@ -82,6 +90,15 @@ public class AlterPropertyStatement extends DDLStatement {
 
     if (typez == null)
       throw new CommandExecutionException("Type name is null");
+
+    if (sync && typez.getPropertyIfExists(propertyName.getStringValue()) == null) {
+      // The schema swap of an earlier run was done and its cleanup was not: the same statement finishes it
+      final String newName = settingValue.getDefaultAlias().getStringValue();
+      final LocalDocumentType localType = db.getSchema().getEmbedded().getType(typez.getName());
+      final LocalDocumentType.EagerRenameResult resumed = localType.resumePropertyRename(db, propertyName.getStringValue(), newName);
+      if (resumed.recordsUpdated() > 0)
+        return renameResult(context, propertyName.getStringValue(), newName, resumed);
+    }
 
     final Property property = typez.getProperty(propertyName.getStringValue());
     if (property == null)
@@ -113,19 +130,19 @@ public class AlterPropertyStatement extends DDLStatement {
       // expression, so it is taken literally rather than resolved as a variable reference, and any backtick
       // quoting is unescaped instead of being stored as part of the property name.
       final Object finalValue = settingValue == null ? valueOfMissingValue(setting)
-          : ("name".equalsIgnoreCase(setting) || "rename".equalsIgnoreCase(setting)) ? settingValue.getDefaultAlias().getStringValue()
+          : "name".equalsIgnoreCase(setting) ? settingValue.getDefaultAlias().getStringValue()
           : "default".equalsIgnoreCase(setting) ? settingValue.toString() : PropertyAttributeValues.evaluate(setting, settingValue, context);
 
       final Object oldValue;
 
       if ("name".equalsIgnoreCase(setting)) {
         oldValue = property.getName();
+        if (sync) {
+          final LocalDocumentType localType = db.getSchema().getEmbedded().getType(typez.getName());
+          return renameResult(context, property.getName(), String.valueOf(finalValue),
+              localType.renamePropertyEager(db, propertyName.getStringValue(), String.valueOf(finalValue)));
+        }
         typez.renameProperty(propertyName.getStringValue(), String.valueOf(finalValue));
-      } else if ("rename".equalsIgnoreCase(setting)) {
-        oldValue = property.getName();
-        final LocalDocumentType localType = db.getSchema().getEmbedded().getType(typez.getName());
-        final long recordsUpdated = localType.renamePropertyEager(db, propertyName.getStringValue(), String.valueOf(finalValue));
-        result.setProperty("recordsUpdated", recordsUpdated);
       } else if ("readonly".equalsIgnoreCase(setting)) {
         oldValue = property.isReadonly();
         property.setReadonly(PropertyAttributeValues.asBoolean(setting, finalValue));
@@ -187,6 +204,23 @@ public class AlterPropertyStatement extends DDLStatement {
       // neither a custom attribute nor a setting: the statement says nothing to alter (the property was found above)
       throw new CommandExecutionException("ALTER PROPERTY " + typez.getName() + "." + property.getName() + " names neither a setting nor a custom attribute to alter");
 
+    final InternalResultSet rs = new InternalResultSet();
+    rs.add(result);
+    return rs;
+  }
+
+  private ResultSet renameResult(final CommandContext context, final String oldName, final String newName,
+      final LocalDocumentType.EagerRenameResult renamed) {
+    final ResultInternal result = new ResultInternal(context.getDatabase());
+    result.setProperty("type", typeName.getStringValue());
+    result.setProperty("property", propertyName.getStringValue());
+    result.setProperty("operation", "alter property");
+    result.setProperty("attribute", "name");
+    result.setProperty("oldValue", oldName);
+    result.setProperty("newValue", newName);
+    result.setProperty("recordsUpdated", renamed.recordsUpdated());
+    // records written by others during the cleanup, whose two values differ: both are kept
+    result.setProperty("recordsInConflict", renamed.recordsInConflict());
     final InternalResultSet rs = new InternalResultSet();
     rs.add(result);
     return rs;
@@ -301,6 +335,8 @@ public class AlterPropertyStatement extends DDLStatement {
         builder.append(" ");
         settingValue.toString(params, builder);
       }
+      if (sync)
+        builder.append(" SYNC");
     }
   }
 
@@ -313,12 +349,13 @@ public class AlterPropertyStatement extends DDLStatement {
     result.customPropertyValue = customPropertyValue == null ? null : customPropertyValue.copy();
     result.settingName = settingName == null ? null : settingName.copy();
     result.settingValue = settingValue == null ? null : settingValue.copy();
+    result.sync = sync;
     return result;
   }
 
   @Override
   protected Object[] getIdentityElements() {
-    return new Object[] { typeName, propertyName, customPropertyName, customPropertyValue, settingName, settingValue };
+    return new Object[] { typeName, propertyName, customPropertyName, customPropertyValue, settingName, settingValue, sync };
   }
 }
 /* JavaCC - OriginalChecksum=2421f6ad3b5f1f8e18149650ff80f1e7 (do not edit this line) */

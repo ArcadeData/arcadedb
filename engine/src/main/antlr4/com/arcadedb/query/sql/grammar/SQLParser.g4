@@ -745,8 +745,7 @@ alterPropertyBody
     ;
 
 alterPropertyItem
-    : NAME identifier
-    | RENAME identifier
+    : NAME identifier SYNC?
     | TYPE propertyType
     | CUSTOM identifier EQ expression
     | identifier expression?  // Property attributes (MANDATORY, READONLY, REGEXP, etc.)
@@ -1956,7 +1955,6 @@ identifier
     | RECORDS
     | DEEP
     | FORCE
-    | RENAME
     | SYNC
     | OPTIMIZE
     | INVERSE

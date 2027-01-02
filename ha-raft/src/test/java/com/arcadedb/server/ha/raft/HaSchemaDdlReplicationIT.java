@@ -22,7 +22,9 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.database.Record;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.index.Index;
@@ -56,6 +58,7 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -187,6 +190,49 @@ class HaSchemaDdlReplicationIT extends SharedClusterRaftHATest {
       assertThat(x.getBoolean("mandatory", false)).isTrue();
       assertThat(x.getBoolean("readonly", false)).isTrue();
     });
+  }
+
+  /** Issue #7648: the records rewritten by the SYNC forms reach every node with the schema change, run on a follower too. */
+  @Test
+  void syncPropertyChangesRewriteTheRecordsOfEveryNode() throws Exception {
+    final Database leader = leader();
+    final int followerIndex = (findLeaderIndex() + 1) % getServerCount();
+    final String e = uniqueName("E");
+    leader.command("sql", "CREATE DOCUMENT TYPE " + e);
+    leader.command("sql", "CREATE PROPERTY " + e + ".a STRING (MANDATORY true)");
+    leader.transaction(() -> {
+      for (int i = 0; i < RECORDS; i++)
+        leader.newDocument(e).set("a", "v" + i).save();
+    });
+    assertClusterConsistency();
+
+    leader.command("sql", "ALTER PROPERTY " + e + ".a NAME b SYNC");
+    assertRecordsOnEveryNode(e, "b", "a");
+
+    assertThat(executeCommand(followerIndex, "sql", "ALTER PROPERTY " + e + ".b NAME c SYNC")).isNotNull();
+    assertRecordsOnEveryNode(e, "c", "b");
+
+    assertThat(executeCommand(followerIndex, "sql", "DROP PROPERTY " + e + ".c SYNC")).isNotNull();
+    assertRecordsOnEveryNode(e, null, "c");
+  }
+
+  private void assertRecordsOnEveryNode(final String typeName, final String present, final String absent) {
+    assertClusterConsistency();
+    for (int i = 0; i < getServerCount(); i++) {
+      final Database database = getServerDatabase(i, getDatabaseName());
+      final DocumentType type = database.getSchema().getType(typeName);
+      assertThat(type.existsProperty(absent)).as("server %d", i).isFalse();
+      if (present != null)
+        assertThat(type.getProperty(present).isMandatory()).as("server %d", i).isTrue();
+      int records = 0;
+      for (final Iterator<Record> it = database.iterateType(typeName, false); it.hasNext(); records++) {
+        final Document document = (Document) it.next();
+        assertThat(document.has(absent)).as("server %d", i).isFalse();
+        if (present != null)
+          assertThat(document.getString(present)).as("server %d", i).startsWith("v");
+      }
+      assertThat(records).as("server %d", i).isEqualTo(RECORDS);
+    }
   }
 
   /** Issue #9747, from {@code Issue9747BareSchemaSaveReplicationIT}. */

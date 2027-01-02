@@ -24,6 +24,7 @@ import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.TimeSeriesColumnConstraints;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
@@ -149,10 +150,10 @@ public final class ExistingRecordsCheck {
   }
 
   /**
-   * Pre-flight validation for eager {@code ALTER PROPERTY <type>.<old> RENAME <new>} (issue #7648). Checks:
+   * Pre-flight validation for eager {@code ALTER PROPERTY <type>.<old> NAME <new> SYNC} (issue #7648). Checks:
    * <ol>
-   *   <li>For every type in {@code rewriteTypes}: removing {@code oldName} does not violate any retained MANDATORY
-   *       declaration of {@code oldName} (including via diamond inheritance), and every record's effective post-rewrite
+   *   <li>For every type in {@code rewriteTypes}: no other declaration of {@code oldName} keeps governing its records
+   *       (a super type's, or one inherited through a diamond), and every record's effective post-rewrite
    *       value for {@code newName} satisfies every destination declaration governing {@code newName} on that type
    *       (both {@code renamed} when not shadowed and any pre-existing declaration on that subtype).</li>
    *   <li>For every excluded subtype in {@code excludedTypes} (which declared its own {@code oldName} and therefore
@@ -170,8 +171,9 @@ public final class ExistingRecordsCheck {
     final DocumentValidator.StoredValueConstraints renamedConstraints = DocumentValidator.StoredValueConstraints.of(db, renamed);
     final boolean renamedCheckable = renamed.isMandatory() || renamed.isNotNull() || renamedConstraints.canBeViolatedOn(renamed);
 
+    requireNoOtherDeclaration(ownerType, rewriteTypes, oldName, refused);
+
     for (final DocumentType targetType : rewriteTypes) {
-      final DocumentType mandatoryOldOwner = findRetainedMandatoryOwner(targetType, ownerType, oldName);
       final List<Property> destProps = new ArrayList<>();
       final List<DocumentValidator.StoredValueConstraints> destConstraints = new ArrayList<>();
 
@@ -189,19 +191,13 @@ public final class ExistingRecordsCheck {
         destConstraints.add(renamedConstraints);
       }
 
-      if (mandatoryOldOwner == null && destProps.isEmpty())
+      if (destProps.isEmpty())
         continue;
 
       for (final Bucket bucket : targetType.getBuckets(false)) {
         final Iterator<Record> records = db.iterateBucket(bucket.getName());
         while (records.hasNext()) {
           if (!(records.next() instanceof Document document))
-            continue;
-          if (mandatoryOldOwner != null)
-            throw new ValidationException(ValidationException.Kind.MANDATORY,
-                refusal(refused, document, "removing '" + oldName + "' would violate mandatory supertype property '"
-                    + mandatoryOldOwner.getName() + "." + oldName + "'", remedy));
-          if (destProps.isEmpty())
             continue;
           final boolean hasOld = document.has(oldName);
           final boolean effectiveHas = hasOld || document.has(newName);
@@ -253,37 +249,37 @@ public final class ExistingRecordsCheck {
   }
 
   /**
-   * Pre-flight validation for eager {@code DROP PROPERTY <type>.<prop> SYNC} (issue #7648). Refuses before mutating
-   * records or schema if removing {@code propertyName} from existing records of any type in {@code rewriteTypes}
-   * would violate a retained MANDATORY declaration inherited from a supertype (including via diamond inheritance).
+   * Pre-flight validation for eager {@code DROP PROPERTY <type>.<prop> SYNC} (issue #7648): the values are removed only from types
+   * whose records no other declaration of {@code propertyName} governs.
    */
-  public static void requireEagerDrop(final Database db, final DocumentType ownerType,
-      final Collection<? extends DocumentType> rewriteTypes, final String propertyName) {
-    final String refused = "Cannot drop property '" + ownerType.getName() + "." + propertyName + "' with SYNC";
-    for (final DocumentType targetType : rewriteTypes) {
-      final DocumentType mandatoryOwner = findRetainedMandatoryOwner(targetType, ownerType, propertyName);
-      if (mandatoryOwner == null)
-        continue;
-      final String remedy = "Drop the mandatory constraint on '" + mandatoryOwner.getName() + "." + propertyName
-          + "' first, or use metadata-only DROP PROPERTY without SYNC";
-      for (final Bucket bucket : targetType.getBuckets(false)) {
-        final Iterator<Record> records = db.iterateBucket(bucket.getName());
-        while (records.hasNext()) {
-          if (!(records.next() instanceof Document document))
-            continue;
-          throw new ValidationException(ValidationException.Kind.MANDATORY,
-              refusal(refused, document, "removing '" + propertyName + "' would violate mandatory supertype property '"
-                  + mandatoryOwner.getName() + "." + propertyName + "'", remedy));
-        }
-      }
-    }
+  public static void requireEagerDrop(final DocumentType ownerType, final Collection<? extends DocumentType> rewriteTypes,
+      final String propertyName) {
+    requireNoOtherDeclaration(ownerType, rewriteTypes, propertyName,
+        "Cannot drop property '" + ownerType.getName() + "." + propertyName + "' with SYNC");
   }
 
   /**
-   * Finds any supertype of {@code start} (other than {@code excludedOwner}) whose unshadowed declaration of
-   * {@code propertyName} is MANDATORY. Handles both direct shadowing by {@code excludedOwner} and diamond inheritance.
+   * A record governed by two declarations of one name (the type redeclares a property of its super type, or inherits the name from two
+   * super types) holds one value for both: taking it away for one of them loses the value of the other.
    */
-  private static DocumentType findRetainedMandatoryOwner(final DocumentType start, final DocumentType excludedOwner,
+  private static void requireNoOtherDeclaration(final DocumentType ownerType, final Collection<? extends DocumentType> rewriteTypes,
+      final String propertyName, final String refused) {
+    for (final DocumentType type : rewriteTypes) {
+      final DocumentType other = findOtherDeclaringType(type, ownerType, propertyName);
+      if (other == null)
+        continue;
+      final boolean mandatory = other.getProperty(propertyName).isMandatory();
+      final String reason = refused + ": the records of '" + type.getName() + "' are governed by the " + (mandatory ? "mandatory " : "")
+          + "property '" + other.getName() + "." + propertyName + "' too, whose values these are. Use the statement without SYNC, which "
+          + "leaves the records as they are";
+      if (mandatory)
+        throw new ValidationException(ValidationException.Kind.MANDATORY, reason);
+      throw new SchemaException(reason);
+    }
+  }
+
+  /** The first type other than {@code excludedOwner}, from {@code start} up, whose own declaration of the name {@code start} sees. */
+  private static DocumentType findOtherDeclaringType(final DocumentType start, final DocumentType excludedOwner,
       final String propertyName) {
     final Set<DocumentType> visited = Collections.newSetFromMap(new IdentityHashMap<>());
     final ArrayDeque<DocumentType> stack = new ArrayDeque<>();
@@ -291,14 +287,8 @@ public final class ExistingRecordsCheck {
     visited.add(start);
     while (!stack.isEmpty()) {
       final DocumentType current = stack.pop();
-      if (current != excludedOwner) {
-        final Property own = current.getPropertyIfExists(propertyName);
-        if (own != null) {
-          if (own.isMandatory())
-            return current;
-          continue;
-        }
-      }
+      if (current != excludedOwner && current.getPropertyIfExists(propertyName) != null)
+        return current;
       for (final DocumentType superType : current.getSuperTypes())
         if (visited.add(superType))
           stack.push(superType);

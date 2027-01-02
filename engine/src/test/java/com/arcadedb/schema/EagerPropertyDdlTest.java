@@ -21,9 +21,12 @@ package com.arcadedb.schema;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.ValidationException;
@@ -35,8 +38,13 @@ import com.arcadedb.query.sql.parser.AlterPropertyStatement;
 import com.arcadedb.query.sql.parser.DropPropertyStatement;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -45,7 +53,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Tests for eager schema DDL variants (issue #7648):
  * <ul>
- *   <li>{@code ALTER PROPERTY <type>.<old> RENAME <new>} rewrites existing records (and inheriting subtypes)</li>
+ *   <li>{@code ALTER PROPERTY <type>.<old> NAME <new> SYNC} rewrites existing records (and inheriting subtypes)</li>
  *   <li>{@code DROP PROPERTY <type>.<prop> SYNC [FORCE]} removes the field from existing records (and inheriting subtypes)</li>
  * </ul>
  */
@@ -66,11 +74,11 @@ class EagerPropertyDdlTest extends TestHelper {
     assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY Account.id NAME uuid"))
         .isInstanceOf(ValidationException.class);
 
-    // Eager RENAME succeeds on MANDATORY+NOTNULL and rewrites every stored record.
-    final ResultSet rs = database.command("sql", "ALTER PROPERTY Account.id RENAME uuid");
+    // NAME ... SYNC succeeds on MANDATORY+NOTNULL and rewrites every stored record.
+    final ResultSet rs = database.command("sql", "ALTER PROPERTY Account.id NAME uuid SYNC");
     assertThat(rs.hasNext()).isTrue();
     final Result row = rs.next();
-    assertThat(row.<String>getProperty("attribute")).isEqualTo("rename");
+    assertThat(row.<String>getProperty("attribute")).isEqualTo("name");
     assertThat(row.<String>getProperty("oldValue")).isEqualTo("id");
     assertThat(row.<String>getProperty("newValue")).isEqualTo("uuid");
     assertThat(row.<Long>getProperty("recordsUpdated")).isEqualTo(2L);
@@ -107,7 +115,7 @@ class EagerPropertyDdlTest extends TestHelper {
       database.newVertex("OverrideNode").set("code", "O1").save();
     });
 
-    final ResultSet rs = database.command("sql", "ALTER PROPERTY BaseNode.code RENAME serial");
+    final ResultSet rs = database.command("sql", "ALTER PROPERTY BaseNode.code NAME serial SYNC");
     assertThat(rs.next().<Long>getProperty("recordsUpdated")).isEqualTo(2L);
 
     // BaseNode and inheriting ChildNode are rewritten; OverrideNode keeps its own independent `code` property.
@@ -135,7 +143,7 @@ class EagerPropertyDdlTest extends TestHelper {
     database.command("sql", "CREATE INDEX ON Item (code) UNIQUE");
     database.transaction(() -> database.newDocument("Item").set("code", "X").save());
 
-    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY Item.code RENAME sku"))
+    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY Item.code NAME sku SYNC"))
         .isInstanceOf(SchemaException.class)
         .hasMessageContaining("index");
     assertThat(database.getSchema().getType("Item").existsProperty("code")).isTrue();
@@ -144,7 +152,7 @@ class EagerPropertyDdlTest extends TestHelper {
     database.command("sql", "DROP INDEX `Item[code]`");
     database.transaction(() -> database.newDocument("Item").set("sku", 42).save());
 
-    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY Item.code RENAME sku"))
+    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY Item.code NAME sku SYNC"))
         .isInstanceOf(ValidationException.class);
     // Schema and existing records remain completely untouched on refusal.
     assertThat(database.getSchema().getType("Item").existsProperty("code")).isTrue();
@@ -160,7 +168,7 @@ class EagerPropertyDdlTest extends TestHelper {
 
     database.transaction(() -> database.newDocument("ChildIndexed").set("code", "C1").save());
 
-    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY ParentIndexed.code RENAME serial"))
+    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY ParentIndexed.code NAME serial SYNC"))
         .isInstanceOf(SchemaException.class)
         .hasMessageContaining("ChildIndexed[code]");
     assertThat(database.getSchema().getType("ParentIndexed").existsProperty("code")).isTrue();
@@ -178,7 +186,7 @@ class EagerPropertyDdlTest extends TestHelper {
 
     database.transaction(() -> database.newDocument("ChildDest").set("code", "ab").save());
 
-    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY ParentDest.code RENAME sku"))
+    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY ParentDest.code NAME sku SYNC"))
         .isInstanceOf(ValidationException.class);
     assertThat(database.getSchema().getType("ParentDest").existsProperty("code")).isTrue();
     database.iterateType("ChildDest", false).forEachRemaining(r -> {
@@ -199,7 +207,7 @@ class EagerPropertyDdlTest extends TestHelper {
       database.newDocument("OverrideMand").set("code", "O1").save();
     });
 
-    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY ParentMand.code RENAME serial"))
+    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY ParentMand.code NAME serial SYNC"))
         .isInstanceOf(ValidationException.class);
     assertThat(database.getSchema().getType("ParentMand").existsProperty("code")).isTrue();
     assertThat(database.getSchema().getType("ParentMand").existsProperty("serial")).isFalse();
@@ -317,7 +325,7 @@ class EagerPropertyDdlTest extends TestHelper {
         .hasMessageContaining("mandatory");
     assertThat(database.getSchema().getType("SubReq").existsProperty("tag")).isTrue();
 
-    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY SubReq.tag RENAME tag2"))
+    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY SubReq.tag NAME tag2 SYNC"))
         .isInstanceOf(ValidationException.class)
         .hasMessageContaining("mandatory");
     assertThat(database.getSchema().getType("SubReq").existsProperty("tag")).isTrue();
@@ -336,7 +344,7 @@ class EagerPropertyDdlTest extends TestHelper {
         .hasMessageContaining("BranchB.code");
     assertThat(database.getSchema().getType("BranchA").existsProperty("code")).isTrue();
 
-    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY BranchA.code RENAME code2"))
+    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY BranchA.code NAME code2 SYNC"))
         .isInstanceOf(ValidationException.class)
         .hasMessageContaining("BranchB.code");
     assertThat(database.getSchema().getType("BranchA").existsProperty("code")).isTrue();
@@ -350,7 +358,7 @@ class EagerPropertyDdlTest extends TestHelper {
 
     database.begin();
     try {
-      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY TxDoc.oldName RENAME newName"))
+      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY TxDoc.oldName NAME newName SYNC"))
           .isInstanceOf(CommandExecutionException.class)
           .hasMessageContaining("active transaction");
       assertThatThrownBy(() -> database.command("sql", "DROP PROPERTY TxDoc.oldName SYNC"))
@@ -377,7 +385,7 @@ class EagerPropertyDdlTest extends TestHelper {
 
     final LocalDocumentType failDoc = database.getSchema().getEmbedded().getType("FailDoc");
 
-    // 1) Inject failure mid-copy during RENAME (after batch 1 of size 2 commits, fail on 3rd record).
+    // 1) Inject failure mid-copy during NAME ... SYNC (after batch 1 of size 2 commits, fail on 3rd record).
     final AtomicInteger renameCalls = new AtomicInteger();
     final BeforeRecordUpdateListener failOnThird = (final Record record) -> {
       if (renameCalls.incrementAndGet() == 3)
@@ -400,7 +408,7 @@ class EagerPropertyDdlTest extends TestHelper {
         assertThat(((Document) r).has("oldKey")).isTrue());
 
     // Re-running the exact same SQL statement recovers cleanly and finishes the rename.
-    final ResultSet retryRename = database.command("sql", "ALTER PROPERTY FailDoc.oldKey RENAME newKey");
+    final ResultSet retryRename = database.command("sql", "ALTER PROPERTY FailDoc.oldKey NAME newKey SYNC");
     assertThat(retryRename.next().<Long>getProperty("recordsUpdated")).isEqualTo(6L);
     assertThat(failDoc.existsProperty("oldKey")).isFalse();
     assertThat(failDoc.existsProperty("newKey")).isTrue();
@@ -456,7 +464,7 @@ class EagerPropertyDdlTest extends TestHelper {
     final BeforeRecordUpdateListener vetoAll = (final Record record) -> false;
     database.getEvents().registerListener(vetoAll);
     try {
-      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY VetoDoc.prop RENAME prop2"))
+      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY VetoDoc.prop NAME prop2 SYNC"))
           .isInstanceOf(CommandExecutionException.class)
           .hasMessageContaining("vetoed");
       assertThat(database.getSchema().getType("VetoDoc").existsProperty("prop")).isTrue();
@@ -482,7 +490,7 @@ class EagerPropertyDdlTest extends TestHelper {
         database.newDocument("BulkDoc").set("oldVal", i).save();
     });
 
-    final ResultSet renameRs = database.command("sql", "ALTER PROPERTY BulkDoc.oldVal RENAME newVal");
+    final ResultSet renameRs = database.command("sql", "ALTER PROPERTY BulkDoc.oldVal NAME newVal SYNC");
     assertThat(renameRs.next().<Long>getProperty("recordsUpdated")).isEqualTo((long) total);
 
     final int[] renamedCount = { 0 };
@@ -512,7 +520,7 @@ class EagerPropertyDdlTest extends TestHelper {
     final DatabaseInternal dbInternal = (DatabaseInternal) database;
 
     final AlterPropertyStatement lazyName = (AlterPropertyStatement) parser.parse("ALTER PROPERTY ScriptDoc.a NAME b");
-    final AlterPropertyStatement eagerRename = (AlterPropertyStatement) parser.parse("ALTER PROPERTY ScriptDoc.a RENAME b");
+    final AlterPropertyStatement eagerRename = (AlterPropertyStatement) parser.parse("ALTER PROPERTY ScriptDoc.a NAME b SYNC");
     final DropPropertyStatement lazyDrop = (DropPropertyStatement) parser.parse("DROP PROPERTY ScriptDoc.b");
     final DropPropertyStatement eagerDrop = (DropPropertyStatement) parser.parse("DROP PROPERTY ScriptDoc.b SYNC");
 
@@ -527,7 +535,7 @@ class EagerPropertyDdlTest extends TestHelper {
         BEGIN;
         INSERT INTO ScriptDoc SET a = 'hello';
         COMMIT;
-        ALTER PROPERTY ScriptDoc.a RENAME b;
+        ALTER PROPERTY ScriptDoc.a NAME b SYNC;
         """);
 
     assertThat(database.getSchema().getType("ScriptDoc").existsProperty("a")).isFalse();
@@ -556,7 +564,7 @@ class EagerPropertyDdlTest extends TestHelper {
       a.newEdge("KNOWS", b, "weight", 7).save();
     });
 
-    final ResultSet renameRs = database.command("sql", "ALTER PROPERTY KNOWS.weight RENAME score");
+    final ResultSet renameRs = database.command("sql", "ALTER PROPERTY KNOWS.weight NAME score SYNC");
     assertThat(renameRs.next().<Long>getProperty("recordsUpdated")).isEqualTo(1L);
 
     database.iterateType("KNOWS", false).forEachRemaining(r -> {
@@ -572,5 +580,290 @@ class EagerPropertyDdlTest extends TestHelper {
       final Document edge = (Document) r;
       assertThat(edge.has("score")).isFalse();
     });
+  }
+
+  @Test
+  void syncIsOnlyAKeywordAfterTheName() {
+    final SQLAntlrParser parser = new SQLAntlrParser(database);
+
+    final AlterPropertyStatement toSync = (AlterPropertyStatement) parser.parse("ALTER PROPERTY T.a NAME sync");
+    assertThat(toSync.sync).isFalse();
+    assertThat(toSync.toString()).isEqualTo("ALTER PROPERTY T.a name sync");
+
+    final AlterPropertyStatement toSyncSync = (AlterPropertyStatement) parser.parse("ALTER PROPERTY T.a NAME sync SYNC");
+    assertThat(toSyncSync.sync).isTrue();
+    assertThat(toSyncSync.toString()).isEqualTo("ALTER PROPERTY T.a name sync SYNC");
+    assertThat(toSyncSync.copy()).isEqualTo(toSyncSync);
+    assertThat(toSyncSync).isNotEqualTo(toSync);
+
+    assertThat(toSync.managesItsOwnTransactions()).isFalse();
+    assertThat(toSyncSync.managesItsOwnTransactions()).isTrue();
+    assertThat(parser.parse("DROP PROPERTY T.a").managesItsOwnTransactions()).isFalse();
+    assertThat(parser.parse("DROP PROPERTY T.a SYNC").managesItsOwnTransactions()).isTrue();
+
+    database.command("sql", "CREATE DOCUMENT TYPE sync");
+    database.command("sql", "CREATE PROPERTY sync.rename STRING");
+    database.command("sql", "ALTER PROPERTY sync.rename NAME sync SYNC");
+    database.transaction(() -> database.command("sql", "INSERT INTO sync SET sync = 'v'"));
+    try (final ResultSet rs = database.query("sql", "SELECT sync AS rename, max(sync) AS sync FROM sync")) {
+      final Result row = rs.next();
+      assertThat(row.<String>getProperty("rename")).isEqualTo("v");
+      assertThat(row.<String>getProperty("sync")).isEqualTo("v");
+    }
+  }
+
+  @Test
+  void nameSyncIsRefusedTogetherWithOtherChanges() {
+    database.command("sql", "CREATE DOCUMENT TYPE Combined");
+    database.command("sql", "CREATE PROPERTY Combined.a STRING");
+    for (final String items : List.of("NAME b SYNC, MANDATORY true", "MANDATORY true, NAME b SYNC"))
+      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY Combined.a " + items))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("cannot be combined");
+    assertThat(database.getSchema().getType("Combined").getProperty("a").isMandatory()).isFalse();
+  }
+
+  @Test
+  void nameSyncRefusesARecordHoldingAnotherValueUnderTheNewName() {
+    database.command("sql", "CREATE DOCUMENT TYPE Taken");
+    database.command("sql", "CREATE PROPERTY Taken.a STRING");
+    database.transaction(() -> {
+      database.newDocument("Taken").set("a", "same").set("b", "same").save();
+      database.newDocument("Taken").set("a", "old").set("b", "other").save();
+    });
+
+    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY Taken.a NAME b SYNC"))
+        .isInstanceOf(SchemaException.class).hasMessageContaining("different value");
+    assertThat(database.getSchema().getType("Taken").existsProperty("a")).isTrue();
+
+    database.transaction(() -> database.command("sql", "UPDATE Taken REMOVE b WHERE b = 'other'"));
+    assertThat(database.command("sql", "ALTER PROPERTY Taken.a NAME b SYNC").next().<Long>getProperty("recordsUpdated")).isEqualTo(2L);
+    assertThat(values("Taken", "b")).containsExactlyInAnyOrder("same", "old");
+  }
+
+  @Test
+  void valueWrittenByAnotherClientBetweenTheCopyAndTheSwapIsKept() throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE Raced");
+    database.command("sql", "CREATE PROPERTY Raced.a STRING");
+    final RID[] rid = new RID[1];
+    database.transaction(() -> {
+      rid[0] = database.newDocument("Raced").set("a", "first").save().getIdentity();
+      database.newDocument("Raced").set("a", "second").save();
+    });
+
+    // While the second batch is copied, another thread updates the record of the first one, copied already
+    final AtomicInteger updates = new AtomicInteger();
+    final Thread main = Thread.currentThread();
+    final BeforeRecordUpdateListener writeBehind = record -> {
+      if (Thread.currentThread() == main && updates.incrementAndGet() == 2)
+        inAnotherThread(() -> database.transaction(() -> rid[0].asDocument().modify().set("a", "newer").save()));
+      return true;
+    };
+    final LocalDocumentType type = database.getSchema().getEmbedded().getType("Raced");
+    database.getEvents().registerListener(writeBehind);
+    try {
+      type.renamePropertyEager(database, "a", "b", 1);
+    } finally {
+      database.getEvents().unregisterListener(writeBehind);
+    }
+
+    assertThat(values("Raced", "b")).containsExactlyInAnyOrder("newer", "second");
+    assertThat(values("Raced", "a")).isEmpty();
+  }
+
+  @Test
+  void valuesWrittenDuringTheCleanupAreKept() throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE Cleaned");
+    database.command("sql", "CREATE PROPERTY Cleaned.a STRING");
+    final RID[] rids = new RID[3];
+    database.transaction(() -> {
+      for (int i = 0; i < 3; i++)
+        rids[i] = database.newDocument("Cleaned").set("a", "v" + i).save().getIdentity();
+    });
+
+    final LocalDocumentType type = database.getSchema().getEmbedded().getType("Cleaned");
+    final Thread main = Thread.currentThread();
+    final boolean[] written = new boolean[1];
+    final BeforeRecordUpdateListener writeBehind = record -> {
+      if (Thread.currentThread() == main && !written[0] && type.existsProperty("b")) {
+        written[0] = true;
+        inAnotherThread(() -> database.transaction(() -> {
+          // the new name is written by a client that knows it, the old one alone by a client that does not
+          rids[1].asDocument().modify().set("b", "changed").save();
+          database.newDocument("Cleaned").set("a", "late").save();
+        }));
+      }
+      return true;
+    };
+    database.getEvents().registerListener(writeBehind);
+    final LocalDocumentType.EagerRenameResult result;
+    try {
+      result = type.renamePropertyEager(database, "a", "b", 1);
+    } finally {
+      database.getEvents().unregisterListener(writeBehind);
+    }
+
+    assertThat(written[0]).isTrue();
+    assertThat(result.recordsInConflict()).isEqualTo(1L);
+    assertThat(values("Cleaned", "b")).contains("v0", "changed", "v2");
+    assertThat(values("Cleaned", "a")).contains("v1");
+    // the record written under the old name only is moved if the scan reaches it, and never emptied
+    final List<Object> all = values("Cleaned", "b");
+    all.addAll(values("Cleaned", "a"));
+    assertThat(all).contains("late");
+  }
+
+  @Test
+  void sameStatementFinishesACleanupThatFailed() {
+    database.command("sql", "CREATE DOCUMENT TYPE Resumed");
+    database.command("sql", "CREATE PROPERTY Resumed.a STRING (MANDATORY true)");
+    database.transaction(() -> {
+      for (int i = 0; i < 4; i++)
+        database.newDocument("Resumed").set("a", "v" + i).save();
+    });
+
+    final LocalDocumentType type = database.getSchema().getEmbedded().getType("Resumed");
+    final AtomicInteger cleaned = new AtomicInteger();
+    final BeforeRecordUpdateListener failInCleanup = record -> {
+      if (type.existsProperty("b") && cleaned.incrementAndGet() == 3)
+        throw new IllegalStateException("Simulated crash in the cleanup");
+      return true;
+    };
+    database.getEvents().registerListener(failInCleanup);
+    try {
+      assertThatThrownBy(() -> type.renamePropertyEager(database, "a", "b", 1)).isInstanceOf(IllegalStateException.class);
+    } finally {
+      database.getEvents().unregisterListener(failInCleanup);
+    }
+    assertThat(type.existsProperty("a")).isFalse();
+    assertThat(values("Resumed", "a")).hasSize(2);
+
+    final ResultSet rs = database.command("sql", "ALTER PROPERTY Resumed.a NAME b SYNC");
+    assertThat(rs.next().<Long>getProperty("recordsUpdated")).isEqualTo(2L);
+    assertThat(values("Resumed", "a")).isEmpty();
+    assertThat(values("Resumed", "b")).containsExactlyInAnyOrder("v0", "v1", "v2", "v3");
+
+    // nothing left to finish: the property is not found, as for any other name
+    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY Resumed.a NAME b SYNC")).isInstanceOf(SchemaException.class);
+  }
+
+  @Test
+  void optionalDeclarationOfAnotherTypeKeepsTheValues() {
+    database.command("sql", "CREATE DOCUMENT TYPE LeftSide");
+    database.command("sql", "CREATE PROPERTY LeftSide.p STRING");
+    database.command("sql", "CREATE DOCUMENT TYPE RightSide");
+    database.command("sql", "CREATE PROPERTY RightSide.p STRING");
+    database.command("sql", "CREATE DOCUMENT TYPE BothSides EXTENDS LeftSide, RightSide");
+    database.transaction(() -> database.newDocument("BothSides").set("p", "shared").save());
+
+    for (final String sql : List.of("DROP PROPERTY LeftSide.p SYNC", "ALTER PROPERTY LeftSide.p NAME q SYNC"))
+      assertThatThrownBy(() -> database.command("sql", sql)).isInstanceOf(SchemaException.class).hasMessageContaining("RightSide.p");
+    assertThat(database.getSchema().getType("LeftSide").existsProperty("p")).isTrue();
+    assertThat(values("BothSides", "p")).containsExactly("shared");
+  }
+
+  @Test
+  void listenerThatRestoresThePropertyIsReported() {
+    database.command("sql", "CREATE DOCUMENT TYPE Restored");
+    database.command("sql", "CREATE PROPERTY Restored.a STRING");
+    database.transaction(() -> database.newDocument("Restored").set("a", "v").save());
+
+    final BeforeRecordUpdateListener restore = record -> {
+      ((MutableDocument) record).set("a", "back");
+      return true;
+    };
+    database.getEvents().registerListener(restore);
+    try {
+      assertThatThrownBy(() -> database.command("sql", "DROP PROPERTY Restored.a SYNC")).isInstanceOf(CommandExecutionException.class)
+          .hasMessageContaining("listener");
+    } finally {
+      database.getEvents().unregisterListener(restore);
+    }
+    assertThat(database.getSchema().getType("Restored").existsProperty("a")).isTrue();
+    assertThat(values("Restored", "a")).containsExactly("v");
+  }
+
+  @Test
+  void dropSyncStillChecksTheOtherMandatoryProperties() {
+    database.command("sql", "CREATE DOCUMENT TYPE Scoped");
+    database.command("sql", "CREATE PROPERTY Scoped.gone STRING (MANDATORY true)");
+    database.command("sql", "CREATE PROPERTY Scoped.kept STRING (MANDATORY true)");
+    database.transaction(() -> database.newDocument("Scoped").set("gone", "g").set("kept", "k").save());
+
+    final BeforeRecordUpdateListener removeKept = record -> {
+      ((MutableDocument) record).remove("kept");
+      return true;
+    };
+    database.getEvents().registerListener(removeKept);
+    try {
+      assertThatThrownBy(() -> database.command("sql", "DROP PROPERTY Scoped.gone SYNC")).isInstanceOf(ValidationException.class)
+          .hasMessageContaining("kept");
+    } finally {
+      database.getEvents().unregisterListener(removeKept);
+    }
+    assertThat(values("Scoped", "gone")).containsExactly("g");
+  }
+
+  /** The values are read back with the type the property declares under one name and without it under the other. */
+  @Test
+  void nameSyncMovesValuesOfEveryKind() {
+    database.command("sql", "CREATE DOCUMENT TYPE Inner");
+    database.command("sql", "CREATE DOCUMENT TYPE Kinds");
+    final Map<String, Object> kinds = new LinkedHashMap<>();
+    kinds.put("DATE", LocalDate.of(2026, 12, 31));
+    kinds.put("DATETIME", LocalDateTime.of(2026, 12, 31, 10, 20, 30));
+    kinds.put("DATETIME_MICROS", LocalDateTime.of(2026, 12, 31, 10, 20, 30, 123_456_000));
+    kinds.put("DATETIME_NANOS", LocalDateTime.of(2026, 12, 31, 10, 20, 30, 123_456_789));
+    kinds.put("DECIMAL", new BigDecimal("12.3400"));
+    kinds.put("BINARY", new byte[] { 1, 2, 3 });
+    kinds.put("ARRAY_OF_FLOATS", new float[] { 1.5f, 2.5f });
+    kinds.put("LIST", List.of("a", 1));
+    kinds.put("MAP", Map.of("k", "v"));
+    kinds.put("SHORT", (short) 7);
+    kinds.forEach((kind, value) -> database.command("sql", "CREATE PROPERTY Kinds.old" + kind + " " + kind));
+    database.command("sql", "CREATE PROPERTY Kinds.oldEMBEDDED EMBEDDED");
+
+    database.transaction(() -> {
+      final MutableDocument doc = database.newDocument("Kinds");
+      kinds.forEach((kind, value) -> doc.set("old" + kind, value));
+      doc.newEmbeddedDocument("Inner", "oldEMBEDDED").set("x", 1);
+      doc.set("oldNULL", null);
+      doc.save();
+    });
+    final Map<String, Object> before = ((Document) database.iterateType("Kinds", false).next()).toMap(false);
+
+    for (final String kind : kinds.keySet())
+      assertThat(database.command("sql", "ALTER PROPERTY Kinds.old" + kind + " NAME new" + kind + " SYNC").next()
+          .<Long>getProperty("recordsUpdated")).as(kind).isEqualTo(1L);
+    database.command("sql", "ALTER PROPERTY Kinds.oldEMBEDDED NAME newEMBEDDED SYNC");
+
+    final Document after = (Document) database.iterateType("Kinds", false).next();
+    for (final String kind : kinds.keySet()) {
+      assertThat(after.has("old" + kind)).as(kind).isFalse();
+      assertThat(after.get("new" + kind)).as(kind).isEqualTo(before.get("old" + kind));
+    }
+    assertThat(after.getEmbedded("newEMBEDDED").getInteger("x")).isEqualTo(1);
+  }
+
+  private List<Object> values(final String typeName, final String property) {
+    final List<Object> values = new ArrayList<>();
+    database.iterateType(typeName, false).forEachRemaining(r -> {
+      if (((Document) r).has(property))
+        values.add(((Document) r).get(property));
+    });
+    return values;
+  }
+
+  private static void inAnotherThread(final Runnable task) {
+    final Throwable[] failure = new Throwable[1];
+    final Thread thread = new Thread(task);
+    thread.setUncaughtExceptionHandler((t, e) -> failure[0] = e);
+    thread.start();
+    try {
+      thread.join(30_000);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    assertThat(thread.isAlive()).isFalse();
+    assertThat(failure[0]).isNull();
   }
 }
