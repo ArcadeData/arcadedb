@@ -281,12 +281,11 @@ public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
                 + "truncated to it", metricName);
       }
 
-      final int valueRowIndex = findFieldRowIndex(columns, "value");
       final List<TimeSeries> metricSeries = new ArrayList<>(grouped.size());
       for (final List<Object[]> groupRows : grouped.values()) {
         // a series' samples are spread over every shard, and a remote-read series lists them in timestamp order
         groupRows.sort(Comparator.comparingLong(row -> (long) row[0]));
-        metricSeries.add(new TimeSeries(labelsOf(metricName, columns, groupRows.getFirst()), samplesOf(groupRows, valueRowIndex)));
+        metricSeries.add(new TimeSeries(labelsOf(metricName, columns, groupRows.getFirst()), samplesOf(groupRows, columns)));
       }
       // Ordered by each series' first sample, the order the merged ascending read this replaces gave them
       metricSeries.sort(Comparator.comparingLong(series -> series.getSamples().getFirst().timestampMs()));
@@ -372,38 +371,16 @@ public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
     return labels;
   }
 
-  private static List<Sample> samplesOf(final List<Object[]> rows, final int valueRowIndex) {
+  /** The value is the one {@code /query} answers for the same row: the first FIELD column, whatever its name. */
+  private static List<Sample> samplesOf(final List<Object[]> rows, final List<ColumnDefinition> columns) {
     final List<Sample> samples = new ArrayList<>(rows.size());
-    for (final Object[] row : rows) {
-      double value = 0;
-      if (valueRowIndex >= 0 && valueRowIndex < row.length && row[valueRowIndex] instanceof Number n)
-        value = n.doubleValue();
-      samples.add(new Sample(value, (long) row[0]));
-    }
+    for (final Object[] row : rows)
+      samples.add(new Sample(PromQLEvaluator.extractValue(row, columns), (long) row[0]));
     return samples;
   }
 
   /**
-   * The POSITION IN THE ROW of the named FIELD column, or -1 when the type declares none: the row the scan
-   * hands back is {@code { timestamp, non-TIMESTAMP columns in schema order... }}, so it is one past the
-   * column's ordinal among the non-timestamp columns and not its schema index (issue #7899). Read as a schema
-   * index, a type declaring its TIMESTAMP column anywhere but first reported the neighbouring column's content
-   * as the sample - and where that neighbour was the timestamp itself, a sample of about 1.7e12.
-   */
-  private static int findFieldRowIndex(final List<ColumnDefinition> columns, final String name) {
-    int nonTsIdx = 0;
-    for (final ColumnDefinition col : columns) {
-      if (col.getRole() == ColumnDefinition.ColumnRole.TIMESTAMP)
-        continue;
-      if (col.getRole() == ColumnDefinition.ColumnRole.FIELD && col.getName().equals(name))
-        return 1 + nonTsIdx;
-      nonTsIdx++;
-    }
-    return -1;
-  }
-
-  /**
-   * Groups rows by their TAG values, indexed the way {@link #findFieldRowIndex} explains.
+   * Groups rows by their TAG values, indexed the way {@link #labelsOf} explains.
    * <p>
    * Each label is LENGTH-PREFIXED, name and value, as {@code GetPromQLSeriesHandler} and
    * {@code PromQLEvaluator.labelKey} do: a tag value arrives from a remote-write client and can hold any

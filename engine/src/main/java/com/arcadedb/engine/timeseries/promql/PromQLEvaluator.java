@@ -1215,7 +1215,7 @@ public class PromQLEvaluator {
    * iterate non-TIMESTAMP columns and map them to row positions 1, 2, 3… regardless of
    * where the TIMESTAMP column appears in the schema definition.
    */
-  private double extractValue(final Object[] row, final List<ColumnDefinition> columns) {
+  public static double extractValue(final Object[] row, final List<ColumnDefinition> columns) {
     int nonTsIdx = 0;
     for (final ColumnDefinition col : columns) {
       if (col.getRole() == ColumnDefinition.ColumnRole.TIMESTAMP)

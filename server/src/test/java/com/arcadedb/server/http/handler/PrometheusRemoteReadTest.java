@@ -318,6 +318,17 @@ class PrometheusRemoteReadTest extends BaseGraphServerTest {
         assertThat(samples.get(i).timestampMs()).isGreaterThan(samples.get(i - 1).timestampMs());
     }
 
+    @Test
+    void theSampleIsTheFirstFieldWhateverItsName() throws Exception {
+      command("CREATE TIMESERIES TYPE load TIMESTAMP ts TAGS (host STRING) FIELDS (usage DOUBLE)");
+      command("CREATE TIMESERIES TYPE net TIMESTAMP ts TAGS (host STRING) FIELDS (sent DOUBLE, value DOUBLE)");
+      command("INSERT INTO load SET ts = " + TS + ", host = 'a', usage = 42.5");
+      command("INSERT INTO net SET ts = " + TS + ", host = 'a', sent = 7.0, value = 1.0");
+
+      assertThat(read(eq("__name__", "load")).get("load{host=a}")).containsExactly(new Sample(42.5, TS));
+      assertThat(read(eq("__name__", "net")).get("net{host=a}")).containsExactly(new Sample(7.0, TS));
+    }
+
     // ---------------------------------------------------------------------------------------------------
     // Plumbing
     // ---------------------------------------------------------------------------------------------------
