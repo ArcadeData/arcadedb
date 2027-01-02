@@ -277,6 +277,7 @@ public final class MemoryPressure {
     if (guard != null)
       guard.lock(COLLECTION);
     else
+      // noopengrep: lock-not-released-in-finally - either branch takes it as the last statement before the try that releases it
       COLLECTION.lock();
     try {
       if (getLevel() < atLeast || !isCollectionDue())

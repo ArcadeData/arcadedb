@@ -24,6 +24,8 @@ exclude_paths:
   - "e2e-python/tests/**"
   - "e2e-studio/tests/**"
   - ".github/scripts/tests/**"
+  # opengrep rule fixtures: deliberately written to violate the conventions each rule must catch
+  - ".opengrep/tests/**"
   - "**/*CharStream.java"
   - "**/SqlParser*.java"
   - "**/GraphQLParser*.java"

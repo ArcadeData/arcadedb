@@ -442,6 +442,7 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     final List<Lock> locks = new ArrayList<>(names.size());
     for (final String name : names) {
       final Lock lock = idIndexLock(database, name).writeLock();
+      // noopengrep: lock-not-released-in-finally - returned to the caller, which releases them through unlock(List) in a finally
       lock.lock();
       locks.add(lock);
     }

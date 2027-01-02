@@ -149,7 +149,7 @@ public final class SoakSampler implements AutoCloseable {
         if (stop.await(next - now, TimeUnit.NANOSECONDS))
           return;
       }
-    } catch (final InterruptedException e) {
+    } catch (final InterruptedException e) { // noopengrep: interrupted-exception-swallowed - the sampler's own thread, ending
       // stopped
     } catch (final RuntimeException e) {
       LOGGER.warn("The soak sampler stopped on a failure, the series end here", e);

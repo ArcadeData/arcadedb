@@ -553,6 +553,7 @@ final class ParallelTypeScan {
               chargeProfile(units.get(consumerUnit), consumerStep, consumerContext);
               consumerStep = null;
               consumerCursor = null;
+              // noopengrep: volatile-read-modify-write - written only by the consumer's thread, the producers only read it
               ++consumerUnit;
               // THE PRODUCER OF THE NEXT UNIT MAY BE WAITING FOR ROOM: IT IS NOW THE ONE A FULL POOL ADMITS
               wakeProducers();
@@ -585,6 +586,7 @@ final class ParallelTypeScan {
             throw failureToThrow();
           if (polled == END_OF_UNIT) {
             channels[consumerUnit] = null;
+            // noopengrep: volatile-read-modify-write - written only by the consumer's thread, the producers only read it
             ++consumerUnit;
             wakeProducers();
           } else if (polled != null) {

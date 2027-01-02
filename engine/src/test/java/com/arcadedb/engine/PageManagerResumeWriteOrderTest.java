@@ -327,6 +327,7 @@ class PageManagerResumeWriteOrderTest extends TestHelper {
   private static void awaitTrue(final BooleanSupplier condition) {
     final long deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(TIMEOUT_SEC);
     while (!condition.getAsBoolean()) {
+      // noopengrep: test-asserts-raw-wall-clock - a hang detector for a polled condition, no latency of the code under test is bounded
       assertThat(System.currentTimeMillis()).as("the condition was never met").isLessThan(deadline);
       Thread.onSpinWait();
     }

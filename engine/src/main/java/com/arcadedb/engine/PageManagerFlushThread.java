@@ -741,7 +741,9 @@ public class PageManagerFlushThread extends Thread {
 
         retryFailedFlushes();
 
-      } catch (final InterruptedException e) {
+      } catch (final InterruptedException e) { // noopengrep: interrupted-exception-swallowed - see below
+        // The flush thread's own interrupt is its stop signal: the loop drains the queue and ends. Restoring the flag would make
+        // every poll of that drain throw again at once, and the loop would spin instead of draining
         running = false;
       } catch (final Throwable e) {
         LogManager.instance().log(this, Level.SEVERE, "Error on processing page flush requests", e);
@@ -1578,7 +1580,7 @@ public class PageManagerFlushThread extends Thread {
       try {
         // Timed, so a lost notification degrades to polling
         suspendLock.wait(100);
-      } catch (final InterruptedException e) {
+      } catch (final InterruptedException e) { // noopengrep: interrupted-exception-swallowed - see below
         // A shutdown request, never permission to drop the batch already polled (#4924): stop accepting work and go on. The
         // flag stays consumed, since any page write is rejected while it is set.
         running = false;

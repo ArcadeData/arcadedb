@@ -134,7 +134,7 @@ final public class DatabaseEventWatcherThread extends Thread {
         }
       }
 
-    } catch (final InterruptedException ignored) {
+    } catch (final InterruptedException ignored) { // noopengrep: interrupted-exception-swallowed - the watcher's own thread, ending
     } finally {
       // Whatever ended the loop, this watcher takes no more events and is not taken for a live one by the bus
       this.running = false;

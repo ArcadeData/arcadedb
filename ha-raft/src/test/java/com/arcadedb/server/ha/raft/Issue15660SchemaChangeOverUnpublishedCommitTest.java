@@ -185,6 +185,7 @@ class Issue15660SchemaChangeOverUnpublishedCommitTest extends BaseRaftHATest {
     final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
     while (Arrays.stream(ddl.getStackTrace()).noneMatch(f -> f.getMethodName().equals("awaitPublicationOfPreparedCommits"))) {
       assertThat(ddl.isAlive()).as("the schema change waits for the commit: %s", ddlFailure.get()).isTrue();
+      // noopengrep: test-asserts-raw-wall-clock - a hang detector for a polled condition, no latency of the code under test is bounded
       assertThat(System.nanoTime()).as("the schema change reached its wait").isLessThan(deadline);
       Thread.sleep(5);
     }

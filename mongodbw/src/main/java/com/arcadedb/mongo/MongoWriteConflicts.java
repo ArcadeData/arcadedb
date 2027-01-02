@@ -100,6 +100,7 @@ final class MongoWriteConflicts {
           configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY));
     } finally {
       if (held != null)
+        // noopengrep: lock-not-released-in-finally - taken back: the caller entered holding it and its finally releases it
         held.lock();
     }
   }

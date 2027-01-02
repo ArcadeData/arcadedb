@@ -5433,6 +5433,7 @@ public class LocalSchema implements Schema {
         if (!type.renameLock.tryLock())
           throw new SchemaException("Cannot drop the type '" + type.getName() + "': it is being renamed. Retry when the rename is done");
       } else
+        // noopengrep: lock-not-released-in-finally - either branch takes it as the last statement before the try that releases it
         type.renameLock.lock();
       try {
         // THE NAME CAN HAVE BEEN GIVEN TO ANOTHER TYPE WHILE THE RENAME WAS RUNNING: THE ONE THIS CALL LOCKED IS NOT THE ONE IT WOULD DROP

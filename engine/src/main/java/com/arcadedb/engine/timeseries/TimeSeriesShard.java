@@ -1433,6 +1433,7 @@ public class TimeSeriesShard implements AutoCloseable {
    */
   void acquireRewriteOwnership() {
     refuseRewriteUnderCompactionReadLock();
+    // noopengrep: lock-not-released-in-finally - held past this method: the caller gives it back through releaseRewriteOwnership()
     compactionMutex.lock();
   }
 
@@ -2187,8 +2188,8 @@ public class TimeSeriesShard implements AutoCloseable {
 
   private void clearCompactionFlagBestEffort() {
     final DatabaseInternal db = database.getWrappedDatabaseInstance();
-    compactionLock.writeLock().lock();
     OwnTransaction tx = null;
+    compactionLock.writeLock().lock();
     try {
       tx = OwnTransaction.begin(db);
       mutableBucket.setCompactionInProgress(false);
@@ -2270,8 +2271,6 @@ public class TimeSeriesShard implements AutoCloseable {
 
     appendLock.lock();
     try {
-      compactionLock.readLock().lock();
-      boolean readLockHeld = true;
       // A repair writes a page, so it needs a transaction; a caller that already has one keeps it, since the
       // commit below is only this method's to make when the transaction is.
       final boolean ownTransaction = options.fix() && !db.isTransactionActive();
@@ -2279,6 +2278,8 @@ public class TimeSeriesShard implements AutoCloseable {
       // by identity, so they stay correct whatever a commit that threw left on the thread's stack.
       OwnTransaction ownTx = null;
       boolean transactionOpen = false;
+      boolean readLockHeld = true;
+      compactionLock.readLock().lock();
       try {
         if (ownTransaction) {
           ownTx = OwnTransaction.begin(db);

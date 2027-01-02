@@ -384,11 +384,13 @@ public final class QueryAdmissionGate {
     try {
       SuspendedCursor.reclaim(limit - limit / 100 * watermark + 1);
     } finally {
+      // noopengrep: lock-not-released-in-finally - taken back: the caller entered holding it and its finally releases it
       lock.lock();
     }
   }
 
   private Ticket admitLocked() {
+    // noopengrep: volatile-read-modify-write - written only under lock (the Locked suffix), read without it by the metrics
     running++;
     admitted.increment();
     final Slot slot = new Slot();

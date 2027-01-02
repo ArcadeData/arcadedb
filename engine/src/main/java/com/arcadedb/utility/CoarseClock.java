@@ -54,7 +54,7 @@ public final class CoarseClock {
       while (true) {
         try {
           Thread.sleep(RESOLUTION_MS);
-        } catch (final InterruptedException e) {
+        } catch (final InterruptedException e) { // noopengrep: interrupted-exception-swallowed - see below
           if (exitOnInterrupt) {
             // native image: the isolate tear-down is waiting for this thread to exit
             Thread.currentThread().interrupt();

@@ -249,6 +249,7 @@ public final class WorkGuard implements WaitBound {
     if (lock.tryLock())
       return;
     if (!canAbort()) {
+      // noopengrep: lock-not-released-in-finally - the lock primitive of this method: the caller pairs it with unlock() in a finally
       lock.lock();
       return;
     }
