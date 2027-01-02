@@ -1869,6 +1869,56 @@ class MCPServerPluginTest extends BaseGraphServerTest {
   }
 
   @Test
+  void hybridSearchWithAScopeRanksOnlyWhatTheWalkReaches() throws Exception {
+    seedHybridGraph();
+    final Database db = getServerDatabase(0, getDatabaseName());
+    final String h0 = db.query("sql", "SELECT @rid AS rid FROM McpHybridDoc WHERE title = 'h0'").next().getProperty("rid").toString();
+
+    // unscoped, the nearest records to the probe are h0 and h3, which the walk from h0 does not reach with a single Cites hop
+    final JSONObject scoped = payloadOf(callTool("hybrid_search", new JSONObject()
+        .put("database", getDatabaseName())
+        .put("vectorIndexName", "McpHybridDoc[embedding]")
+        .put("queryVector", probeVector())
+        .put("k", 5)
+        .put("scope", new JSONObject()
+            .put("from", new JSONObject().put("rid", h0))
+            .put("path", new JSONArray().put(new JSONObject().put("edgeType", "McpHybridCites"))))));
+
+    final Set<String> titles = new HashSet<>();
+    for (int i = 0; i < scoped.getJSONArray("results").length(); i++)
+      titles.add(scoped.getJSONArray("results").getJSONObject(i).getJSONObject("properties").getString("title"));
+    assertThat(titles).containsExactlyInAnyOrder("h1", "h2");
+    assertThat(scoped.getJSONObject("scope").getInt("count")).isEqualTo(2);
+  }
+
+  @Test
+  void hybridSearchWithoutAnEdgeToTheSourceReadsItOffTheHitAndCheckCitationsFlagsANumberItNeverReturned() throws Exception {
+    seedHybridGraph();
+
+    final JSONObject payload = payloadOf(callTool("hybrid_search", new JSONObject()
+        .put("database", getDatabaseName())
+        .put("vectorIndexName", "McpHybridDoc[embedding]")
+        .put("queryVector", probeVector())
+        .put("k", 1)
+        .put("evidence", new JSONObject().put("text", "content").put("source", new JSONObject().put("title", "title")))));
+
+    final JSONObject passage = payload.getJSONArray("evidence").getJSONObject(0);
+    assertThat(passage.getInt("n")).isEqualTo(1);
+    assertThat(passage.getString("text")).isEqualTo("graph traversal over connected documents");
+    assertThat(passage.getString("citation")).startsWith("[1] graph traversal over connected documents · h0 · chunk #");
+
+    final JSONObject checked = payloadOf(callTool("check_citations", new JSONObject()
+        .put("answer", "Documents are connected by graph traversal [1]. Gears are discussed elsewhere [9].")
+        .put("evidence", new JSONArray().put(1))));
+    assertThat(checked.getJSONArray("cited").toList()).containsExactly(1);
+    assertThat(checked.getJSONArray("invalid").toList()).containsExactly(9);
+    assertThat(checked.getBoolean("grounded")).isFalse();
+
+    final JSONObject refused = callTool("check_citations", new JSONObject().put("answer", "x [1]").put("evidence", "1"));
+    assertThat(refused.getBoolean("isError", false)).isTrue();
+  }
+
+  @Test
   void hybridSearchRejectsOutOfRangeK() throws Exception {
     seedHybridGraph();
 

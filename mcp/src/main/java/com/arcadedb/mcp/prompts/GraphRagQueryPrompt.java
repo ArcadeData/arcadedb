@@ -75,8 +75,11 @@ public class GraphRagQueryPrompt {
       4. Where neighbouring records would strengthen the answer, traverse from the retrieved
          records with query rather than issuing a second unrelated search.
       5. Answer only from what you retrieved, and cite every claim with the @rid of the record
-         it came from. If retrieval returns nothing relevant, re-check type and property names
-         against the schema, then say the database does not contain the answer.""";
+         it came from. When hybrid_search was given 'evidence', cite the [n] numbers of the
+         passages it returned instead, and cite only numbers it returned; if it reports
+         'abstain', there is nothing to cite. If retrieval returns nothing relevant, re-check
+         type and property names against the schema, then say the database does not contain
+         the answer.""";
 
   // Matches a placeholder token verbatim, never a token that substitution may have introduced: the render below
   // walks TEMPLATE once with Matcher.appendReplacement/appendTail, so a database name such as 'x{question}y' cannot

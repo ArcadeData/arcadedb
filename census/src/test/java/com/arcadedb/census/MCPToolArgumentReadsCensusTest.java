@@ -110,6 +110,16 @@ class MCPToolArgumentReadsCensusTest {
       Map.entry("query/search/HybridSearch#runExpansionLeg", VALIDATED),//
       Map.entry("query/search/HybridSearch#runFullTextLeg", VALIDATED),//
       Map.entry("query/search/HybridSearch#weightOf", VALIDATED),//
+      Map.entry("query/search/SearchEvidence#isRequested", TYPE_CHECKED),//
+      Map.entry("query/search/SearchEvidence#validateArguments", VALIDATOR),//
+      Map.entry("query/search/SearchEvidence#parse", TYPE_CHECKED),//
+      Map.entry("query/search/SearchEvidence#prepare", VALIDATED),//
+      Map.entry("query/search/SearchScope#isRequested", TYPE_CHECKED),//
+      Map.entry("query/search/SearchScope#validateArguments", VALIDATOR),//
+      Map.entry("query/search/SearchScope#parse", TYPE_CHECKED),//
+      Map.entry("query/search/SearchScope#parseStart", TYPE_CHECKED),//
+      Map.entry("query/search/SearchScope#parseStep", TYPE_CHECKED),//
+      Map.entry("query/search/SearchScope#resolve", VALIDATED),//
       Map.entry("query/search/VectorArgs#requireString", VALIDATOR),//
       Map.entry("query/search/VectorLeg#validateArguments", VALIDATOR),//
       Map.entry("query/search/VectorLeg#readFloatArray", VALIDATOR),//

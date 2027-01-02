@@ -39,6 +39,12 @@ Pass user-supplied values as literals carefully: quote strings, never concatenat
 
 - `vector_search` runs a nearest-neighbour search on an LSM vector index; `full_text_search` searches a full-text index;
   `hybrid_search` fuses both. `get_schema` shows which indexes exist.
+- `hybrid_search` takes two opt-in arguments for multi-tenant and cited answers. `scope` ranks only the records a bounded
+  walk from a starting vertex reaches (`from` a record id, or a type and an indexed key; `path` of up to three edge
+  hops), so a small account is not starved by larger ones that rank higher; the vector and full-text indexes must be on the
+  same type, a scope that is too large is refused, and an empty one returns no hits. `evidence` numbers the passages the
+  hits let an answer cite, each with its source and revision; cite only those numbers, check a draft with
+  `check_citations`, and abstain when the response says `abstain`.
 - ArcadeDB does not generate embeddings. Ask the user for the embedding model used to build the index and supply vectors
   of the same dimension.
 - `upsert_entity` and `upsert_relationship` create or update a vertex or an edge addressed by match keys, without

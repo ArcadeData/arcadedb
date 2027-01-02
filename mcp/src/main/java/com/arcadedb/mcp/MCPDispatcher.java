@@ -32,6 +32,7 @@ import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ErrorConcealment;
+import com.arcadedb.mcp.tools.CheckCitationsTool;
 import com.arcadedb.mcp.tools.ExecuteCommandTool;
 import com.arcadedb.mcp.tools.FullTextSearchTool;
 import com.arcadedb.mcp.tools.GetSchemaTool;
@@ -137,7 +138,8 @@ public class MCPDispatcher {
       "hybrid_search",
       "full_text_search",
       "upsert_entity",
-      "upsert_relationship");
+      "upsert_relationship",
+      "check_citations");
 
   private static final Set<String> ADMIN_TOOL_NAMES = Set.of(
       "list_databases",
@@ -161,6 +163,7 @@ public class MCPDispatcher {
     TOOLS_LIST.put(VectorSearchTool.getDefinition());
     TOOLS_LIST.put(FullTextSearchTool.getDefinition());
     TOOLS_LIST.put(HybridSearchTool.getDefinition());
+    TOOLS_LIST.put(CheckCitationsTool.getDefinition());
     TOOLS_LIST.put(UpsertEntityTool.getDefinition());
     TOOLS_LIST.put(UpsertRelationshipTool.getDefinition());
     TOOLS_LIST.put(ServerStatusTool.getDefinition());
@@ -465,6 +468,7 @@ public class MCPDispatcher {
       case "vector_search" -> VectorSearchTool.execute(server, user, args, config, heap);
       case "full_text_search" -> FullTextSearchTool.execute(server, user, args, config, heap);
       case "hybrid_search" -> HybridSearchTool.execute(server, user, args, config, heap);
+      case "check_citations" -> CheckCitationsTool.execute(args);
       case "upsert_entity" -> UpsertEntityTool.execute(server, user, args, config, heap);
       case "upsert_relationship" -> UpsertRelationshipTool.execute(server, user, args, config, heap);
       case "server_status" -> ServerStatusTool.execute(server, user, args, config);
@@ -1002,6 +1006,8 @@ public class MCPDispatcher {
       case "vector_search" -> result.getInt("count", 0) + " neighbor(s)";
       case "full_text_search" -> result.getInt("count", 0) + " hit(s)";
       case "hybrid_search" -> result.getInt("count", 0) + " fused hit(s)";
+      case "check_citations" -> result.getJSONArray("cited", new JSONArray()).length() + " cited, "
+          + result.getJSONArray("invalid", new JSONArray()).length() + " invalid";
       case "upsert_entity", "upsert_relationship" -> result.getInt("count", 0) + " record(s)";
       case "server_status" -> "ok";
       case "profiler_start" -> result.getString("status", "ok");

@@ -20,6 +20,8 @@ package com.arcadedb.server.http.handler.openapi;
 
 import com.arcadedb.query.search.FullTextQuery;
 import com.arcadedb.query.search.HybridSearch;
+import com.arcadedb.query.search.SearchEvidence;
+import com.arcadedb.query.search.SearchScope;
 import com.arcadedb.query.search.VectorLeg;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import io.swagger.v3.oas.models.OpenAPI;
@@ -228,6 +230,8 @@ public class VectorApiSpec implements OpenApiContributor {
         + HybridSearch.DIRECTION_OUT + "'", HybridSearch.EXPAND_DIRECTIONS));
     expand.addProperty("maxDepth", boundedInteger("Hops to walk from a seed", 1, HybridSearch.MAX_DEPTH, 1));
     schema.addProperty("expand", expand);
+    schema.addProperty("scope", scopeRequestSchema());
+    schema.addProperty("evidence", evidenceRequestSchema());
 
     // k is optional here too, defaulted by HybridSearch.validateArguments to VectorLeg.DEFAULT_K.
     schema.setRequired(List.of("vectorIndexName", "queryVector"));
@@ -250,6 +254,21 @@ public class VectorApiSpec implements OpenApiContributor {
     schema.addProperty("truncated", SpecBuilders.bool("True when the result window was filled"));
     schema.addProperty("count", SpecBuilders.integer("Number of results returned"));
     schema.addProperty("results", SpecBuilders.arrayOf(fusedHitSchema(), "Fused hits, best first"));
+    schema.addProperty("evidence", SpecBuilders.arrayOf(evidencePassageSchema(), """
+        The numbered passages the hits let an answer cite, in rank order. Present when the request carried 'evidence'; \
+        empty when no hit had a passage and exactly one readable source."""));
+    schema.addProperty("evidenceTruncated", SpecBuilders.bool("""
+        True when a passage did not fit the 'evidence.maxChars' budget, so the passages after it are not numbered. \
+        Present when the request carried 'evidence'."""));
+    schema.addProperty("abstain", SpecBuilders.bool("""
+        True when the request carried 'evidence' and no passage could be numbered: there is nothing to cite, and an \
+        answer should say the database does not contain it. Absent otherwise."""));
+    final Schema<Object> scope = SpecBuilders.object("""
+        What the request's 'scope' reached. Present when the request carried 'scope'. Not one of 'legs': the scope ranks \
+        nothing, it is the set every leg ranked inside.""");
+    scope.addProperty("count", SpecBuilders.integer("Records in the scope: what the legs were allowed to return"));
+    scope.setRequired(List.of("count"));
+    schema.addProperty("scope", scope);
     // 'fulltextIndexName' and 'fusionStrategy' are the two fields this response genuinely may omit - the first
     // when no full-text leg ran, the second when fusion did not happen - so they stay optional. Everything else
     // is written on both the fused and the unfused branch.
@@ -384,6 +403,9 @@ public class VectorApiSpec implements OpenApiContributor {
     hit.addProperty("depth", SpecBuilders.integer("Hops from the seed, for a hit the expansion leg contributed"));
     hit.addProperty("path", SpecBuilders.arrayOf(SpecBuilders.string(null),
         "Record ids from the seed to this hit, seed included"));
+    hit.addProperty("evidence", SpecBuilders.integer("""
+        Number of the passage this hit supports, in the response's 'evidence'. Absent when the hit has none: it had no \
+        passage, or no single readable source."""));
     hit.addProperty("properties", SpecBuilders.freeFormObject("""
         The record's properties. An open map: besides the type's own properties it carries the record's '@rid' \
         and '@type', which JsonSerializer writes into every serialized document."""));
@@ -391,6 +413,81 @@ public class VectorApiSpec implements OpenApiContributor {
     // exclusive, and 'depth'/'path' belong to an expansion hit only.
     hit.setRequired(List.of("rid", "sources", "properties"));
     return hit;
+  }
+
+  private Schema<?> scopeRequestSchema() {
+    final Schema<Object> scope = SpecBuilders.object("""
+        Optional scope: rank only the records a walk from a starting vertex reaches, intersected with what the caller may \
+        read. Every leg ranks only inside it, and the expansion keeps only neighbors and paths inside it. The vector and \
+        full-text indexes must be on the same type. A scope that reaches more than 'maxRecords' is refused rather than cut \
+        short; one that reaches nothing returns no hits.""");
+    final Schema<Object> from = SpecBuilders.object("Where the walk starts: either 'rid', or 'type' with 'key'");
+    from.addProperty("rid", SpecBuilders.string("A record id such as #12:0"));
+    from.addProperty("type", SpecBuilders.string("A vertex type name"));
+    from.addProperty("key", SpecBuilders.freeFormObject("property:value pairs of an index on the type"));
+    scope.addProperty("from", from);
+
+    final Schema<Object> step = SpecBuilders.object("One hop of the walk");
+    step.addProperty("edgeType", SpecBuilders.string("An edge type name"));
+    step.addProperty("direction", enumString("Which way to walk the edge. Defaults to '" + HybridSearch.DIRECTION_OUT + "'",
+        HybridSearch.EXPAND_DIRECTIONS));
+    step.setRequired(List.of("edgeType"));
+    final Schema<?> path = SpecBuilders.arrayOf(step, "The hops of the walk, in order. The scope is the vertices at its end");
+    path.setMinItems(1);
+    path.setMaxItems(SearchScope.MAX_STEPS);
+    scope.addProperty("path", path);
+    scope.addProperty("maxRecords", boundedInteger("The most records any step of the walk may reach before the scope is refused", 1,
+        SearchScope.MAX_RECORDS, SearchScope.MAX_RECORDS));
+    scope.setRequired(List.of("from", "path"));
+    return scope;
+  }
+
+  private Schema<?> evidenceRequestSchema() {
+    final Schema<Object> evidence = SpecBuilders.object("""
+        Optional evidence: number the passages the hits let an answer cite, each with the source and revision it came from. \
+        Names where the graph keeps them. A hit with no passage, no source, more than one source or a source the caller may \
+        not read gets no number.""");
+    evidence.addProperty("text", SpecBuilders.string("The property of a hit that holds the passage"));
+    evidence.addProperty("section", SpecBuilders.string("Optional property of a hit that says where in the source the passage is"));
+
+    final Schema<Object> source = SpecBuilders.object("""
+        Where the source's name and revision are read: off the one document an edge away from the hit, or, without \
+        'edgeType', off the hit itself""");
+    source.addProperty("edgeType", SpecBuilders.string("The edge type from the hit to its one source document"));
+    source.addProperty("direction", enumString("Which way to walk that edge. Defaults to '" + HybridSearch.DIRECTION_OUT + "'",
+        HybridSearch.EXPAND_DIRECTIONS));
+    source.addProperty("title", SpecBuilders.string("The property that names the source"));
+    source.addProperty("revision", SpecBuilders.string("Optional property that holds the source's revision"));
+    source.setRequired(List.of("title"));
+    evidence.addProperty("source", source);
+
+    evidence.addProperty("maxChars", boundedInteger("Bound on the total passage text; passages that do not fit are not numbered", 1,
+        SearchEvidence.MAX_CHARS, SearchEvidence.DEFAULT_MAX_CHARS));
+    evidence.addProperty("maxPassageChars", boundedInteger("Bound on one passage's text; a longer one is cut and marked", 1,
+        SearchEvidence.MAX_PASSAGE_CHARS, SearchEvidence.DEFAULT_MAX_PASSAGE_CHARS));
+    evidence.setRequired(List.of("text", "source"));
+    return evidence;
+  }
+
+  private Schema<?> evidencePassageSchema() {
+    final Schema<Object> passage = SpecBuilders.object("One numbered passage an answer may cite");
+    passage.addProperty("n", SpecBuilders.integer("The number to cite, from 1, in rank order"));
+    passage.addProperty("rid", SpecBuilders.string("Record id of the first hit that carried the passage"));
+    passage.addProperty("rids", SpecBuilders.arrayOf(SpecBuilders.string(null),
+        "Record ids of every hit that carried this passage of this source and revision"));
+    passage.addProperty("text", SpecBuilders.string("The passage, cut to 'maxPassageChars'"));
+    passage.addProperty("textTruncated", SpecBuilders.bool("True when the passage was cut. Absent otherwise"));
+    passage.addProperty("section", SpecBuilders.string("Where in the source the passage is. Absent when the hit has none"));
+    final Schema<Object> source = SpecBuilders.object("The one source the passage belongs to");
+    source.addProperty("rid", SpecBuilders.string("Record id of the source document. Absent when read off the hit itself"));
+    source.addProperty("title", SpecBuilders.string("The source's name"));
+    source.addProperty("revision", SpecBuilders.string("The source's revision. Absent when the request names no revision property"));
+    source.setRequired(List.of("title"));
+    passage.addProperty("source", source);
+    passage.addProperty("citation", SpecBuilders.string("""
+        A ready-to-use one-line citation: the number, the passage, its source, revision and section, and the hit's record id"""));
+    passage.setRequired(List.of("n", "rid", "rids", "text", "source", "citation"));
+    return passage;
   }
 
   /**

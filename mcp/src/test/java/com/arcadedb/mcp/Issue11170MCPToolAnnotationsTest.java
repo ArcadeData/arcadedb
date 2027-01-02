@@ -66,6 +66,7 @@ class Issue11170MCPToolAnnotationsTest extends BaseGraphServerTest {
       Map.entry("vector_search", READ),
       Map.entry("full_text_search", READ),
       Map.entry("hybrid_search", READ),
+      Map.entry("check_citations", READ),
       Map.entry("server_status", READ),
       Map.entry("profiler_status", READ),
       Map.entry("get_server_settings", READ),
