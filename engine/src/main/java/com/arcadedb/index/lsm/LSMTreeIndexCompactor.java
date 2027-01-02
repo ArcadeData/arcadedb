@@ -79,8 +79,10 @@ public class LSMTreeIndexCompactor {
     // Before the commit lock below (issue #14339): the wait for the flush can last twice arcadedb.flushAllPagesTimeout, and no commit
     // writes to the compacted file, which only this compaction changes
     final LSMTreeIndexCompacted compactedIndex = mutableIndex.getSubIndex();
-    if (compactedIndex != null)
+    if (compactedIndex != null) {
       settleOwedRollback(mainIndex, compactedIndex);
+      rollbackUnpublishedPages(mainIndex, compactedIndex);
+    }
 
     // The pages up to the last SEALED one are merged without a lock: a commit writes only into the last page of the file, a
     // sealed page never changes again, and the swap copies the pages after it under the commit lock. With no sealed page (the
@@ -300,7 +302,40 @@ public class LSMTreeIndexCompactor {
     if (!database.getPageManager().waitAllPagesOfDatabaseAreFlushed(database))
       throw new TimeoutException("Cannot compact index '" + mainIndex.getName() + "' now: the pages of a round that gave up on '"
           + compactedIndex.getName() + "' are not on disk yet");
+    database.getWrappedDatabaseInstance().compactionRollsBackPagesOf(compactedIndex.getFileId(), compactedIndex.getOwedRollback());
     compactedIndex.settleOwedRollback();
+  }
+
+  /**
+   * Makes the rollback a round that never ended could not make (issue #16394). A round that throws undoes itself (#4946), but the
+   * rollback lives in RAM: a process killed in the middle of a round runs none, and an instance built again on the file (a restart, a
+   * schema reload) takes its page count from the size of the file, with the pages of that round in it. The next round would start past
+   * them and publish them: a series whose root page was never written, which every lookup then fails on, or a complete one no swap ever
+   * published. The pages past the published ones are nobody's, so the count goes back and this round writes them again.
+   *
+   * @throws TimeoutException when a write can still raise the count again: {@link LSMTreeIndex#compact()} leaves the compaction to a
+   *                          later round
+   */
+  private static void rollbackUnpublishedPages(final LSMTreeIndex mainIndex, final LSMTreeIndexCompacted compactedIndex)
+      throws IOException {
+    final int publishedPages = compactedIndex.getPagesBeforeUnpublishedOnes();
+    if (publishedPages < 0)
+      return;
+    final DatabaseInternal database = compactedIndex.getDatabase();
+    if (!database.getPageManager().waitAllPagesOfDatabaseAreFlushed(database))
+      throw new TimeoutException("Cannot compact index '" + mainIndex.getName() + "' now: the pages a round that did not end wrote to '"
+          + compactedIndex.getName() + "' are not on disk yet");
+
+    LogManager.instance().log(mainIndex, Level.WARNING,
+        "Index '%s': a compaction was interrupted before it published the pages %d-%d of '%s', they are discarded and written again",
+        mainIndex.getName(), publishedPages, compactedIndex.getTotalPages() - 1, compactedIndex.getName());
+
+    database.getWrappedDatabaseInstance().compactionRollsBackPagesOf(compactedIndex.getFileId(), publishedPages);
+    compactedIndex.rollbackPageCountTo(publishedPages);
+    // #5517: as after a failed round, a filter of a series that lived there must not answer for the one written in its place
+    final LSMTreeIndexBloomFilter bloomFilter = compactedIndex.getBloomFilter();
+    if (bloomFilter != null)
+      bloomFilter.rollbackFrom(publishedPages);
   }
 
   /**

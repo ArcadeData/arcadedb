@@ -252,6 +252,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * {@link #compactionPersistence}.
    */
   private final ThreadLocal<List<Integer>> compactionHeldLocks = new ThreadLocal<>();
+
+  /**
+   * The page count every file had when the compaction running on this thread started: what the file holds past it is shipped. Lowered
+   * by {@link #compactionRollsBackPagesOf}. Non-null only inside {@link #runWithCompactionReplication} (issue #16394).
+   */
+  private final ThreadLocal<Map<Integer, Integer>> compactionPageCountsBefore = new ThreadLocal<>();
   /**
    * Leader commits that passed the recording-session gate of {@link #commit()} and have not ended, and how many of them the
    * current thread accounts for (issue #12098). A schema session waits for them before it asks for the exclusive lock, see
@@ -5399,6 +5405,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // #5443: remember how long every paginated file is BEFORE the compaction, so the pages it appends
       // to already-existing files can be shipped afterwards (see the loop below).
       final Map<Integer, Integer> pageCountsBefore = snapshotPageCounts();
+      compactionPageCountsBefore.set(pageCountsBefore);
 
       // Issue #11240: what the compaction persists of its swap waits for the entry publishing it (see
       // runOnceCompactionIsPublished), so a leader that crashes before, or loses the entry to a leadership change, still holds
@@ -5489,6 +5496,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     } finally {
       releaseCompactionLocks();
       compactionPersistence.remove();
+      compactionPageCountsBefore.remove();
       // A bare remove() is enough here, unlike recordFileChanges: a compaction runs on its own scheduler
       // thread and defers (returns false above) whenever a session is already open, so it never nests
       // inside another session whose mark it could clear.
@@ -5684,6 +5692,17 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       return proxied.keepLockedUntilCompactionIsPublished(fileId);
     held.add(fileId);
     return true;
+  }
+
+  /**
+   * The pages from {@code pages} on are written again by this compaction, so they are shipped as appended ones. The other nodes never
+   * had what this one held there (issue #16394).
+   */
+  @Override
+  public void compactionRollsBackPagesOf(final int fileId, final int pages) {
+    final Map<Integer, Integer> pageCountsBefore = compactionPageCountsBefore.get();
+    if (pageCountsBefore != null)
+      pageCountsBefore.computeIfPresent(fileId, (id, before) -> Math.min(before, pages));
   }
 
   /** Releases the locks {@link #keepLockedUntilCompactionIsPublished} took over, on every way out of the session. */
@@ -6323,7 +6342,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   /**
    * File ids of pre-existing paginated components that gained pages during the compaction session, mapped
    * to the page number the new pages start at. Files created by the session are excluded: they are shipped
-   * whole. A file that shrank (or is new) contributes nothing.
+   * whole. A file that shrank (or is new) contributes nothing. A file the compaction first rolled back (issue #16394) starts at the
+   * count it was rolled back to, see {@link #compactionRollsBackPagesOf}.
    * <p>
    * <b>Invariant this relies on:</b> a compaction only ever APPENDS to a pre-existing file, and touches no
    * interior page other than the root page 0 that registers the appended series - which is why the caller

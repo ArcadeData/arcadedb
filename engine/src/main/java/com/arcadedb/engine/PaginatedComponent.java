@@ -277,6 +277,14 @@ public abstract class PaginatedComponent extends Component {
       reservedPageCounter.updateAndGet(current -> Math.max(totalPages, current));
   }
 
+  /**
+   * Whether a page of this component is written once and never again after it is published, so that on a replica any image of it other
+   * than the replicated one is a leftover of work this node never published, whatever its version says (issue #16394).
+   */
+  public boolean isNeverRewrittenOncePublished(final int pageNumber) {
+    return false;
+  }
+
   @Override
   public void close() {
     if (file != null)

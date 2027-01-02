@@ -30,6 +30,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.PageCorruptionException;
 import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
@@ -1336,6 +1337,59 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
       return;
     rollbackPageCountTo(pages);
     owedRollbackTo = -1;
+  }
+
+  /**
+   * The page count to go back to when the file holds pages past the ones its header publishes (issue #16394), -1 when it does not.
+   * Only asked between two rounds, when no such page belongs to a round still running.
+   * <p>
+   * A file attached with no series (an in-place rebuild of an index with no entries) publishes 0 pages and holds its header page, which
+   * stays. That header was written by the swap, so it has a version: one without is a page the storage returned as zeros, and what it
+   * published is unknown.
+   *
+   * @throws PageCorruptionException when the header page reads as never written: going on would write over series it may have published
+   */
+  int getPagesBeforeUnpublishedOnes() throws IOException {
+    final int pages = pageCount.get();
+    if (pages < 2)
+      return -1;
+    final BasePage header = database.getPageManager()
+        .getImmutablePage(new PageId(database, file.getFileId(), 0), pageSize, false, true);
+    if (header.getVersion() == 0)
+      LSMTreeIndexCompactor.requireWrittenPage(this, header);
+    final int publishedPages = Math.max(1, getCompactedPageNumberOfSeries(header));
+    return publishedPages < pages ? publishedPages : -1;
+  }
+
+  /**
+   * A page of a series is written by the round that appends the series and never again once published; the header page is rewritten by
+   * every round.
+   */
+  @Override
+  public boolean isNeverRewrittenOncePublished(final int pageNumber) {
+    return pageNumber > 0;
+  }
+
+  /**
+   * The published series whose root page was never written (issue #16394): every lookup that reaches one fails. Left by a version that
+   * published the pages of a compaction killed half way. The key order check finds nothing wrong in such a page, which has no entries.
+   */
+  List<String> checkSeriesRoots(final int maxProblems) {
+    final List<String> problems = new ArrayList<>();
+    final int pages = getCheckablePages();
+    for (int pageNumber = 1; pageNumber < pages && problems.size() < maxProblems; ++pageNumber)
+      try {
+        // the first data page of a series follows its root
+        if (getCompactedPageNumberOfSeries(getCheckedPage(pageNumber)) == 1 && isBlankPage(getCheckedPage(pageNumber - 1)))
+          problems.add("page " + (pageNumber - 1) + " of '" + getName() + "' is the root of a compacted series and was never written");
+      } catch (final Exception e) {
+        problems.add("page " + pageNumber + " of '" + getName() + "' cannot be read (" + e.getMessage() + ")");
+      }
+    return problems;
+  }
+
+  private BasePage getCheckedPage(final int pageNumber) throws IOException {
+    return database.getPageManager().getImmutablePage(new PageId(database, file.getFileId(), pageNumber), pageSize, false, true);
   }
 
   protected MutablePage setCompactedTotalPages() throws IOException {

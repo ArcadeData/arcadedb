@@ -1339,6 +1339,15 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       if (!problems.isEmpty())
         problems.add(0, "the physical key order does not match the current comparator, the index must be rebuilt");
 
+      if (subIndex != null && problems.size() < maxProblems) {
+        // Issue #16394: the pages of a compaction killed half way, published by a later one
+        final List<String> unwrittenRoots = subIndex.checkSeriesRoots(maxProblems - problems.size());
+        if (!unwrittenRoots.isEmpty()) {
+          problems.add("the compacted pages are incomplete, the index must be rebuilt");
+          problems.addAll(unwrittenRoots);
+        }
+      }
+
       return problems;
     });
   }
