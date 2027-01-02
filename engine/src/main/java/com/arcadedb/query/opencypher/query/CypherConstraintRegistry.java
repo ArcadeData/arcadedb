@@ -483,8 +483,8 @@ final class CypherConstraintRegistry {
   /**
    * Undoes what a dropped index declared for itself on the type it was on ({@link #indexTypeName}, read before the drop): the
    * declarations are removed unless something else needs them, which is a constraint over the property, another index that cannot do
-   * without them, or anything the declaration carries besides its type ({@link #releaseDeclaration}). Called after the index is gone. Only the marker of that type is read: a stale marker of the same
-   * name on another type is not the dropped index's.
+   * without them, or anything the declaration carries besides its type ({@link #releaseDeclaration}). Called after the index is gone.
+   * Only the marker of that type is read: a stale marker of the same name on another type is not the dropped index's.
    */
   static void releaseIndexDeclaration(final Schema schema, final String typeName, final String indexName) {
     if (typeName == null || !schema.existsType(typeName))

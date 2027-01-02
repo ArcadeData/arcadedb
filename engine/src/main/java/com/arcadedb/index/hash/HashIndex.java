@@ -47,6 +47,7 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.IndexBuilder;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.LocalSchema;
@@ -562,6 +563,13 @@ public class HashIndex implements IndexInternal {
     updateCaseInsensitiveKeys();
   }
 
+  /** See {@link LSMTreeIndex#checkKeysOfDeclaredProperties}: such an index goes on converting its keys as the build that wrote it. */
+  public void checkKeysOfDeclaredProperties(final DocumentType type, final JSONObject indexJSON) {
+    if (canonicalKeys && !indexJSON.getBoolean(LSMTreeIndex.CANONICAL_DECLARED_KEYS, false)
+        && LSMTreeIndexAbstract.hasTextKeyOfTypedProperty(type, metadata.propertyNames, getBinaryKeyTypes()))
+      canonicalKeys = false;
+  }
+
   /**
    * Whether every entry of this index is under its canonical key (issue #14794): false for an index whose schema entry an older build
    * wrote, until a {@code REBUILD INDEX}.
@@ -917,8 +925,12 @@ public class HashIndex implements IndexInternal {
     json.put("unique", isUnique());
     if (metadata.hasAnyCaseInsensitive())
       json.put("collations", metadata.collations);
-    if (canonicalKeys)
+    if (canonicalKeys) {
       json.put(LSMTreeIndex.CANONICAL_KEYS, true);
+      if (getTypeName() != null && LSMTreeIndexAbstract.hasTextKeyOfTypedProperty(getDatabase().getSchema().getTypeOrNull(getTypeName()),
+          getPropertyNames(), getBinaryKeyTypes()))
+        json.put(LSMTreeIndex.CANONICAL_DECLARED_KEYS, true);
+    }
     subMillisKeys.save(json, getBinaryKeyTypes());
     return json;
   }

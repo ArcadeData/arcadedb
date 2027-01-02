@@ -1018,6 +1018,23 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     return property == null || property.getType() != Type.STRING;
   }
 
+  /**
+   * Whether an index has a STRING key over a property declared with another type. A build before #15553 wrote the numbers and the lists
+   * of such a key under their Java text ("2.0"), whatever the entry of the index in the schema says of its keys: see
+   * {@link LSMTreeIndex#CANONICAL_DECLARED_KEYS}.
+   */
+  public static boolean hasTextKeyOfTypedProperty(final DocumentType type, final List<String> propertyNames, final byte[] keyTypes) {
+    if (type == null || propertyNames == null || keyTypes == null)
+      return false;
+    for (int i = 0; i < keyTypes.length && i < propertyNames.size(); ++i)
+      if (keyTypes[i] == BinaryTypes.TYPE_STRING) {
+        final Property property = type.getPolymorphicPropertyIfExists(propertyNames.get(i));
+        if (property != null && property.getType() != Type.STRING)
+          return true;
+      }
+    return false;
+  }
+
   /** The bounds of a range as a page is probed with them, null for an open side. */
   record ProbeRange(Object[] lower, boolean lowerInclusive, Object[] upper, boolean upperInclusive) {
   }

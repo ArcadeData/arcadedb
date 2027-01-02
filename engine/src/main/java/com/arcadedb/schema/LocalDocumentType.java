@@ -55,6 +55,8 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnarIndex;
+import com.arcadedb.index.hash.HashIndex;
+import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -2675,11 +2677,13 @@ public class LocalDocumentType implements DocumentType {
    * Removes the declaration of a property and leaves its indexes in place, over a property that is not declared any more: what dropping
    * an openCypher type constraint asks for, where SQL {@code DROP PROPERTY} refuses (issue #15553). An index built before the property
    * was declared keys it as text and stays as it is. One built over the declaration has keys of its type, which no value of another type
-   * fits: it is built again with the text keys an undeclared property has.
+   * fits: it is built again with the text keys an undeclared property has. So is one an older build wrote, which may spell the key of a
+   * number in a way another number equal to it is not looked up under.
    * <p>
    * Refused as {@link #dropProperty} refuses it, except for the key indexes (LSM_TREE, HASH) and the full-text ones, which are the kinds
    * an undeclared property can have. An index that cannot be built again is put back as it was, with the declaration, and the call fails.
-   * Everything runs in one frame, as the replacement of an index does: under the write lock, and as one schema entry under HA.
+   * Everything runs in one frame, as the replacement of an index does: under the write lock, which an index built again over a large
+   * type holds for the time of its build, and as one schema entry under HA.
    *
    * @return the property removed, {@code null} if the type does not declare it
    */
@@ -2696,7 +2700,8 @@ public class LocalDocumentType implements DocumentType {
           return null;
 
         final List<TypeIndex> indexes = new ArrayList<>();
-        final List<PendingIndexRebuild> typed = new ArrayList<>();
+        // the indexes to build again, each with the type of its keys
+        final Map<PendingIndexRebuild, Type> keyTypes = new LinkedHashMap<>();
         for (final TypeIndex index : getAllIndexes(true))
           if (index.getPropertyNames().contains(propertyName))
             indexes.add(index);
@@ -2709,14 +2714,23 @@ public class LocalDocumentType implements DocumentType {
             throw new SchemaException("Cannot remove the declaration of the property '" + name + "." + propertyName + "' because the "
                 + kind + " index '" + index.getName() + "' needs it");
           // the definition is taken while the property is declared: afterwards it would record the type of the keys as the one to keep
-          if (kind != Schema.INDEX_TYPE.FULL_TEXT && index.getKeyTypes()[index.getPropertyNames().indexOf(propertyName)] != Type.STRING)
-            typed.add(PendingIndexRebuild.of(index));
+          if (kind == Schema.INDEX_TYPE.FULL_TEXT)
+            continue;
+          final Type keyType = index.getKeyTypes()[index.getPropertyNames().indexOf(propertyName)];
+          if (keyType != Type.STRING || mayHoldOldSpellings(index))
+            keyTypes.put(PendingIndexRebuild.of(index), keyType);
         }
         checkPropertyCanBeDropped(propertyName, indexes);
 
         removeProperty(propertyName);
-        // a type that still reads the declaration of a super type keeps the keys of that one
-        typed.removeIf(index -> schema.getType(index.typeName()).getPolymorphicPropertyIfExists(propertyName) != null);
+        // a type that still reads the declaration of a super type keeps the keys of that one, unless it is of another type: a schema
+        // written by an older version can have both
+        final List<PendingIndexRebuild> typed = new ArrayList<>(keyTypes.size());
+        for (final Map.Entry<PendingIndexRebuild, Type> entry : keyTypes.entrySet()) {
+          final Property remaining = schema.getType(entry.getKey().typeName()).getPolymorphicPropertyIfExists(propertyName);
+          if (remaining == null || remaining.getType() != entry.getValue())
+            typed.add(entry.getKey());
+        }
         boolean dropped = false;
         try {
           dropIndexesOf(typed);
@@ -2750,6 +2764,15 @@ public class LocalDocumentType implements DocumentType {
     if (refusal[0] != null)
       throw refusal[0];
     return removed;
+  }
+
+  /** Whether a bucket index may hold a number or a list under the text an older build keyed it by. */
+  private static boolean mayHoldOldSpellings(final TypeIndex index) {
+    for (final IndexInternal bucketIndex : index.getIndexesOnBuckets())
+      if (bucketIndex instanceof LSMTreeIndex lsmTree ? lsmTree.mayHoldLegacyKeys()
+          : bucketIndex instanceof HashIndex hash && !hash.hasCanonicalKeys())
+        return true;
+    return false;
   }
 
   /** Drops the indexes of these definitions, those still there: all of them or none. */

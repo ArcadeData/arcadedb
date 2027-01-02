@@ -19,17 +19,28 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.lsm.LSMTreeIndex;
+import com.arcadedb.index.lsm.LegacyKeyIndexes;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeIndexBuilder;
+import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -40,7 +51,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Issue #15553: dropping a type constraint over a property an index uses left the property declared with the type of the constraint, so
  * every later write was still converted to it ({@code 3.5} stored as {@code 3}).
  *
- * @author Luca Garulli (l.garulli@arcadedata.com)
+ * @author lvca (l.garulli@arcadedata.com)
  */
 class CypherDropTypedConstraintOverIndexTest extends TestHelper {
   private static final String UNIQUE = "CREATE CONSTRAINT u FOR (n:P) REQUIRE n.v IS UNIQUE";
@@ -266,6 +277,106 @@ class CypherDropTypedConstraintOverIndexTest extends TestHelper {
     database.async().waitCompletion();
     command("CREATE (n:P {v: 3.5})");
     assertHeldOnce("3", "3.5");
+  }
+
+  /**
+   * An index a build before this issue wrote while the property was declared: 2.0 is under "2.0", and nothing in its schema entry tells.
+   * The entry is found, removed and compared under the declaration, and after it.
+   */
+  @ParameterizedTest
+  @CsvSource({ "LSM_TREE, 2.0, false", "HASH, 2.0, false", "LSM_TREE, '[2.0, 3]', true", "HASH, '[2.0, 3]', true" })
+  void anEntryAnOlderBuildSpelledAnotherWay(final Schema.INDEX_TYPE kind, final String value, final boolean list) throws IOException {
+    database.command("sql", "CREATE VERTEX TYPE P").close();
+    final TypeIndexBuilder builder = database.getSchema().buildTypeIndex("P", new String[] { "v" })
+        .withDefaultKeyTypesForUndeclaredProperties(new Type[] { Type.STRING });
+    builder.withType(kind).withUnique(true).create();
+    assertThat(index().getKeyTypes()).as("keys of a property nothing declares").containsExactly(Type.STRING);
+    command("CREATE CONSTRAINT t FOR (n:P) REQUIRE n.v IS :: " + (list ? "LIST<ANY>" : "FLOAT"));
+    command("CREATE (n:P {id: 1, v: " + value + "})");
+    command("CREATE (n:P {id: 2, v: " + (list ? "[5.0]" : "5.0") + "})");
+    replaceEntry(1, value);
+    replaceEntry(2, list ? "[5.0]" : "5.0");
+    reopenAsTheOlderBuildLeftIt();
+
+    assertHeldOnce(value);
+    command("MATCH (n:P {id: 2}) DELETE n");
+    command("CREATE (n:P {id: 3, v: " + (list ? "[5.0]" : "5.0") + "})");
+    assertHeldOnce(value, list ? "[5.0]" : "5.0");
+
+    command("DROP CONSTRAINT t");
+    assertThat(type().existsProperty("v")).isFalse();
+    assertHeldOnce(value, list ? "[2, 3]" : "2", list ? "[5]" : "5");
+    command("MATCH (n:P {id: 1}) DELETE n");
+    command("CREATE (n:P {v: " + value + "})");
+    assertHeldOnce(value);
+
+    database.close();
+    database = factory.open();
+    assertHeldOnce(value, list ? "[2, 3]" : "2", list ? "[5]" : "5");
+  }
+
+  /** What this build writes under the declaration is under one spelling, which a reopen knows: nothing is read twice. */
+  @Test
+  void anIndexOfThisBuildHoldsNoOldSpelling() {
+    command(UNIQUE);
+    command("CREATE CONSTRAINT t FOR (n:P) REQUIRE n.v IS :: FLOAT");
+    command("CREATE (n:P {v: 2.0})");
+    database.close();
+    database = factory.open();
+    assertThat(index().getKeyTypes()).containsExactly(Type.STRING);
+    for (final IndexInternal bucketIndex : index().getIndexesOnBuckets())
+      assertThat(((LSMTreeIndex) bucketIndex).mayHoldLegacyKeys()).isFalse();
+    assertHeldOnce("2.0");
+  }
+
+  /** A schema an older build wrote can declare the property in a super type too, with another type: the index takes the keys of that one. */
+  @Test
+  void theDeclarationOfASuperTypeWithAnotherType() throws IOException {
+    database.command("sql", "CREATE VERTEX TYPE Base").close();
+    database.command("sql", "CREATE VERTEX TYPE P EXTENDS Base").close();
+    command("CREATE CONSTRAINT t FOR (n:P) REQUIRE n.v IS :: INTEGER");
+    command(UNIQUE);
+    command("CREATE (n:P {v: 3})");
+    assertThat(index().getKeyTypes()).containsExactly(Type.LONG);
+    database.close();
+    final Path schemaFile = Path.of(getDatabasePath(), LocalSchema.SCHEMA_FILE_NAME);
+    final JSONObject schema = new JSONObject(Files.readString(schemaFile));
+    schema.getJSONObject("types").getJSONObject("Base")
+        .put("properties", new JSONObject().put("v", new JSONObject().put("type", "DOUBLE")));
+    Files.writeString(schemaFile, schema.toString());
+    database = factory.open();
+    assertThat(database.getSchema().getType("Base").getProperty("v").getType()).isEqualTo(Type.DOUBLE);
+
+    command("DROP CONSTRAINT t");
+    assertThat(type().existsProperty("v")).isFalse();
+    assertThat(index().getKeyTypes()).containsExactly(Type.DOUBLE);
+    command("CREATE (n:P {v: 3.5})");
+    assertHeldOnce("3", "3.5");
+  }
+
+  /** Puts the record {@code id} under the text of {@code value} in its bucket index, in place of its entry. */
+  private void replaceEntry(final int id, final String value) {
+    final Object key;
+    try (final ResultSet rs = database.query("opencypher", "RETURN " + value + " AS v")) {
+      key = rs.next().getProperty("v");
+    }
+    final RID rid;
+    try (final ResultSet rs = database.query("sql", "SELECT FROM P WHERE id = " + id)) {
+      rid = rs.next().getIdentity().orElseThrow();
+    }
+    database.transaction(() -> {
+      for (final IndexInternal bucketIndex : index().getIndexesOnBuckets())
+        if (bucketIndex.getAssociatedBucketId() == rid.getBucketId()) {
+          bucketIndex.remove(new Object[] { key }, rid);
+          bucketIndex.put(new Object[] { value }, new RID[] { rid });
+        }
+    });
+  }
+
+  private void reopenAsTheOlderBuildLeftIt() throws IOException {
+    database.close();
+    LegacyKeyIndexes.forgetMarker(getDatabasePath(), LSMTreeIndex.CANONICAL_DECLARED_KEYS);
+    database = factory.open();
   }
 
   private TypeIndex index() {
