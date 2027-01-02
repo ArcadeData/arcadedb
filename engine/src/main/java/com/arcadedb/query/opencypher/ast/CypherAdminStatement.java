@@ -25,14 +25,16 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * AST node for Cypher admin statements: user management, executed directly against the security manager, and
+ * AST node for Cypher admin statements: user management, executed directly against the security manager,
  * {@code SHOW TRANSACTIONS} / {@code TERMINATE TRANSACTIONS} (issue #9689), executed against the server's registry of
- * running statements. Both bypass the normal query execution pipeline.
+ * running statements, and {@code SHOW SETTINGS}, executed against the server's configuration. All bypass the normal
+ * query execution pipeline.
  */
 public class CypherAdminStatement implements CypherStatement {
 
   public enum Kind {
-    SHOW_USERS, SHOW_CURRENT_USER, CREATE_USER, DROP_USER, ALTER_USER, SHOW_TRANSACTIONS, TERMINATE_TRANSACTIONS
+    SHOW_USERS, SHOW_CURRENT_USER, CREATE_USER, DROP_USER, ALTER_USER, SHOW_TRANSACTIONS, TERMINATE_TRANSACTIONS,
+    SHOW_SETTINGS
   }
 
   private final Kind kind;
@@ -109,19 +111,33 @@ public class CypherAdminStatement implements CypherStatement {
   }
 
   /**
+   * True for {@code SHOW SETTINGS}: it reads the server's configuration and writes no data, so an HA replica answers it
+   * itself rather than forwarding it to the leader, the same rule {@code SHOW TRANSACTIONS} follows.
+   */
+  public boolean isSettingsCommand() {
+    return kind == Kind.SHOW_SETTINGS;
+  }
+
+  /**
    * True for {@code SHOW/TERMINATE TRANSACTIONS}: they read and write no data, and each server lists and stops its own
    * statements, so an HA replica runs them itself rather than forwarding them to the leader - the same rule the HTTP
    * {@code list queries} / {@code terminate query} commands follow.
+   * <p>
+   * {@code SHOW SETTINGS} reads the server's configuration and writes no data either, so it follows the same rule.
    */
   @Override
   public boolean isReadOnly() {
-    return isTransactionsCommand();
+    return isTransactionsCommand() || isSettingsCommand();
   }
 
-  /** Every one of them is an administration operation, the read-only {@code SHOW/TERMINATE TRANSACTIONS} included. */
+  /**
+   * Every one of them is an administration operation, the read-only {@code SHOW/TERMINATE TRANSACTIONS} included, except
+   * {@code SHOW SETTINGS}: it reads the server's configuration and writes no data, so it is a READ, and a client that only reads
+   * the server's settings does not need the administrative permission.
+   */
   @Override
   public Set<OperationType> getOperationTypes() {
-    return CollectionUtils.singletonSet(OperationType.ADMIN);
+    return CollectionUtils.singletonSet(isSettingsCommand() ? OperationType.READ : OperationType.ADMIN);
   }
 
   // All structural query accessors (getMatchClauses, getReturnClause, hasCreate, ...) inherit the

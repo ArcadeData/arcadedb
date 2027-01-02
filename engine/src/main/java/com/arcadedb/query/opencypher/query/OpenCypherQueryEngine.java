@@ -317,6 +317,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       if (!explain && statement instanceof CypherAdminStatement admin && admin.isTransactionsCommand())
         return executeAdmin(admin, actualQuery, effectiveParameters);
 
+      // SHOW SETTINGS reads no data either, and is answered from the server's configuration, not by a plan
+      if (!explain && statement instanceof CypherAdminStatement admin && admin.isSettingsCommand())
+        return executeAdmin(admin, actualQuery, effectiveParameters);
+
       // An EXPLAIN of a statement that is run directly, not planned, describes it and runs nothing, as in Neo4j (issue #13927)
       if (explain && isRunWithoutPlan(statement))
         return explainCommandOnly(statement);
@@ -1919,6 +1923,11 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (admin.isTransactionsCommand())
       return new CypherTransactionsCommand(database, EXPRESSION_EVALUATOR, query, parameters).execute(admin);
 
+    // SHOW SETTINGS reads the server's configuration, not the security manager: every user may run it, the way every
+    // user may run SHOW TRANSACTIONS
+    if (admin.isSettingsCommand())
+      return new CypherSettingsCommand(database, query, parameters).execute(admin);
+
     final SecurityManager security = database.getSecurity();
     if (security == null)
       throw new CommandExecutionException("User management commands require server mode");
@@ -1975,9 +1984,12 @@ public class OpenCypherQueryEngine implements QueryEngine {
     return resultSet;
   }
 
-  /** Whether the statement reads or changes the users of the server: everything but SHOW CURRENT USER and the TRANSACTIONS ones. */
+  /**
+   * Whether the statement reads or changes the users of the server: everything but SHOW CURRENT USER, the TRANSACTIONS ones and
+   * SHOW SETTINGS.
+   */
   private static boolean managesUsers(final CypherAdminStatement admin) {
-    return admin.getKind() != CypherAdminStatement.Kind.SHOW_CURRENT_USER && !admin.isTransactionsCommand();
+    return admin.getKind() != CypherAdminStatement.Kind.SHOW_CURRENT_USER && !admin.isTransactionsCommand() && !admin.isSettingsCommand();
   }
 
   /**

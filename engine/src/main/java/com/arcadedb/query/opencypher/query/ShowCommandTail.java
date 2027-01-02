@@ -96,6 +96,17 @@ public final class ShowCommandTail {
   }
 
   /**
+   * Whether the tail of the command starts with {@code YIELD}, as opposed to a bare {@code WHERE} or no tail at all. Read from the tokens,
+   * so a {@code YIELD} inside a string literal, a comment or a backquoted name does not count.
+   */
+  public static boolean hasYield(final String query) {
+    if (query == null)
+      return false;
+    final List<Token> tail = tailOf(tokenize(query));
+    return tail != null && !tail.isEmpty() && tail.get(0).getType() == Cypher25Lexer.YIELD;
+  }
+
+  /**
    * The database a {@code SHOW DATABASE[S] [name | $parameter]} command selects: what stands between the keywords and the
    * {@code YIELD}/{@code WHERE} tail, which is checked against the grammar, so text that is no part of the command is refused
    * rather than ignored.

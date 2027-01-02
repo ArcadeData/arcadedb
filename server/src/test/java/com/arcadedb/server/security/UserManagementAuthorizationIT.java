@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.security;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -75,6 +76,30 @@ class UserManagementAuthorizationIT extends BaseGraphServerTest {
     // What concerns the database, and the user itself, stays available
     assertThat(run(basic(DB_ADMIN, PASSWORD), "opencypher", "SHOW CURRENT USER").statusCode()).isEqualTo(200);
     assertThat(run(basic(DB_ADMIN, PASSWORD), "js", "1 + 1").statusCode()).isEqualTo(200);
+  }
+
+  /** SHOW SETTINGS is open to every user, but only the server administrator reads the users the default databases name. */
+  @Test
+  void onlyTheServerAdministratorReadsTheDefaultDatabasesSetting() throws Exception {
+    final GlobalConfiguration setting = GlobalConfiguration.SERVER_DEFAULT_DATABASES;
+    final Object previous = setting.getValue();
+    final boolean wasChanged = setting.isChanged();
+    setting.setValue("shop[alice:secret:admin]");
+    try {
+      final String query = "SHOW SETTINGS YIELD name, value WHERE name = 'server.defaultDatabases'";
+      final HttpResponse<String> asDatabaseAdmin = run(basic(DB_ADMIN, PASSWORD), "opencypher", query);
+      assertThat(asDatabaseAdmin.statusCode()).as(asDatabaseAdmin.body()).isEqualTo(200);
+      assertThat(asDatabaseAdmin.body()).contains("*****").doesNotContain("alice").doesNotContain("shop");
+
+      final HttpResponse<String> asServerAdmin = run(root(), "opencypher", query);
+      assertThat(asServerAdmin.statusCode()).as(asServerAdmin.body()).isEqualTo(200);
+      assertThat(asServerAdmin.body()).contains("alice").doesNotContain("secret");
+    } finally {
+      if (wasChanged)
+        setting.setValue(previous);
+      else
+        setting.reset();
+    }
   }
 
   @Test
