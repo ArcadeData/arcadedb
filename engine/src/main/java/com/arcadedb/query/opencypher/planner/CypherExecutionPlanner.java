@@ -21,7 +21,7 @@ package com.arcadedb.query.opencypher.planner;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.query.opencypher.LoadCSVRowContext;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
@@ -191,17 +191,95 @@ public class CypherExecutionPlanner {
     return route == LegacyRoute.MATCH_AFTER_NON_MATCH || route == LegacyRoute.WRITE_AFTER_ROW_SOURCE
         || route == LegacyRoute.CALL_OR_FOREACH || route == LegacyRoute.SEVERAL_MERGES_OR_MERGE_WITH_DELETE
         || (route == null && (MatchSegment.splitsARun(statement.getClausesInOrder())
-        || joinsItsPartsInOrder(statement.getMatchClauses())));
+        || joinsItsPartsInOrder(statement.getMatchClauses(), database)));
   }
 
   /**
    * Whether the parts of the pattern are joined one after the other, which only a run does: a quantified group reads another of them,
-   * whose names prune its walk then, a shortest path is searched for between their nodes, or a filter compares one with a named path of
-   * another, which finds its nodes by the path then (#15593).
+   * whose names prune its walk then, a shortest path is searched for between their nodes, a filter compares one with a named path of
+   * another, which finds its nodes by the path then, or the few rows of one are the keys of an index on the other (#15593).
    */
-  public static boolean joinsItsPartsInOrder(final List<MatchClause> matches) {
+  public static boolean joinsItsPartsInOrder(final List<MatchClause> matches, final DatabaseInternal database) {
     return ShortestPathOrder.hasShortestPath(matches) || aGroupReadsAnotherPart(matches)
-        || matches != null && MatchSegment.joinsOnAPath(matches);
+        || matches != null && (MatchSegment.joinsOnAPath(matches) || anEarlierPartGivesTheKeyOf(matches, database));
+  }
+
+  /**
+   * Whether a pattern an index finds by a value of the statement gives the key of an index on a node of a pattern written after it, which
+   * has relationships and which no node joins to it. Planned apart, the later one would be read whole to be joined.
+   */
+  private static boolean anEarlierPartGivesTheKeyOf(final List<MatchClause> matches, final DatabaseInternal database) {
+    final List<PathPattern> patterns = new ArrayList<>();
+    final Map<String, String> labels = new HashMap<>();
+    for (final MatchClause match : matches)
+      for (final PathPattern pattern : patternsOf(match)) {
+        patterns.add(pattern);
+        for (final NodePattern node : pattern.getNodes())
+          if (node.getVariable() != null && node.getLabels() != null && node.getLabels().size() == 1 && !node.hasDynamicLabels())
+            labels.putIfAbsent(node.getVariable(), node.getFirstLabel());
+      }
+    if (patterns.size() < 2 || labels.isEmpty() || patterns.stream().allMatch(PathPattern::isSingleNode))
+      return false;
+
+    // By the variable of a node an index can find, the names each value it is found by reads: none for a value of the statement
+    final Map<String, List<Set<String>>> sought = new HashMap<>();
+    for (final MatchClause match : matches) {
+      for (final PathPattern pattern : patternsOf(match))
+        for (final NodePattern node : pattern.getNodes())
+          if (node.getVariable() != null && node.hasProperties())
+            for (final Map.Entry<String, Object> entry : node.getProperties().entrySet())
+              addSought(sought, node.getVariable(), entry.getKey(), entry.getValue(), labels, database);
+      if (match.getWhereClause() != null && match.getWhereClause().getConditionExpression() != null)
+        for (BooleanExpression conjunct : WhereClause.conjuncts(match.getWhereClause().getConditionExpression())) {
+          while (conjunct instanceof BooleanWrapperExpression wrapper)
+            conjunct = wrapper.getBooleanExpression();
+          if (conjunct instanceof ComparisonExpression equality && equality.getOperator() == ComparisonExpression.Operator.EQUALS) {
+            if (equality.getLeft() instanceof PropertyAccessExpression left)
+              addSought(sought, left.getVariableName(), left.getPropertyName(), equality.getRight(), labels, database);
+            if (equality.getRight() instanceof PropertyAccessExpression right)
+              addSought(sought, right.getVariableName(), right.getPropertyName(), equality.getLeft(), labels, database);
+          }
+        }
+    }
+    if (sought.size() < 2)
+      return false;
+
+    for (int i = 1; i < patterns.size(); i++) {
+      if (patterns.get(i).isSingleNode())
+        continue;
+      final List<PathPattern> apart = patternsApartFrom(patterns.get(i), patterns, Set.of());
+      for (final PathPattern earlier : patterns.subList(0, i)) {
+        if (!apart.contains(earlier)
+            || pathVariables(earlier).stream().noneMatch(node -> sought.getOrDefault(node, List.of()).stream().anyMatch(Set::isEmpty)))
+          continue;
+        final Set<String> names = new HashSet<>();
+        addNamesOf(earlier, names);
+        if (pathVariables(patterns.get(i)).stream().anyMatch(
+            node -> sought.getOrDefault(node, List.of()).stream().anyMatch(read -> !Collections.disjoint(read, names))))
+          return true;
+      }
+    }
+    return false;
+  }
+
+  /** Adds the names {@code value} reads to those of {@code variable}, when an index of its label finds the node by {@code property}. */
+  private static void addSought(final Map<String, List<Set<String>>> sought, final String variable, final String property,
+      final Object value, final Map<String, String> labels, final DatabaseInternal database) {
+    final String label = labels.get(variable);
+    if (label == null || !(database.getSchema().getTypeOrNull(label) instanceof VertexType type))
+      return;
+    Set<String> names = Set.of();
+    if (value instanceof Expression expression) {
+      final CypherReferencedVariables reads = CypherReferencedVariables.of(expression);
+      if (!reads.isComplete())
+        return;
+      names = reads.getNames();
+    }
+    for (final TypeIndex index : WithoutKeyIndexes.filterReadyForQueries(type.getAllIndexes(true)))
+      if (property.equals(index.getPropertyNames().getFirst())) {
+        sought.computeIfAbsent(variable, ignored -> new ArrayList<>(2)).add(names);
+        return;
+      }
   }
 
   /**

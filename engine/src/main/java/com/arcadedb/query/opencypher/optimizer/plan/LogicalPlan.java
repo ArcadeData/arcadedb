@@ -392,14 +392,14 @@ public class LogicalPlan {
   }
 
   /**
-   * {@code -[r:R*1..3 WHERE f]-} as the group it is the short form of, {@code (()-[r:R WHERE f]-()){1,3}}: its walk tests a condition as
+   * {@code -[r:R*1..3 WHERE f]-} as the group it is the short form of, {@code (()-[r:R]-() WHERE f){1,3}}: its walk tests a condition as
    * soon as what it reads is bound, and leaves the one that reads a name bound later to the finished row (#15593).
    */
   private static QuantifiedPathPattern asGroup(final RelationshipPattern written) {
     final NodePattern any = new NodePattern(null, null, null);
     return new QuantifiedPathPattern(new PathPattern(any, new RelationshipPattern(written.getVariable(), written.getTypes(),
-        written.getDirection(), written.getProperties(), written.getPropertiesParameterName(), null, null, written.getWhereExpression()),
-        any), null, written.getEffectiveMinHops(), written.getMaxHops());
+        written.getDirection(), written.getProperties(), written.getPropertiesParameterName(), null, null), any),
+        written.getWhereExpression(), written.getEffectiveMinHops(), written.getMaxHops());
   }
 
   private static RelationshipPattern withoutFilter(final RelationshipPattern written) {

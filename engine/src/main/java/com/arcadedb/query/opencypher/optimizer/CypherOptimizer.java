@@ -275,7 +275,7 @@ public class CypherOptimizer {
       final MatchSegment segment, final Map<String, Object> parameters, final boolean readsViews) {
     final List<MatchClause> matches = statement.getMatchClauses();
     final boolean whole = !segment.readsInputRows() && !segment.isOptional() && matches != null && segment.matches().size() == matches.size()
-        && !CypherExecutionPlanner.joinsItsPartsInOrder(matches);
+        && !CypherExecutionPlanner.joinsItsPartsInOrder(matches, database);
     return new CypherOptimizer(database, statement, parameters, whole ? null : segment, readsViews);
   }
 
@@ -404,7 +404,7 @@ public class CypherOptimizer {
     // One with a quantified group that reads another part of the pattern has its parts joined one after the other as well, from the
     // one empty row: planned apart, nothing would prune the walk of the group, which may have no upper bound (#16375). So has one with a
     // shortest path, which is searched for between nodes of any of them
-    if (segment != null && (segment.readsInputRows() || CypherExecutionPlanner.joinsItsPartsInOrder(segment.matches())))
+    if (segment != null && (segment.readsInputRows() || CypherExecutionPlanner.joinsItsPartsInOrder(segment.matches(), database)))
       return planFromInputRows(logicalPlan);
 
     // Handle independent node-only patterns whether they are written as separate MATCH clauses or

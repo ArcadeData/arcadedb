@@ -105,6 +105,12 @@ class CypherMatchLastRoutesBenchmark extends TestHelper {
         "MATCH (a:A {id: $id})-[r:R]->(b), (c:B {id: 3})<-[s:T]-(d)-[t:R WHERE t.w < a.w0]->(e) RETURN e.id", 100);
     measure("parts, multi-hop", "MATCH (a:A {id: $id})-[:R]->(b), (c:B {id: 3})<-[:T]-(d) MATCH (b)-[:R]->(e) RETURN e.id, d.id", ONE_ROW);
     measure("parts, multi-hop, labels", "MATCH (a:A)-[:S]->(b), (c:B {id: $id})<-[:T]-(d)-[:R]->(e) RETURN count(*)", 100);
+    measure("parts, one gives a key",
+        "MATCH (a:A {id: $id})-[:R]->(b), (c:B {id: b.x})<-[s:T WHERE s.y IS NULL]-(d) RETURN d.id", 100);
+    measure("parts, no filter, a key", "MATCH (a:A {id: $id})-[:R]->(b), (c:B {id: b.x})<-[:T]-(d) RETURN d.id", 100);
+    measure("parts, counted", "MATCH (a:A {id: $id})-[r:R]->(b)-[s:R WHERE s.w < 20]->(d), (c:B {id: 3}) RETURN count(*)", ONE_ROW);
+    measure("parts, counted, no filter", "MATCH (a:A {id: $id})-[:R]->(b), (c:B {id: 3}) WHERE b.x >= 0 RETURN count(*)", ONE_ROW);
+    measure("parts, counted, large", "MATCH (a:A)-[r:R]->(b)-[s:R]->(d), (c:B) WHERE d.x > 2 RETURN count(*)", 1);
     measure("joins on a path", "MATCH p = (a:A {id: $id})-[:R*1..3]->(b), (d:B {id: length(p)}) RETURN d.id", 100);
     measure("joins on a path, range", "MATCH p = (a:A {id: $id})-[:R*1..2]->(b), (d:B) WHERE d.id < length(p) RETURN d.id", 5);
     measure("a name bound later",

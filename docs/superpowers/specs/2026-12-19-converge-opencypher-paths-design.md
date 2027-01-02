@@ -293,6 +293,9 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - A run ends before a clause that binds a name a filter of the run reads as one of its own (the `b` in the body of an `EXISTS`), and before one that binds a name of a group of the run again.
    - Inside one clause, only the last group that binds a name puts it on the row. The relationships of all of them have to differ, which the steps did not check.
    - A part that a filter compares with a named path is joined after the path, which may look its nodes up.
+   - A run also ends before a clause that names a list of relationships of the run again, as it did for a single relationship.
+   - A part an index finds by a value of the statement is read first when it gives the key of an index on a part written after it, which is sought for each of its rows then. Planned apart, the later part was read whole to be joined.
+   - A count over parts that share nothing counts each part on its own. A part whose relationship filter reads another name is planned for it: the steps miss its rows.
    - `linenumber()` and `file()` count as names of the input row (`CypherReferencedVariables`).
    - A relationship variable of a shortest path that is bound already is refused by the plan too, with the error of the steps.
 

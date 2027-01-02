@@ -150,8 +150,8 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
   private static boolean startsFromItsRows(final List<ClauseEntry> clauses, final int first, final int last) {
     final Set<String> relationships = new HashSet<>();
     for (int i = first; i <= last; i++)
-      relationships.addAll(fixedRelationshipsOf(clauses.get(i).getTypedClause()));
-    if (!Collections.disjoint(relationships, fixedRelationshipsOf(clauses.get(last + 1).getTypedClause())))
+      relationships.addAll(relationshipsOf(clauses.get(i).getTypedClause()));
+    if (!Collections.disjoint(relationships, relationshipsOf(clauses.get(last + 1).getTypedClause())))
       return true;
 
     final MatchClause next = clauses.get(last + 1).getTypedClause();
@@ -188,13 +188,13 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
     return false;
   }
 
-  /** The names of the fixed-length relationships of {@code match}: one that walks many binds a list, which its operator compares. */
-  private static Set<String> fixedRelationshipsOf(final MatchClause match) {
+  /** The names of the relationships of {@code match}, and of the lists those of variable length bind. */
+  private static Set<String> relationshipsOf(final MatchClause match) {
     final Set<String> names = new HashSet<>();
     if (match.hasPathPatterns())
       for (final PathPattern path : match.getPathPatterns())
         for (final RelationshipPattern relationship : path.getRelationships())
-          if (relationship.getVariable() != null && !relationship.isVariableLength())
+          if (relationship.getVariable() != null)
             names.add(relationship.getVariable());
     return names;
   }

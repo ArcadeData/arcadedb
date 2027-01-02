@@ -657,6 +657,12 @@ public final class BothPaths {
         planned = plan.getSegment(i) != null;
       return plan;
     }
+
+    @Override
+    public PhysicalPlan planCountPart(final DatabaseInternal database, final CypherStatement part, final Map<String, Object> parameters,
+        final boolean readsViews) {
+      return legacy ? PhysicalPlan.ofSegments(Map.of()) : super.planCountPart(database, part, parameters, readsViews);
+    }
   }
 
   /** The legacy path: the optimizer has no plan, for the statement, for each of its runs of MATCH clauses and for each branch of a UNION. */

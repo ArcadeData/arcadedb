@@ -117,7 +117,11 @@ class CypherMatchLastRoutesTest extends TestHelper {
       for (final String end : new String[] { " RETURN *", " RETURN count(*) AS n", " RETURN DISTINCT c.id AS i" }) {
         if (inline.contains(" WITH s ") && end.contains("*") && !end.contains("count"))
           continue;
-        final List<String> rows = assertPlanned(inline.formatted(id) + end, where.formatted(id) + end);
+        // A relationship the filter needs no name for has one in the other statement only
+        final List<String> expected = new ArrayList<>(rows(database.query("opencypher", where.formatted(id) + end)));
+        if (!inline.contains("[s:"))
+          expected.replaceAll(row -> row.replaceFirst("\\bs=\\S+ ", ""));
+        final List<String> rows = assertPlannedRows(inline.formatted(id) + end, expected);
         anyRow |= !end.contains("count") && !rows.isEmpty();
       }
     assertThat(anyRow).as(inline).isTrue();
@@ -126,13 +130,17 @@ class CypherMatchLastRoutesTest extends TestHelper {
   /** The filter of an OPTIONAL MATCH drops its match, not the row. */
   @Test
   void theFilterOfAnOptionalMatch() {
-    for (final String[] filter : new String[][] { { "s:R WHERE s.w < a.x", "s:R", "s.w < a.x" }, { "s:R {w: r.w}", "s:R", "s.w = r.w" },
-        { ":R {w: r.w}", "s:R", "s.w = r.w" } })
-      for (final String clause : new String[] { "MATCH (a:A) OPTIONAL MATCH (a)-[r:T]->(b)-[%s]->(c:B)%s RETURN a, b, c",
-          "MATCH (a:A) OPTIONAL MATCH (c:B {id: a.id + 1})<-[%s]-(b)<-[r:T]-(a)%s RETURN a, b, c",
-          "OPTIONAL MATCH (a:A {id: 2})-[r:T]->(b)-[%s]->(c)%s RETURN a, b, c",
-          "MATCH (a:A)-[r:T]->(b) OPTIONAL MATCH (b)-[%s]->(c)%s RETURN a, b, c" })
-        assertPlanned(clause.formatted(filter[0], ""), clause.formatted(filter[1], " WHERE " + filter[2]));
+    for (final String clause : new String[] { "MATCH (a:A) OPTIONAL MATCH (a)-[r:T]->(b)-[%s]->(c)%s RETURN a, b, c",
+        "MATCH (a:A) OPTIONAL MATCH (c {x: a.x})<-[%s]-(b)<-[r:T]-(a)%s RETURN a, b, c",
+        "OPTIONAL MATCH (a:A {x: 2})-[r:T]->(b)-[%s]->(c)%s RETURN a, b, c",
+        "MATCH (a:A)-[r:T]->(b) OPTIONAL MATCH (b)-[%s]->(c)%s RETURN a, b, c" }) {
+      boolean anyMatch = false;
+      for (final String[] filter : new String[][] { { "s:R WHERE s.w < a.x", "s:R", "s.w < a.x" }, { "s:R {w: r.w}", "s:R", "s.w = r.w" },
+          { ":R {w: r.w}", "s:R", "s.w = r.w" } })
+        anyMatch |= assertPlanned(clause.formatted(filter[0], ""), clause.formatted(filter[1], " WHERE " + filter[2])).stream()
+            .anyMatch(row -> !row.contains("c=null"));
+      assertThat(anyMatch).as(clause).isTrue();
+    }
   }
 
   /** The filter of a relationship of variable length is asked of each relationship it walks. */
@@ -179,7 +187,7 @@ class CypherMatchLastRoutesTest extends TestHelper {
         "MATCH p = (a:A)-[:T]->(b) MATCH (d:B {id: size(nodes(p)) + 1}) RETURN %s",
         "MATCH (d:B {id: 3}) OPTIONAL MATCH p = (a:A)-[:R]->(b), (e:B {id: length(p)}) RETURN %s" })
       for (final String items : new String[] { "count(*) AS n", "p, d" })
-        assertPlannedAsTheSteps(clause.formatted(items));
+        assertThat(assertPlannedAsTheSteps(clause.formatted(items))).as(clause).isNotEmpty();
     assertThat(plan("MATCH p = (a:A)-[:R]->(b:B {id: 5}), (d:B {id: length(p)}) RETURN d")).containsPattern("(?s)IndexNestedLoopJoin|NodeIndexSeek\\(d");
   }
 
@@ -194,7 +202,7 @@ class CypherMatchLastRoutesTest extends TestHelper {
       "UNWIND [1, 2] AS k MATCH (a:A) WHERE COUNT { (a)-[:R]->(b) } > k MATCH (a)-[:T]->(b:B) RETURN k, a, b",
       "MATCH (a:A) WHERE COUNT { (a)-[:R]->(b) } > 0 MATCH (a)-[:T]->(b) WHERE COUNT { (b)-[:R]->(c) } > 0 MATCH (b)-[:R]->(c) RETURN a, b, c" })
   void aNameBoundByALaterClause(final String query) {
-    assertPlannedAsTheSteps(query);
+    assertThat(assertPlannedAsTheSteps(query)).as(query).isNotEmpty();
   }
 
   /** The names of a group bound again: the last one written is the one on the row. */
@@ -217,14 +225,60 @@ class CypherMatchLastRoutesTest extends TestHelper {
   @ParameterizedTest
   @ValueSource(strings = { "MATCH (a:A)-[r:R*1..2]->(b) WITH a, r MATCH (a)-[r*]->(c) RETURN a, c, r", "MATCH (a:A)-[r:R*1..2]->(b) WITH r MATCH (c)-[r*]->(d:B) RETURN c, d",
       "MATCH (a:A)-[r:R*1..2]->(b) WITH b, r MATCH (c)-[r*]->(b) RETURN b, c", "MATCH (a:A)-[r:R*1..2]->(b) WITH a, r MATCH (c)<-[r*]-(a) RETURN a, c",
-      "MATCH (a:A)-[r:R*1..2]->(b) WITH a, r MATCH (a)-[r*2..3]-(c) RETURN a, c", "MATCH (a:A)-[r:R*1..2]->(b) WITH a, r MATCH (a)-[r:T*]-(c) RETURN a, c",
+      "MATCH (a:A)-[r:R*1..2]->(b) WITH a, r MATCH (a)-[r*2..3]-(c) RETURN a, c", "MATCH (a:A)-[r:R*1..2]->(b) WITH a, r MATCH (a)-[r:R*]-(c) RETURN a, c",
       "MATCH (a:A)-[r:R*1..2]->(b) WITH a, r MATCH (a)-[r*]->(c)-[s:T]->(d) RETURN a, c, d, s", "MATCH (a:A)-[r:R*1..2]->(b) WITH a, r MATCH p = (a)-[r*]->(c) RETURN p",
       "MATCH (a:A)-[r:R*1..2]->(b) MATCH (a)-[r*]->(c) RETURN a, b, c", "MATCH (a:A)-[r:R*1..2]->(b) WITH a, r OPTIONAL MATCH (a)-[r*]->(c:B) RETURN a, c",
       "MATCH (a:A)-[r:R*1..2]->(b) WITH a, r MATCH (a)-[r* WHERE r.w > 1]->(c) RETURN a, c",
       "MATCH (a:A)-[r:R*1..2]->(b) RETURN a, COUNT { (a)-[r*]->(:B) } AS n", "MATCH (a:A)-[r:R*1..2]->(b) WITH r MATCH (c:B), (d)-[r*]->(c) RETURN c, d",
       "MATCH (a:A)-[r:R*1..2]->(b) WITH a, r MATCH (d)-[t:T]-(a)-[r*]->(c) RETURN a, c, d", "MATCH (a:A)-[r:R*1..2]->(b) WITH a, r MATCH (d)((k)-[t:T]-(o)){1,2}(a)-[r*]->(c) RETURN a, c, d" })
   void aListOfRelationshipsTheRowHolds(final String query) {
+    assertThat(assertPlannedAsTheSteps(query)).as(query).isNotEmpty();
+  }
+
+  /** A later clause names the list of relationships of an earlier one again: it walks exactly those, wherever the plan would start. */
+  @ParameterizedTest
+  @ValueSource(strings = { "MATCH (a:A)-[r:R*1..2 WHERE r.w >= a.x]->(b) MATCH (c:A {id: %d})-[r*1..2]->(b) RETURN a, b, c, r",
+      "MATCH (a:A)-[r:R*1..2]->(b) MATCH (c:A {id: %d})-[r*1..2]->(b) RETURN a, b, c, r",
+      "MATCH (a:A {id: %d})-[r:R*1..2]->(b), (c:B) MATCH (d)-[r*1..2]->(c) RETURN b, c, d, r",
+      "MATCH (a:A {id: %d})-[r:R*1..2]->(b) MATCH (c:B) MATCH (d)-[r*1..2]->(c) RETURN b, c, d, r",
+      "MATCH (a:A {id: %d})<-[r:R*0..2]-(b), (c:B) MATCH (d)-[r:R*0..2]-(c) RETURN b, c, d, r",
+      "MATCH (a:A {id: %d})-[r:R*1..2 {w: b.x}]->(b) MATCH (d)-[r*]->(c:B) RETURN a, b, c, d, r" })
+  void aLaterClauseWalksAListAgain(final String query) {
+    boolean anyRow = false;
+    for (int id = 0; id < NODES; id += 2) {
+      final String statement = query.formatted(id);
+      // The steps have no row for a filter that reads the far end, so the filter goes in the WHERE for them
+      final String onTheSteps = statement.replace(" WHERE r.w >= a.x]->(b)", "]->(b) WHERE all(e IN r WHERE e.w >= a.x)")
+          .replace(" {w: b.x}]->(b)", "]->(b) WHERE all(e IN r WHERE e.w = b.x)");
+      anyRow |= !assertPlannedRows(statement, rows(LegacySteps.query(database, onTheSteps))).isEmpty();
+    }
+    assertThat(anyRow).as(query).isTrue();
+  }
+
+  /** The rows of parts that share nothing are counted part by part: each part as the plan finds its rows. */
+  @ParameterizedTest
+  @ValueSource(strings = { "MATCH (a)<-[r:R*..2 WHERE r.w > b.x]-(b:A) MATCH (c)<-[:R]-(d:B) RETURN %s",
+      "MATCH (a:A)-[r:R WHERE r.w < b.x]->(b), (c:A) RETURN %s", "MATCH p = (a:A)-[r:R WHERE r.w < length(p) + 1]->(b), (c:A) RETURN %s",
+      "MATCH (a:A)-[s:R WHERE s.w < t.w]->(b)-[t:R]->(d) MATCH (c:B) RETURN %s" })
+  void theCountOfPartsIsTheCountOfTheirRows(final String query) {
+    final int rows = rows(database.query("opencypher", query.formatted("a"))).size();
+    assertThat(rows).as(query).isPositive();
+    for (final String count : new String[] { "count(*) AS n", "count(c) AS n" })
+      assertThat(rows(database.query("opencypher", query.formatted(count)))).as(query.formatted(count)).containsExactly("n=" + rows + " ");
+    assertThat(rows(database.query("opencypher", "RETURN COUNT { " + query.replace(" RETURN %s", "") + " } AS n"))).as("COUNT { %s }", query)
+        .containsExactly("n=" + rows + " ");
+  }
+
+  /** A part with few rows gives the key of an index on a node of a part after it: that one is sought for each row, not read whole. */
+  @ParameterizedTest
+  @ValueSource(strings = { "MATCH (a:A {id: 10})-[:R]->(b), (c:B {id: b.id + 1})-[s:R WHERE s.w >= b.x]->(d) RETURN a, b, c, d",
+      "MATCH (a:A {id: 10}), (c:B {id: a.id + 1})-[s:R {w: 1}]->(d) RETURN a, c, d",
+      "MATCH (a:A), (c:B)-[s:R*1..2 {w: 1}]->(d) WHERE a.id = 10 AND a.id + 1 = c.id RETURN a, c, d",
+      "MATCH (a:A {id: 10})-[:R]->(b), (c:B {id: a.id + 1})-[:R]->(d) MATCH (d)-[:R]->(e) RETURN a, b, c, d, e",
+      "MATCH (a:A {id: 10})-[:R]->(b), (c:B {id: a.id + 1})-[:R]->(d) RETURN a, b, c, d" })
+  void aPartIsSoughtByTheRowsOfAnother(final String query) {
     assertPlannedAsTheSteps(query);
+    assertThat(plan(query)).as(query).contains("IndexNestedLoopJoin").doesNotContain("ValueHashJoin");
   }
 
   /** A filter of that walk reads the node the walk goes to. */
@@ -249,11 +303,11 @@ class CypherMatchLastRoutesTest extends TestHelper {
   /** Patterns of several hops that share no node. */
   @ParameterizedTest
   @ValueSource(strings = { "MATCH (a:A {id: 10})-[:R]-(b), (c:A {id: 12})-[:R]-(d) MATCH (b)--(e) RETURN b, d, e",
-      "MATCH (a:A)-[r:R]->(b), (c:B)-[s:R]->(d) MATCH (b)-[t:T]->(e) WHERE c.x = a.x RETURN a, b, c, d, e",
+      "MATCH (a:A)-[r:R]->(b), (c:B)-[s:R]->(d) MATCH (b)-[t:T]->(e) WHERE c.x = a.x + 1 RETURN a, b, c, d, e",
       "MATCH (a:A)-[:R]->(b), (c:B {id: b.id})-[:T]->(d) MATCH (b)--(e) RETURN a, b, c, d, e",
       "MATCH (a:A)-[r:T]->(b), (c:B)-[s:T]->(d) MATCH (e:B {id: 3}) WHERE r.w = s.w RETURN a, b, c, d, e" })
   void patternsOfSeveralHopsThatShareNoNode(final String query) {
-    assertPlannedAsTheSteps(query);
+    assertThat(assertPlannedAsTheSteps(query)).as(query).isNotEmpty();
   }
 
   /** What the line of a CSV decides is decided where its row is. */
@@ -301,9 +355,7 @@ class CypherMatchLastRoutesTest extends TestHelper {
         final Result row = resultSet.next();
         final StringBuilder text = new StringBuilder();
         for (final String name : new TreeSet<>(row.getPropertyNames()))
-          // the statement with the filter in the WHERE names a relationship the other one may leave unnamed
-          if (!name.equals("s"))
-            text.append(name).append('=').append(text((Object) row.getProperty(name))).append(' ');
+          text.append(name).append('=').append(text((Object) row.getProperty(name))).append(' ');
         rows.add(text.toString());
       }
     }
