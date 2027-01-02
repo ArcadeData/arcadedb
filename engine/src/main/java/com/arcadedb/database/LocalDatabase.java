@@ -2376,16 +2376,29 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (isTransactionActive())
       return applyUpdateInTransaction(record, writeNow, discardRecordAfter, fireEvents);
 
-    boolean success = false;
-    final int implicitLevel = beginImplicitTransaction();
+    final Binary readImage = ((RecordInternal) record).getBuffer();
     try {
-      checkRecordIsStillTheOneRead(record);
-      // written now: nothing would flush a deferred write before the AFTER UPDATE listeners run
-      final boolean updated = applyUpdateInTransaction(record, true, discardRecordAfter, fireEvents);
-      success = true;
-      return updated;
-    } finally {
-      endImplicitTransaction(implicitLevel, success);
+      boolean success = false;
+      final int implicitLevel = beginImplicitTransaction();
+      try {
+        checkRecordIsStillTheOneRead(record);
+        // written now: nothing would flush a deferred write before the AFTER UPDATE listeners run
+        final boolean updated = applyUpdateInTransaction(record, true, discardRecordAfter, fireEvents);
+        success = true;
+        return updated;
+      } finally {
+        endImplicitTransaction(implicitLevel, success);
+      }
+    } catch (final RuntimeException | Error e) {
+      // The write handed the record its new content, and without read-your-writes the rollback does not know the record to reload it:
+      // saved again, it would be refused as changed by a concurrent transaction
+      if (!readYourWrites && ((RecordInternal) record).getBuffer() != readImage)
+        try {
+          record.reload();
+        } catch (final RuntimeException fromReload) {
+          e.addSuppressed(fromReload);
+        }
+      throw e;
     }
   }
 

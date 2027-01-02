@@ -127,6 +127,31 @@ class AfterTriggerAutoTransactionRollbackTest extends TestHelper {
     assertValue(rid, 3);
   }
 
+  /** The rollback reloads the records of the transaction's cache only, which holds none without read-your-writes. */
+  @Test
+  void recordCanBeSavedAgainAfterARollbackWithoutReadYourWrites() {
+    final RID rid = createDocument();
+    database.setAutoTransaction(true);
+    database.setReadYourWrites(false);
+    try {
+      final MutableDocument refusedByListener = rid.asDocument().modify();
+      withUpdateListener(record -> {
+        throw new IllegalStateException("refused");
+      }, () -> assertThatThrownBy(() -> refusedByListener.set("n", 2).save()).isInstanceOf(IllegalStateException.class));
+      assertThat(refusedByListener.getInteger("n")).isEqualTo(1);
+      refusedByListener.set("n", 3).save();
+      assertValue(rid, 3);
+
+      final MutableDocument refusedByCommit = rid.asDocument().modify();
+      withUpdateListener(record -> doom(),
+          () -> assertThatThrownBy(() -> refusedByCommit.set("n", 4).save()).isInstanceOf(TransactionException.class));
+      refusedByCommit.set("n", 5).save();
+      assertValue(rid, 5);
+    } finally {
+      database.setReadYourWrites(true);
+    }
+  }
+
   @Test
   void updateListenerWritesInTheSameTransaction() {
     final RID rid = createDocument();
