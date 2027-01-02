@@ -965,19 +965,20 @@ public enum Type {
     return arrayClass == long[].class || arrayClass == double[].class;
   }
 
-  /** Whether a collection, a map or an array holds, at any depth, an array a STRING property refuses (issue #14919). */
-  private static boolean holdsArrayWithoutText(final Object value) {
+  /**
+   * Whether a STRING property refuses the value: a map, an embedded document, an array other than the two an HTTP request leaves for
+   * a list, or a collection that holds one of them at any depth. The text of a map ({@code {a=x}}) is no format anything reads back
+   * (issue #14485) and the text of an array is its identity hash (issue #14919). A list of scalars keeps its text (issue #12896).
+   */
+  private static boolean isRefusedByStringProperty(final Object value) {
     if (value instanceof Collection<?> collection) {
       for (final Object element : collection)
-        if (holdsArrayWithoutText(element))
+        if (isRefusedByStringProperty(element))
           return true;
-    } else if (value instanceof Map<?, ?> map) {
-      for (final Map.Entry<?, ?> entry : map.entrySet())
-        if (holdsArrayWithoutText(entry.getKey()) || holdsArrayWithoutText(entry.getValue()))
-          return true;
-    } else if (value != null && value.getClass().isArray())
-      return !isArrayWithText(value.getClass());
-    return false;
+      return false;
+    }
+    return value instanceof Map || value instanceof EmbeddedDocument || value != null && value.getClass().isArray()
+        && !isArrayWithText(value.getClass());
   }
 
   private static void appendElement(final StringBuilder text, final Object element, final boolean canonicalNumbers) {
@@ -1084,11 +1085,8 @@ public enum Type {
         // reversible. Refuse it rather than store that (issue #9041), except the two arrays an HTTP request leaves in a value
         // (see unwrapNestedPrimitiveArrays): a list nested in a map parameter arrives as a long[] / double[] and is stored as
         // "[1, 2]", the text the same list has (issue #12896)
-        if (property != null && valueClass.isArray() && !isArrayWithText(valueClass))
-          throw inconvertible(value, "STRING", property);
-        // The same array nested in a collection or a map was written as the text of the collection, which embeds the identity hash
-        // ("[[B@5d94a2dc]"): the nested array follows the same rule (issue #14919)
-        if (property != null && (value instanceof Collection || value instanceof Map) && holdsArrayWithoutText(value))
+        // A map, an embedded document and a collection holding one of them or such an array are refused as well (issues #14485, #14919)
+        if (property != null && isRefusedByStringProperty(value))
           throw inconvertible(value, "STRING", property);
         // Without a property - an index key of an undeclared property, whose key type is STRING - the identity text was a key no
         // seek found and no update or delete removed: the text of the content is the key (issue #11578). A collection is written
@@ -1660,6 +1658,9 @@ public enum Type {
         }
         }
       } else if (targetClass.equals(Identifiable.class) || targetClass.equals(RID.class)) {
+        // A map is no link, even with one entry: only {'@rid': #1:0}, the map form of a reference, names a record (issue #14486)
+        if (property != null && value instanceof Map<?, ?> map && !(map.size() == 1 && map.containsKey(Property.RID_PROPERTY)))
+          throw inconvertible(value, "LINK", property);
         if (MultiValue.isMultiValue(value)) {
           final List<Identifiable> result = new ArrayList<>();
           for (final Object o : MultiValue.getMultiValueIterable(value)) {
