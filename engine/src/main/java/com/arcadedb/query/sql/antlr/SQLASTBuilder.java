@@ -7138,6 +7138,10 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     for (final SQLParser.AlterPropertyItemContext itemCtx : bodyCtx.alterPropertyItem()) {
       if (itemCtx.NAME() != null) {
         stmt.settingName = new Identifier("name");
+        stmt.sync = itemCtx.SYNC() != null;
+        // The statement holds one change, the last item read: the others would be dropped in silence
+        if (stmt.sync && bodyCtx.alterPropertyItem().size() > 1)
+          throw new CommandSQLParsingException("ALTER PROPERTY ... NAME <name> SYNC cannot be combined with other changes: run them as separate statements");
         final Identifier nameId = (Identifier) visit(itemCtx.identifier());
         final BaseExpression nameBaseExpr = new BaseExpression();
         nameBaseExpr.identifier = new BaseIdentifier(nameId);
@@ -7257,6 +7261,9 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
 
     // IF EXISTS
     stmt.ifExists = bodyCtx.IF() != null && bodyCtx.EXISTS() != null;
+
+    // SYNC
+    stmt.sync = bodyCtx.SYNC() != null;
 
     // FORCE
     stmt.force = bodyCtx.FORCE() != null;

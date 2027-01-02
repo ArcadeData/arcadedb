@@ -745,7 +745,7 @@ alterPropertyBody
     ;
 
 alterPropertyItem
-    : NAME identifier
+    : NAME identifier SYNC?
     | TYPE propertyType
     | CUSTOM identifier EQ expression
     | identifier expression?  // Property attributes (MANDATORY, READONLY, REGEXP, etc.)
@@ -777,7 +777,7 @@ dropTypeBody
     ;
 
 dropPropertyBody
-    : identifier DOT propertyName (IF EXISTS)? FORCE?
+    : identifier DOT propertyName (IF EXISTS)? (SYNC FORCE? | FORCE SYNC?)?
     ;
 
 dropIndexBody
@@ -1955,6 +1955,7 @@ identifier
     | RECORDS
     | DEEP
     | FORCE
+    | SYNC
     | OPTIMIZE
     | INVERSE
     | GRANT

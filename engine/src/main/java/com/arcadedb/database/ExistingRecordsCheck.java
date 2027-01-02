@@ -19,10 +19,12 @@
 package com.arcadedb.database;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.TimeSeriesColumnConstraints;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
@@ -33,6 +35,7 @@ import com.arcadedb.utility.TimeBoundRegex;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -144,6 +147,153 @@ public final class ExistingRecordsCheck {
     requireDeclaration(db, type, renamed, "Cannot rename property '" + type.getName() + "." + oldName + "' to '" + renamed.getName() + "'",
         "A rename leaves the values under '" + oldName + "': copy them first (UPDATE `" + type.getName() + "` SET `" + renamed.getName()
             + "` = `" + oldName + "`), or fix or delete the non-conforming records");
+  }
+
+  /**
+   * Pre-flight validation for eager {@code ALTER PROPERTY <type>.<old> NAME <new> SYNC} (issue #7648). Checks:
+   * <ol>
+   *   <li>For every type in {@code rewriteTypes}: no other declaration of {@code oldName} keeps governing its records
+   *       (a super type's, or one inherited through a diamond), and every record's effective post-rewrite
+   *       value for {@code newName} satisfies every destination declaration governing {@code newName} on that type
+   *       (both {@code renamed} when not shadowed and any pre-existing declaration on that subtype).</li>
+   *   <li>For every excluded subtype in {@code excludedTypes} (which declared its own {@code oldName} and therefore
+   *       will not have its records rewritten): if {@code renamed} is not shadowed on every path from that subtype to
+   *       {@code ownerType}, its existing records already satisfy {@code renamed} on their stored {@code newName}.</li>
+   * </ol>
+   * Runs before any schema or record mutation.
+   */
+  public static void requireEagerRename(final Database db, final DocumentType ownerType,
+      final Collection<? extends DocumentType> rewriteTypes, final Collection<? extends DocumentType> excludedTypes,
+      final String oldName, final Property renamed) {
+    final String refused = "Cannot rename property '" + ownerType.getName() + "." + oldName + "' to '" + renamed.getName() + "'";
+    final String remedy = "Fix or delete the non-conforming records before renaming";
+    final String newName = renamed.getName();
+    final DocumentValidator.StoredValueConstraints renamedConstraints = DocumentValidator.StoredValueConstraints.of(db, renamed);
+    final boolean renamedCheckable = renamed.isMandatory() || renamed.isNotNull() || renamedConstraints.canBeViolatedOn(renamed);
+
+    requireNoOtherDeclaration(ownerType, rewriteTypes, oldName, refused);
+
+    for (final DocumentType targetType : rewriteTypes) {
+      final List<Property> destProps = new ArrayList<>();
+      final List<DocumentValidator.StoredValueConstraints> destConstraints = new ArrayList<>();
+
+      for (final Property existing : targetType.getPolymorphicProperties()) {
+        if (!newName.equals(existing.getName()))
+          continue;
+        final DocumentValidator.StoredValueConstraints c = DocumentValidator.StoredValueConstraints.of(db, existing);
+        if (existing.isMandatory() || existing.isNotNull() || c.canBeViolatedOn(existing)) {
+          destProps.add(existing);
+          destConstraints.add(c);
+        }
+      }
+      if (renamedCheckable && (targetType == ownerType || !redeclaredOnEveryPath(targetType, ownerType, newName))) {
+        destProps.add(renamed);
+        destConstraints.add(renamedConstraints);
+      }
+
+      if (destProps.isEmpty())
+        continue;
+
+      for (final Bucket bucket : targetType.getBuckets(false)) {
+        final Iterator<Record> records = db.iterateBucket(bucket.getName());
+        while (records.hasNext()) {
+          if (!(records.next() instanceof Document document))
+            continue;
+          final boolean hasOld = document.has(oldName);
+          final boolean effectiveHas = hasOld || document.has(newName);
+          final Object effectiveVal = hasOld ? document.get(oldName) : document.get(newName);
+          for (int i = 0; i < destProps.size(); i++) {
+            final Property dest = destProps.get(i);
+            if (dest.isMandatory() && !effectiveHas)
+              throw new ValidationException(ValidationException.Kind.MANDATORY,
+                  refusal(refused, document, "The property '" + dest.getName() + "' is mandatory, but not found on record: " + document,
+                      remedy));
+            if (dest.isNotNull() && effectiveHas && effectiveVal == null)
+              throw new ValidationException(ValidationException.Kind.NOT_NULL,
+                  refusal(refused, document, "The property '" + dest.getName() + "' cannot be null, record: " + document, remedy));
+            if (effectiveVal != null) {
+              try {
+                DocumentValidator.validateStoredValue(document, dest, destConstraints.get(i), effectiveVal);
+              } catch (final ValidationException e) {
+                throw new ValidationException(e.getKind(), refusal(refused, document, e.getMessage(), remedy), e);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (!renamedCheckable || excludedTypes.isEmpty())
+      return;
+
+    for (final DocumentType excludedType : excludedTypes) {
+      if (redeclaredOnEveryPath(excludedType, ownerType, newName))
+        continue;
+      for (final Bucket bucket : excludedType.getBuckets(false)) {
+        final Iterator<Record> records = db.iterateBucket(bucket.getName());
+        while (records.hasNext()) {
+          if (!(records.next() instanceof Document document))
+            continue;
+          final DocumentValidator.ExistenceConstraint unmet = DocumentValidator.unmetExistenceConstraint(document, renamed);
+          if (unmet != null)
+            throw new ValidationException(kindOf(unmet),
+                refusal(refused, document, DocumentValidator.describeUnmetExistenceConstraint(document, renamed), remedy));
+          try {
+            DocumentValidator.validateStoredValue(document, renamed, renamedConstraints);
+          } catch (final ValidationException e) {
+            throw new ValidationException(e.getKind(), refusal(refused, document, e.getMessage(), remedy), e);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Pre-flight validation for eager {@code DROP PROPERTY <type>.<prop> SYNC} (issue #7648): the values are removed only from types
+   * whose records no other declaration of {@code propertyName} governs.
+   */
+  public static void requireEagerDrop(final DocumentType ownerType, final Collection<? extends DocumentType> rewriteTypes,
+      final String propertyName) {
+    requireNoOtherDeclaration(ownerType, rewriteTypes, propertyName,
+        "Cannot drop property '" + ownerType.getName() + "." + propertyName + "' with SYNC");
+  }
+
+  /**
+   * A record governed by two declarations of one name (the type redeclares a property of its super type, or inherits the name from two
+   * super types) holds one value for both: taking it away for one of them loses the value of the other.
+   */
+  private static void requireNoOtherDeclaration(final DocumentType ownerType, final Collection<? extends DocumentType> rewriteTypes,
+      final String propertyName, final String refused) {
+    for (final DocumentType type : rewriteTypes) {
+      final DocumentType other = findOtherDeclaringType(type, ownerType, propertyName);
+      if (other == null)
+        continue;
+      final boolean mandatory = other.getProperty(propertyName).isMandatory();
+      final String reason = refused + ": the records of '" + type.getName() + "' are governed by the " + (mandatory ? "mandatory " : "")
+          + "property '" + other.getName() + "." + propertyName + "' too, whose values these are. Use the statement without SYNC, which "
+          + "leaves the records as they are";
+      if (mandatory)
+        throw new ValidationException(ValidationException.Kind.MANDATORY, reason);
+      throw new SchemaException(reason);
+    }
+  }
+
+  /** The first type other than {@code excludedOwner}, from {@code start} up, whose own declaration of the name {@code start} sees. */
+  private static DocumentType findOtherDeclaringType(final DocumentType start, final DocumentType excludedOwner,
+      final String propertyName) {
+    final Set<DocumentType> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    final ArrayDeque<DocumentType> stack = new ArrayDeque<>();
+    stack.push(start);
+    visited.add(start);
+    while (!stack.isEmpty()) {
+      final DocumentType current = stack.pop();
+      if (current != excludedOwner && current.getPropertyIfExists(propertyName) != null)
+        return current;
+      for (final DocumentType superType : current.getSuperTypes())
+        if (visited.add(superType))
+          stack.push(superType);
+    }
+    return null;
   }
 
   private static void requireDeclaration(final Database db, final DocumentType type, final Property property, final String refused,

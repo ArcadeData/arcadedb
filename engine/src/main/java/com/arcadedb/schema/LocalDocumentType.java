@@ -19,8 +19,10 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.ExistingRecordsCheck;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.IndexMaintenanceReads;
@@ -43,9 +45,11 @@ import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.ObjectInUseException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
@@ -76,6 +80,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.function.LongSupplier;
 import java.util.logging.Level;
@@ -2818,6 +2823,391 @@ public class LocalDocumentType implements DocumentType {
       }
       return renamed;
     }, () -> SchemaValueSize.of(newPropertyName) - SchemaValueSize.of(propertyName));
+  }
+
+  static final int DEFAULT_EAGER_REWRITE_BATCH_SIZE = 10_000;
+  // Copies redone because a record was written between its copy and the swap of the schema
+  private static final int MAX_EAGER_COPY_ATTEMPTS = 10;
+
+  /**
+   * Outcome of an eager {@code DROP PROPERTY ... SYNC [FORCE]} execution (issue #7648).
+   */
+  public record EagerDropResult(List<String> droppedIndexes, long recordsUpdated) {
+  }
+
+  /**
+   * Outcome of an eager {@code ALTER PROPERTY ... NAME <new> SYNC} execution (issue #7648).
+   *
+   * @param recordsUpdated    the records whose value was moved to the new name
+   * @param recordsInConflict the records another client wrote during the cleanup that hold two different values: both are kept
+   */
+  public record EagerRenameResult(long recordsUpdated, long recordsInConflict) {
+  }
+
+  private record EagerPropertyScope(List<LocalDocumentType> rewriteTypes, List<LocalDocumentType> excludedTypes) {
+  }
+
+  /**
+   * Returns this type and every transitive subtype whose records inherit {@code propertyName} from this type without
+   * declaring their own property of the same name (issue #7648). Subtypes that redeclare {@code propertyName}
+   * independently (and their descendants) are skipped so eager rewrites never clobber an independent property.
+   */
+  public List<LocalDocumentType> collectEagerPropertyRewriteTypes(final String propertyName) {
+    return collectEagerPropertyScope(propertyName).rewriteTypes();
+  }
+
+  private EagerPropertyScope collectEagerPropertyScope(final String propertyName) {
+    final List<LocalDocumentType> rewriteTypes = new ArrayList<>();
+    final Set<LocalDocumentType> rewriteSet = Collections.newSetFromMap(new IdentityHashMap<>());
+    final Deque<LocalDocumentType> toVisit = new ArrayDeque<>();
+    toVisit.add(this);
+    while (!toVisit.isEmpty()) {
+      final LocalDocumentType current = toVisit.removeFirst();
+      if (!rewriteSet.add(current))
+        continue;
+      if (current != this && current.existsProperty(propertyName)) {
+        rewriteSet.remove(current);
+        continue;
+      }
+      rewriteTypes.add(current);
+      toVisit.addAll(current.subTypes);
+    }
+
+    final List<LocalDocumentType> excludedTypes = new ArrayList<>();
+    final Set<LocalDocumentType> seenAll = Collections.newSetFromMap(new IdentityHashMap<>());
+    toVisit.add(this);
+    seenAll.add(this);
+    while (!toVisit.isEmpty()) {
+      final LocalDocumentType current = toVisit.removeFirst();
+      if (!rewriteSet.contains(current))
+        excludedTypes.add(current);
+      for (final LocalDocumentType sub : current.subTypes)
+        if (seenAll.add(sub))
+          toVisit.add(sub);
+    }
+    return new EagerPropertyScope(rewriteTypes, excludedTypes);
+  }
+
+  private LocalProperty validateRenamePreconditions(final String propertyName, final String newPropertyName) {
+    final LocalProperty property = (LocalProperty) properties.get(propertyName);
+    if (property == null)
+      throw new SchemaException("Cannot rename the property '" + propertyName + "' in type '" + name + "' because it does not exist");
+
+    checkPropertyNameDeclarable(newPropertyName, propertyName);
+
+    if (this instanceof LocalTimeSeriesType tsType && tsType.isDeclaredColumn(propertyName))
+      throw new SchemaException("Cannot rename the property '" + propertyName + "' in type '" + name
+          + "' because it is a declared TIMESERIES column: the storage engine keeps reading and writing it under its "
+          + "declared name. Drop the whole type to change the column");
+
+    if (properties.containsKey(newPropertyName))
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
+          "Cannot rename the property '" + propertyName + "' in type '" + name + "' to '" + newPropertyName
+              + "' because a property with that name already exists");
+
+    if (getPolymorphicPropertyNames().contains(newPropertyName))
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
+          "Cannot rename the property '" + propertyName + "' in type '" + name + "' to '" + newPropertyName
+              + "' because it is already defined in a super type");
+
+    final Property otherKind = findDeclarationOfAnotherKind(newPropertyName, property.getType(), property.getOfType(), null);
+    if (otherKind != null)
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
+          "Cannot rename the property '" + propertyName + "' in type '" + name + "' to '" + newPropertyName + "'" + otherKindReason(
+              otherKind));
+
+    final TypeIndex indexOnProperty = findIndexOnProperty(propertyName);
+    if (indexOnProperty != null)
+      throw new SchemaException("Cannot rename the property '" + propertyName + "' in type '" + name
+          + "' because it is used by index '" + indexOnProperty.getName()
+          + "'. Drop the index first, rename the property, then recreate the index on the new name");
+
+    return property;
+  }
+
+  private static void requireNoActiveTransaction(final Database db, final String operation) {
+    if (db.isTransactionActive())
+      throw new CommandExecutionException("Cannot execute " + operation
+          + " inside an active transaction: commit or roll back the current transaction first");
+  }
+
+  /**
+   * Eagerly renames {@code propertyName} to {@code newPropertyName} in the schema AND rewrites every existing record
+   * of this type (and inheriting subtypes) so stored fields move from {@code propertyName} to {@code newPropertyName}
+   * (issue #7648).
+   * <ol>
+   *   <li>Pre-flight: refuses active caller transactions, checks schema/index preconditions, validates every target and
+   *       excluded subtype against the post-rename constraints, and refuses a record that already holds a different value under
+   *       the new name. Nothing is changed.</li>
+   *   <li>Copy: copies the value to the new name in batches, leaving the old one. A failure or a listener veto leaves the
+   *       schema untouched, and the same statement can be run again.</li>
+   *   <li>Schema swap, under the schema write lock, where no transaction commits: the records are read once more, and the property
+   *       is renamed only if each of them holds the value under both names. A record written since its copy sends the operation back to
+   *       the copy.</li>
+   *   <li>Cleanup: removes the old field in batches, from a record whose two values are equal. A value written under the old name only
+   *       (by a transaction open during the swap) is moved. Two different values mean another client wrote one of them after
+   *       the swap: both are kept, and the record is counted in {@link EagerRenameResult#recordsInConflict()}. After a failure here the
+   *       schema is already renamed: the same statement finishes the cleanup, see {@link #resumePropertyRename}.</li>
+   * </ol>
+   * The cost is up to five reads of the records (two in the pre-flight, one each for the copy, the swap and the cleanup) and two writes of
+   * each record holding the property. The commits of other transactions wait during the read of the swap.
+   *
+   * @param db the database handle through which data rewrites commit
+   */
+  public EagerRenameResult renamePropertyEager(final Database db, final String propertyName, final String newPropertyName) {
+    return renamePropertyEager(db, propertyName, newPropertyName, DEFAULT_EAGER_REWRITE_BATCH_SIZE);
+  }
+
+  EagerRenameResult renamePropertyEager(final Database db, final String propertyName, final String newPropertyName,
+      final int batchSize) {
+    checkForSchemaMutation();
+    final String operation = eagerRenameOperation(propertyName, newPropertyName);
+    requireNoActiveTransaction(db, operation);
+
+    if (propertyName.equals(newPropertyName)) {
+      if (properties.get(propertyName) == null)
+        throw new SchemaException("Cannot rename the property '" + propertyName + "' in type '" + name + "' because it does not exist");
+      return new EagerRenameResult(0L, 0L);
+    }
+
+    final LocalProperty preflightProperty = validateRenamePreconditions(propertyName, newPropertyName);
+    final EagerPropertyScope scope = collectEagerPropertyScope(propertyName);
+    final Property renamed = preflightProperty.unregisteredCopyWithName(newPropertyName);
+    ExistingRecordsCheck.requireEagerRename(db, this, scope.rewriteTypes(), scope.excludedTypes(), propertyName, renamed);
+    final Document taken = findRecord(db, scope.rewriteTypes(),
+        doc -> doc.has(propertyName) && doc.has(newPropertyName) && !holdsCopy(doc, propertyName, newPropertyName));
+    if (taken != null)
+      throw new SchemaException("Cannot execute " + operation + ": record " + taken.getIdentity() + " already holds a different value under '"
+          + newPropertyName + "', which the rename would overwrite. Remove one of the two values first");
+
+    final Set<String> bothNames = Set.of(propertyName, newPropertyName);
+    final Predicate<Document> notCopied = doc -> doc.has(propertyName) && !holdsCopy(doc, propertyName, newPropertyName);
+    final Predicate<Document> copied = doc -> holdsCopy(doc, propertyName, newPropertyName);
+
+    for (int attempt = 1; ; attempt++) {
+      rewriteRecordsInBatches(db, scope.rewriteTypes(), operation, batchSize, notCopied, doc -> {
+        final MutableDocument mutable = doc.modify();
+        mutable.set(newPropertyName, doc.get(propertyName));
+        return mutable;
+      }, copied, Set.of(), bothNames);
+
+      if (swapPropertyName(db, propertyName, newPropertyName, notCopied))
+        break;
+      if (attempt == MAX_EAGER_COPY_ATTEMPTS)
+        throw new CommandExecutionException("Cannot complete " + operation + ": other clients kept writing the property during " + attempt
+            + " attempts. Nothing was renamed: run the statement again when the type is written less");
+    }
+
+    return cleanUpRenamedProperty(db, scope.rewriteTypes(), propertyName, newPropertyName, operation, batchSize, true);
+  }
+
+  /**
+   * Finishes the cleanup of an eager rename that failed after its schema swap: removes {@code propertyName} from the records holding the
+   * same value under {@code newPropertyName}, and from no other. Does nothing when this type does not look like one renamed that way.
+   */
+  public EagerRenameResult resumePropertyRename(final Database db, final String propertyName, final String newPropertyName) {
+    checkForSchemaMutation();
+    final String operation = eagerRenameOperation(propertyName, newPropertyName);
+    requireNoActiveTransaction(db, operation);
+    if (existsProperty(propertyName) || !properties.containsKey(newPropertyName))
+      return new EagerRenameResult(0L, 0L);
+    final List<LocalDocumentType> types = collectEagerPropertyRewriteTypes(propertyName);
+    for (final LocalDocumentType type : types)
+      if (type.getPolymorphicPropertyNames().contains(propertyName))
+        // a declaration elsewhere in the hierarchy owns the values under the old name
+        return new EagerRenameResult(0L, 0L);
+    return cleanUpRenamedProperty(db, types, propertyName, newPropertyName, operation,
+        DEFAULT_EAGER_REWRITE_BATCH_SIZE, false);
+  }
+
+  private String eagerRenameOperation(final String propertyName, final String newPropertyName) {
+    return "ALTER PROPERTY " + name + "." + propertyName + " NAME " + newPropertyName + " SYNC";
+  }
+
+  /** Renames the property in the schema, unless a record is {@code notCopied}: then it changes nothing and returns false. */
+  private boolean swapPropertyName(final Database db, final String propertyName, final String newPropertyName,
+      final Predicate<Document> notCopied) {
+    return recordFileChanges(() -> {
+      // asked again under the schema write lock: what the pre-flight saw can have changed since
+      final LocalProperty property = validateRenamePreconditions(propertyName, newPropertyName);
+      final EagerPropertyScope scope = collectEagerPropertyScope(propertyName);
+      if (findRecord(db, scope.rewriteTypes(), notCopied) != null)
+        return false;
+      ExistingRecordsCheck.requireEagerRename(db, this, scope.rewriteTypes(), scope.excludedTypes(), propertyName,
+          property.unregisteredCopyWithName(newPropertyName));
+
+      final LocalProperty copy = property.copyWithName(newPropertyName);
+      properties.remove(propertyName);
+      properties.put(newPropertyName, copy);
+      schema.typesChanged();
+      copy.declared();
+      if (propertiesWithDefaultDefined.get().contains(propertyName)) {
+        setPropertyHasDefault(propertyName, false);
+        setPropertyHasDefault(newPropertyName, true);
+      }
+      return true;
+    }, () -> SchemaValueSize.of(newPropertyName) - SchemaValueSize.of(propertyName));
+  }
+
+  private EagerRenameResult cleanUpRenamedProperty(final Database db, final List<LocalDocumentType> types, final String propertyName,
+      final String newPropertyName, final String operation, final int batchSize, final boolean moveUncopied) {
+    final RewriteResult result = rewriteRecordsInBatches(db, types, operation, batchSize, doc -> doc.has(propertyName), doc -> {
+      final boolean uncopied = moveUncopied && !doc.has(newPropertyName);
+      if (!uncopied && !holdsCopy(doc, propertyName, newPropertyName))
+        return null;
+      final MutableDocument mutable = doc.modify();
+      if (uncopied)
+        mutable.set(newPropertyName, doc.get(propertyName));
+      mutable.remove(propertyName);
+      return mutable;
+    }, doc -> !doc.has(propertyName) && doc.has(newPropertyName), Set.of(), Set.of(propertyName, newPropertyName));
+    return new EagerRenameResult(result.updated(), result.skipped());
+  }
+
+  private static boolean holdsCopy(final Document doc, final String propertyName, final String newPropertyName) {
+    return doc.has(propertyName) && doc.has(newPropertyName) && DocumentValidator.sameReadonlyValue(doc.get(propertyName),
+        doc.get(newPropertyName));
+  }
+
+  private static Document findRecord(final Database db, final List<LocalDocumentType> types, final Predicate<Document> filter) {
+    for (final LocalDocumentType type : types)
+      for (final Bucket bucket : type.getBuckets(false)) {
+        final Iterator<Record> it = db.iterateBucket(bucket.getName());
+        while (it.hasNext())
+          if (it.next() instanceof Document doc && filter.test(doc))
+            return doc;
+      }
+    return null;
+  }
+
+  /**
+   * Eagerly removes stored values of {@code propertyName} from existing records of this type (and inheriting
+   * subtypes) before atomically dropping its indexes (when {@code force} is true) and schema definition
+   * (issue #7648).
+   * <p>
+   * Rewriting records before dropping the schema ensures that any failure or listener veto mid-rewrite leaves the
+   * schema property and its indexes intact, so re-running the same {@code DROP PROPERTY ... SYNC [FORCE]} statement
+   * safely finishes the remaining records and then drops the property.
+   * <p>
+   * The cost is one read of the records and one write of each record holding the property. A record another client writes the property to
+   * behind the rewrite keeps the value, as every record does after a {@code DROP PROPERTY} without {@code SYNC}.
+   */
+  public EagerDropResult dropPropertyEager(final Database db, final String propertyName, final boolean force) {
+    return dropPropertyEager(db, propertyName, force, DEFAULT_EAGER_REWRITE_BATCH_SIZE);
+  }
+
+  EagerDropResult dropPropertyEager(final Database db, final String propertyName, final boolean force, final int batchSize) {
+    checkForSchemaMutation();
+    final String operation = "DROP PROPERTY " + name + "." + propertyName + " SYNC";
+    requireNoActiveTransaction(db, operation);
+
+    if (this instanceof LocalTimeSeriesType tsType && tsType.isDeclaredColumn(propertyName))
+      throw new SchemaException("Cannot drop the property '" + propertyName + "' from type '" + name
+          + "' because it is a declared TIMESERIES column: the storage engine keeps reading and writing it. Drop the "
+          + "whole type to remove the column");
+
+    final List<TypeIndex> indexes = new ArrayList<>(getIndexesByProperties(propertyName));
+    for (final TypeIndex index : getSubTypeIndexesOnProperty(propertyName))
+      if (!indexes.contains(index))
+        indexes.add(index);
+
+    if (!indexes.isEmpty() && !force) {
+      final List<String> indexNames = new ArrayList<>(indexes.size());
+      for (final TypeIndex index : indexes)
+        indexNames.add(index.getName());
+      throw new ObjectInUseException("Property used in indexes (" + String.join(", ", indexNames)
+          + "). Please drop these indexes before removing property or use FORCE parameter.");
+    }
+
+    final TypeIndex remainingIndex = findIndexOnProperty(propertyName, force ? indexes : List.of());
+    if (remainingIndex != null)
+      throw new SchemaException(
+          "Error on dropping property '" + propertyName + "' because used by index '" + remainingIndex.getName() + "'");
+
+    final List<LocalDocumentType> rewriteTypes = collectEagerPropertyRewriteTypes(propertyName);
+    ExistingRecordsCheck.requireEagerDrop(this, rewriteTypes, propertyName);
+
+    // Rewrite records FIRST so any mid-rewrite failure leaves schema + indexes intact and re-runnable.
+    final Set<String> dropped = Set.of(propertyName);
+    final long updated = rewriteRecordsInBatches(db, rewriteTypes, operation, batchSize, doc -> doc.has(propertyName), doc -> {
+      final MutableDocument mutable = doc.modify();
+      mutable.remove(propertyName);
+      return mutable;
+    }, doc -> !doc.has(propertyName), dropped, dropped).updated();
+
+    final List<String> droppedIndexes = dropPropertyAndItsIndexes(propertyName, force);
+    return new EagerDropResult(droppedIndexes, updated);
+  }
+
+  private record RewriteResult(long updated, long skipped) {
+  }
+
+  /**
+   * Rewrites the records {@code filter} selects, each batch in a transaction of its own that reads them again, so that it is retried when
+   * another client wrote one of them.
+   *
+   * @param mutator  the record to save, or null to leave it as it is (counted as skipped)
+   * @param expected what the saved record has to satisfy, asked after the event listeners ran: they can change it
+   */
+  private RewriteResult rewriteRecordsInBatches(final Database db, final List<LocalDocumentType> types, final String operation,
+      final int batchSize, final Predicate<Document> filter, final Function<Document, MutableDocument> mutator,
+      final Predicate<Document> expected, final Set<String> deferExistenceOf, final Set<String> deferReadonlyOf) {
+    final long[] totals = new long[2];
+    final List<RID> batch = new ArrayList<>();
+    for (final LocalDocumentType type : types)
+      for (final Bucket bucket : type.getBuckets(false)) {
+        final Iterator<Record> it = db.iterateBucket(bucket.getName());
+        while (it.hasNext())
+          if (it.next() instanceof Document doc && filter.test(doc)) {
+            batch.add(doc.getIdentity());
+            if (batch.size() == batchSize)
+              rewriteBatch(db, batch, operation, filter, mutator, expected, deferExistenceOf, deferReadonlyOf, totals);
+          }
+      }
+    rewriteBatch(db, batch, operation, filter, mutator, expected, deferExistenceOf, deferReadonlyOf, totals);
+    return new RewriteResult(totals[0], totals[1]);
+  }
+
+  private static void rewriteBatch(final Database db, final List<RID> batch, final String operation, final Predicate<Document> filter,
+      final Function<Document, MutableDocument> mutator, final Predicate<Document> expected, final Set<String> deferExistenceOf,
+      final Set<String> deferReadonlyOf, final long[] totals) {
+    if (batch.isEmpty())
+      return;
+    final long[] counts = new long[2];
+    db.transaction(() -> {
+      // a retry counts again
+      Arrays.fill(counts, 0L);
+      for (final RID rid : batch) {
+        final Document doc;
+        try {
+          doc = db.lookupByRID(rid, true).asDocument();
+        } catch (final RecordNotFoundException e) {
+          // deleted by another client since the scan
+          continue;
+        }
+        if (!filter.test(doc))
+          continue;
+        final MutableDocument mutable = mutator.apply(doc);
+        if (mutable == null) {
+          ++counts[1];
+          continue;
+        }
+        try (final DocumentValidator.ExistenceDeferral ignoredExistence = DocumentValidator.deferExistenceChecks(mutable,
+            deferExistenceOf);
+            final DocumentValidator.ReadonlyDeferral ignoredReadonly = DocumentValidator.deferReadonlyChecks(mutable, deferReadonlyOf)) {
+          if (!mutable.saveReportingVeto())
+            throw new CommandExecutionException(
+                "Cannot complete " + operation + ": record update for " + rid + " was vetoed by a record event listener");
+        }
+        if (!expected.test(mutable))
+          throw new CommandExecutionException(
+              "Cannot complete " + operation + ": a record event listener changed the property back on record " + rid);
+        ++counts[0];
+      }
+    }, false);
+    totals[0] += counts[0];
+    totals[1] += counts[1];
+    batch.clear();
   }
 
   /**

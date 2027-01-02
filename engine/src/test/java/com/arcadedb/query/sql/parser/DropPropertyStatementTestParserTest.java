@@ -49,8 +49,30 @@ class DropPropertyStatementTestParserTest extends AbstractParserTest {
     checkRightSyntax("DROP PROPERTY Foo.bar if exists");
     checkRightSyntax("DROP PROPERTY Foo.bar IF EXISTS");
     checkRightSyntax("DROP PROPERTY Foo.bar if exists force");
+    checkRightSyntax("DROP PROPERTY Foo.bar SYNC");
+    checkRightSyntax("DROP PROPERTY Foo.bar SYNC FORCE");
+    checkRightSyntax("DROP PROPERTY Foo.bar FORCE SYNC");
+    checkRightSyntax("DROP PROPERTY Foo.bar IF EXISTS SYNC FORCE");
+
+    final DropPropertyStatement syncOnly = (DropPropertyStatement) checkRightSyntax("DROP PROPERTY Foo.bar SYNC");
+    assertThat(syncOnly.sync).isTrue();
+    assertThat(syncOnly.force).isFalse();
+
+    final DropPropertyStatement syncForce = (DropPropertyStatement) checkRightSyntax("DROP PROPERTY Foo.bar SYNC FORCE");
+    assertThat(syncForce.sync).isTrue();
+    assertThat(syncForce.force).isTrue();
+    assertThat(syncForce.toString()).isEqualTo("DROP PROPERTY Foo.bar SYNC FORCE");
+    assertThat(syncForce.copy()).isEqualTo(syncForce);
+
+    final DropPropertyStatement forceSync = (DropPropertyStatement) checkRightSyntax("DROP PROPERTY Foo.bar FORCE SYNC");
+    assertThat(forceSync.sync).isTrue();
+    assertThat(forceSync.force).isTrue();
+    assertThat(forceSync.toString()).isEqualTo("DROP PROPERTY Foo.bar SYNC FORCE");
+    assertThat(forceSync.copy()).isEqualTo(forceSync);
 
     checkWrongSyntax("DROP PROPERTY Foo.bar if");
     checkWrongSyntax("DROP PROPERTY Foo.bar if force");
+    checkWrongSyntax("DROP PROPERTY Foo.bar SYNC SYNC");
+    checkWrongSyntax("DROP PROPERTY Foo.bar FORCE FORCE");
   }
 }
