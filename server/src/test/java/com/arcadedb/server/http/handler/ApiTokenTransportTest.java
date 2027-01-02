@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.http.handler;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.LeaderForwardContext;
@@ -90,15 +91,34 @@ class ApiTokenTransportTest {
     }
 
     /**
-     * The setting that decides whether an unfit transport is refused or merely logged. It ships off, so an
-     * upgrade does not start refusing the mints Studio's own token UI makes over plain HTTP; the assertion
-     * is here so flipping the default is a deliberate edit with a test to update, not a silent one.
+     * The setting that decides whether an unfit transport is refused or merely logged. It shipped off in
+     * #7372 so an upgrade did not start refusing the mints Studio's own token UI makes over plain HTTP, and
+     * #7804 scheduled the flip once Studio could explain the refusal and a TLS-terminating proxy could be
+     * listed. Issue #7823 is that flip: the default is now to refuse. The assertion stays so that changing
+     * the default again is a deliberate edit with a test to update, not a silent one.
      */
     @Test
-    void theRefusalIsOffByDefault() {
-      assertThat(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getDefValue()).isEqualTo(Boolean.FALSE);
+    void theRefusalIsOnByDefault() {
+      assertThat(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getDefValue()).isEqualTo(Boolean.TRUE);
       assertThat(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey())
           .isEqualTo("arcadedb.server.apiTokenRequireSecureTransport");
+    }
+
+    /**
+     * The default as the handler actually reads it - through a server's {@link ContextConfiguration}, not the
+     * enum constant - refuses a cleartext mint from a remote peer. This is the behaviour an upgrade brings to
+     * a server that never set the key (issue #7823).
+     */
+    @Test
+    void aDefaultConfiguredServerRefusesAnUnprotectedMint() {
+      final boolean requireSecure = SecretOperation.API_TOKEN_MINT.requiresSafeTransport(new ContextConfiguration());
+
+      final ExecutionResponse refusal = PostApiTokenHandler.checkTransport("http", remote(), requireSecure);
+
+      assertThat(refusal).isNotNull();
+      assertThat(refusal.getCode()).isEqualTo(412);
+      assertThat(PostApiTokenHandler.checkTransport("http", loopback(), requireSecure)).isNull();
+      assertThat(PostApiTokenHandler.checkTransport("https", remote(), requireSecure)).isNull();
     }
 
     /**
@@ -126,9 +146,9 @@ class ApiTokenTransportTest {
     }
 
     /**
-     * With the setting off - the default - the same unprotected mint proceeds. It is logged at WARNING, which
-     * is deliberately not asserted here: what this pins is that the default does not refuse, because that is
-     * the compatibility promise the default exists to keep.
+     * With the setting explicitly set back to false - the operator's opt-out since #7823 made refusing the
+     * default - the same unprotected mint proceeds. It is logged at WARNING, which is deliberately not
+     * asserted here: what this pins is that the opt-out still restores the pre-#7823 behaviour.
      */
     @Test
     void withTheSettingOffAnUnprotectedMintProceeds() {
@@ -371,15 +391,18 @@ class ApiTokenTransportTest {
     }
 
     /**
-     * Issue #7804's first question, recorded where it cannot be lost: the default flips in 27.1.1, and the
-     * setting's own description says so, since that is the text an operator reads. Until then the default
-     * stays false - {@code ApiTokenTransportTest.TransportGate#theRefusalIsOffByDefault} pins that half.
+     * Issue #7804's first question, recorded where it cannot be lost: the release in which the default
+     * flipped, written on the setting's own description since that is the text an operator reads. Issue
+     * #7823 made the flip, so the description now states what the default IS and since when, and no longer
+     * announces a future release - {@code ApiTokenTransportTest.TransportGate#theRefusalIsOnByDefault} pins
+     * the value itself.
      */
     @Test
-    void theReleaseThatFlipsTheDefaultIsWrittenDown() {
+    void theReleaseThatFlippedTheDefaultIsWrittenDown() {
       assertThat(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getDescription())
-          .as("the operator has to be able to read the deprecation window off the setting itself")
-          .contains("27.1.1");
+          .as("the operator has to be able to read off the setting itself when refusing became the default")
+          .contains("Default is true since 27.1.1")
+          .doesNotContain("Default is false");
     }
 
     private static IPAddressBlocklist trusting(final String csv) {

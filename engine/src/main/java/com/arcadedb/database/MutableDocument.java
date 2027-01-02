@@ -553,12 +553,15 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   private void putProperty(final String name, final Object value) {
     if (isReservedName(name))
       setMetadata(name, value);
-    else
+    else {
+      // the value is converted to the type the property is declared as now (issue #16329)
+      useCurrentType();
       // a primitive array nested in a list or a map (what the HTTP params parser leaves at any depth) is stored as the list it
       // stands for, like the same value written as a literal or from Java (issue #10488); a query Result, as the value or nested
       // in it, as the record or the map it stands for, before the schema conversion sees it, so a declared property takes what an
       // undeclared one takes (issue #10737)
       map.put(name, convertValueToSchemaType(name, setTransformValue(Type.toRecordValue(value), name), type));
+    }
   }
 
   /**
@@ -959,6 +962,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * declared type (issue #14979). Only the written element is converted, never the rest of the collection.
    */
   public Object convertCollectionElement(final String name, final Object element) {
+    useCurrentType();
     final Property property = type != null ? type.getPolymorphicPropertyIfExists(name) : null;
     if (element == null || property == null || property.getOfType() == null)
       return element;

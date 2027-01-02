@@ -115,6 +115,7 @@ import com.arcadedb.query.sql.parser.ExecutionPlanCache;
 import com.arcadedb.query.sql.parser.StatementCache;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.ExternalBucketFiles;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalSchema;
@@ -164,6 +165,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ConcurrentHashMap;
@@ -523,6 +525,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // THE DEFERRAL IS DECIDED BY THE CALL THAT WINS THE CLOSING CAS AND HANDED BACK AS ITS RESULT, NEVER THROUGH A FIELD: A
     // close() RACING THIS DROP ON ANOTHER THREAD MUST NOT SEE THIS DROP'S INTENT, OR IT LEFT ITS UNREGISTRATION TO A DROP THAT
     // WAS REFUSED, AND THE CLOSED INSTANCE STAYED IN THE REGISTRY FOR THE REST OF THE JVM (THE #8316 SYMPTOM)
+    checkDatabaseIsOpen(true, "Cannot drop database");
+    final List<File> externalBucketFiles = getExternalBucketFilesOutsideDatabase();
     final boolean registrationKept = closeForDrop(true);
     try {
       final Consumer<LocalDatabase> afterDropCloseHook = TEST_AFTER_DROP_CLOSE_HOOK;
@@ -540,12 +544,42 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // BACK. CHECKED WHILE THE PATH IS STILL HELD IN THE REGISTRY, SO NO create() CAN PUT NEW FILES THERE IN BETWEEN. AN EMPTY
       // DIRECTORY LEFT BEHIND (A MOUNT POINT, A PARENT THAT REFUSES THE UNLINK) HOLDS NO DATABASE AND IS NOT A FAILURE
       checkDatabaseDirectoryIsGone(databaseDirectory.toPath());
+
+      // THE EXTERNAL BUCKETS KEPT ON ANOTHER PATH GO WITH IT (ISSUE #16272). LAST, SO A DROP THAT IS REFUSED ABOVE LEAVES THEM. ONE THAT
+      // CANNOT BE DELETED IS LOGGED AND DOES NOT FAIL THE DROP: THE DATABASE IS GONE, AND A RESTORE THAT REPLACES IT MUST GO ON
+      ExternalBucketFiles.delete(externalBucketFiles);
     } finally {
       // WHATEVER BECAME OF THE DELETE: NOTHING IS LEFT TO KEEP THE PATH FOR. A DROP THAT LOST THE CLOSING CAS TO A CONCURRENT
       // close() HAS NOTHING TO UNREGISTER, THAT CLOSE DID IT
       if (registrationKept)
         unregisterClosedInstance();
     }
+  }
+
+  /**
+   * The files of the external-property buckets of this open database that are not in its directory, for whoever deletes the directory to
+   * delete them too. Without the ones in a directory the database is not allowed to use: these are reported and stay.
+   */
+  public List<File> getExternalBucketFilesOutsideDatabase() {
+    final List<File> result = new ArrayList<>();
+    final File databaseDirectory = new File(databasePath);
+    final Set<String> missing = new TreeSet<>();
+    for (final DocumentType type : schema.getTypes()) {
+      final LocalDocumentType localType = (LocalDocumentType) type;
+      missing.addAll(localType.getMissingExternalBuckets());
+      for (final LocalBucket bucket : localType.getExternalBuckets()) {
+        final File file = bucket.getOSFile();
+        if (!ExternalBucketFiles.isInDirectory(file, databasePath)
+            && !schema.isExternalBucketDirectoryContested(file.getAbsoluteFile().getParentFile())
+            && ExternalBucketFiles.isAllowed(file.getAbsoluteFile().getParentFile(), databaseDirectory))
+          result.add(file);
+      }
+    }
+    if (!missing.isEmpty())
+      LogManager.instance().log(this, Level.WARNING,
+          "Database '%s' is being removed, but the files of its external buckets %s were not found when it was opened: they stay where "
+              + "they are and are to be deleted by hand", null, name, missing);
+    return result;
   }
 
   /**
@@ -1246,6 +1280,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         final DocumentType type = schema.getType(typeName);
 
         final AtomicBoolean continueScan = new AtomicBoolean(true);
+        final DatabaseContext.DatabaseContextTL context = checkDatabaseIsOpenAndGetContext(false, null);
 
         for (final Bucket b : type.getBuckets(polymorphic)) {
           // A record is of the type that owns its bucket, not of the type the scan was asked for (#11066): the
@@ -1265,10 +1300,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
             @Override
             public boolean onRecord(final RID rid, final Binary view, final boolean fromOwnImage, final long readInTransaction) {
-              final Document record = (Document) recordFactory.newImmutableRecord(wrappedDatabaseInstance, recordType, rid,
-                  view, null);
-              markScanned(record, fromOwnImage, readInTransaction);
-              continueScan.set(callback.onRecord(record));
+              final Record written = writtenByTransaction(context, rid);
+              final Record record = written != null ? written : newScanned(recordType, rid, view, fromOwnImage, readInTransaction);
+              continueScan.set(callback.onRecord((Document) record));
               return continueScan.get();
             }
           }, errorRecordCallback);
@@ -1302,7 +1336,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     executeInReadLock(() -> {
 
-      checkDatabaseIsOpen();
+      final DatabaseContext.DatabaseContextTL context = checkDatabaseIsOpenAndGetContext(false, null);
 
       // NULL FOR A BUCKET NO TYPE OWNS ANY MORE, WHOSE RECORDS ARE STILL THERE TO READ (ISSUE #11335)
       final Bucket bucket = schema.getBucketByName(bucketName);
@@ -1320,9 +1354,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
         @Override
         public boolean onRecord(final RID rid, final Binary view, final boolean fromOwnImage, final long readInTransaction) {
-          final Record record = recordFactory.newImmutableRecord(wrappedDatabaseInstance, type, rid, view, null);
-          markScanned(record, fromOwnImage, readInTransaction);
-          return callback.onRecord(record);
+          final Record written = writtenByTransaction(context, rid);
+          return callback.onRecord(written != null ? written : newScanned(type, rid, view, fromOwnImage, readInTransaction));
         }
       }, errorRecordCallback);
       return null;
@@ -1515,6 +1548,20 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       final LocalBucket bucket = schema.getBucketById(rid.getBucketId(), false);
       return bucket != null && bucket.existsRecord(rid);
     });
+  }
+
+  // An update reaches the pages a scan reads only at the commit, so a record the running transaction has written is answered
+  // from the transaction (#16031). Asked per record: a callback may commit and begin another transaction.
+  private static Record writtenByTransaction(final DatabaseContext.DatabaseContextTL context, final RID rid) {
+    final TransactionContext tx = context.getLastTransaction();
+    return tx != null ? tx.getWrittenRecord(rid) : null;
+  }
+
+  private Record newScanned(final DocumentType type, final RID rid, final Binary view, final boolean fromOwnImage,
+      final long readInTransaction) {
+    final Record record = recordFactory.newImmutableRecord(wrappedDatabaseInstance, type, rid, view, null);
+    markScanned(record, fromOwnImage, readInTransaction);
+    return record;
   }
 
   /**
@@ -1803,6 +1850,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       throw new DatabaseIsReadOnlyException("Cannot create a new record");
     ReadOnlyScope.checkWrite("create a new record");
 
+    useCurrentTypeOf(record);
+
     // only the refresh of a materialized view or a continuous aggregate writes its backing type (issue #11020)
     if (record instanceof Document doc)
       schema.checkBackingTypeWrite(doc.getTypeName(), "insert into");
@@ -2081,6 +2130,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // nothing - a rollback with no modified page is a no-op.
       final boolean implicitTransaction = checkTransactionIsActive(autoTransaction);
       try {
+        useCurrentTypeOf(record);
+
         // Checked before the record's own constraints (#6127 review): aiming at a RID that is still live is the
         // likeliest mistake with this statement and used to be the only error it could return, so a
         // mandatory-property violation must not be what a caller sees first and goes off to fix. Advisory only -
@@ -2238,6 +2289,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       throw new DatabaseIsReadOnlyException("Cannot update a record");
     ReadOnlyScope.checkWrite("update a record");
 
+    useCurrentTypeOf(record);
+
     // only the refresh of a materialized view or a continuous aggregate writes its backing type (issue #11020)
     schema.checkBackingTypeWrite(record.getIdentity().getBucketId(), "update a record of");
 
@@ -2249,6 +2302,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (record instanceof Document)
       checkPermissionsOnFile(record.getIdentity().getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
 
+    final long declarationsValidated = transactionManager.getLastConstraintDeclaration();
     try {
       // A vertex whose edge-list head was set and whose properties were never decoded holds them exactly as they were stored: there is
       // nothing to validate or to check for lost content, and decoding them (a 1,024-float embedding among them) is what this skips
@@ -2291,7 +2345,19 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     if (writeNow)
       return applyUpdate(record, true, discardRecordAfter, fireEvents);
-    return executeInReadLock(() -> applyUpdate(record, false, false, fireEvents));
+    return executeInReadLock(() -> {
+      // #14770: a property declared between the validation above and this lock. Its check of the stored records did not find this update,
+      // and the commit takes a record as validated against what was declared when the transaction first wrote to the bucket
+      if (transactionManager.getLastConstraintDeclaration() != declarationsValidated && record instanceof MutableDocument document
+          && !isEdgeListHeadOnlyWrite(record))
+        try {
+          document.validate();
+        } catch (final RuntimeException | Error e) {
+          countRefusedUpdateOfQueuedRecord(record);
+          throw e;
+        }
+      return applyUpdate(record, false, false, fireEvents);
+    });
   }
 
   /**
@@ -2512,7 +2578,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (restored) {
       // the indexes hold what the record holds, the state a save leaves it in. Not when an indexed property is computed from others, which
       // hold the refused values still: the commit computes and indexes it again, and is refused if they have not been changed (#12592)
-      if (!((LocalDocumentType) record.getType()).hasDerivedProperties())
+      if (!((LocalDocumentType) record.getType()).hasDerivedProperties(record))
         record.clearAssignedAfterSave();
     } else
       tx.setRollbackOnly("an index refused the update of record " + record.getIdentity() + " (" + cause.getClass().getSimpleName()
@@ -2783,6 +2849,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (mode == ComponentFile.MODE.READ_ONLY)
       throw new DatabaseIsReadOnlyException("Cannot delete record " + record.getIdentity());
     ReadOnlyScope.checkWrite("delete record " + record.getIdentity());
+
+    useCurrentTypeOf(record);
 
     // only the refresh of a materialized view or a continuous aggregate writes its backing type (issue #11020)
     schema.checkBackingTypeWrite(record.getIdentity().getBucketId(), "delete from");
@@ -3598,8 +3666,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   /**
    * The file manager with no open check, which {@link #getFileManager()} does. Three callers rely on that, so do not add one:
    * <ul>
-   * <li>the page flush while the database is fenced for recovery: it still writes the pages no WAL record describes, because the
-   * reopen could not replay them (see {@code PageManager.flushPage});</li>
+   * <li>the page flush, which looks at the state of the database once, before it asks: it still writes the pages no WAL record
+   * describes while the database is fenced for recovery, because the reopen could not replay them, and a fence that lands after that
+   * look must not refuse the page either (see {@code PageManager.flushPage});</li>
    * <li>{@code Profiler.collectDatabaseStats()}, which reads {@link FileManager#getStats()} of every registered database. A
    * database stays registered until the END of its close while {@link #getFileManager()} refuses from the START of it, and a
    * check here would make every metrics snapshot taken in between throw (#15075).</li>
@@ -5716,10 +5785,19 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           "a property name not yet in the dictionary and the file of an index with no header page" :
           nameLeftToTheReplay ? "a property name not yet in the dictionary" : "the file of an index with no header page";
       LogManager.instance().log(this, Level.WARNING,
-          "The WAL replay of database '%s' completed what the schema load found missing (%s): reloading the schema", null, name,
-          missing);
+          "The schema load of database '%s' ahead of the WAL replay found something missing (%s): reloading the schema now that the "
+              + "replay is over", null, name, missing);
       schema.load(mode, true, true);
       requireBM25Rescan();
+
+      if (nameLeftToTheReplay) {
+        // #16334: ONLY ON A NODE OF A CLUSTER, WHERE THE RELOAD REGISTERS NO NAME. ELSEWHERE THE RELOAD HAS JUST REGISTERED THEM
+        final Set<String> notRestored = schema.getPropertyNamesMissingFromDictionary();
+        if (!notRestored.isEmpty())
+          LogManager.instance().log(this, Level.WARNING,
+              "The dictionary of database '%s' does not hold the property names %s and the WAL did not either: they are left to the "
+                  + "replicated log", null, name, notRestored);
+      }
     }
   }
 
@@ -6269,6 +6347,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       throw new DatabaseOperationException(
           "Database '" + name + "' is fenced after a failure past the WAL commit point: close and reopen the database to run recovery ("
               + fenceReason + ")");
+  }
+
+  /** Every create, update, restore and delete starts with it: see {@link BaseDocument#useCurrentType()} (issue #16329). */
+  private static void useCurrentTypeOf(final Record record) {
+    if (record instanceof BaseDocument document)
+      document.useCurrentType();
   }
 
   private void setDefaultValues(final Record record) {

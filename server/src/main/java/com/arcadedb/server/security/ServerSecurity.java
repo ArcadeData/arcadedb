@@ -22,6 +22,7 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.RunningQueryRegistry;
@@ -35,6 +36,7 @@ import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ClusterCapabilityNotReadyException;
 import com.arcadedb.server.DefaultConsoleReader;
 import com.arcadedb.server.HAServerPlugin;
+import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.ServerException;
 import com.arcadedb.server.ServerPlugin;
 import com.arcadedb.server.http.HttpServer;
@@ -1619,6 +1621,13 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * same thing instead of a second hand-written copy of it (issue #7510). It reads the current document rather
    * than a snapshot handed to it, which is what lets a queued refresh stand in for the ones coalesced behind it.
    * <p>
+   * It opens no database (issue #16322). A name in the registry whose database is not open - closed under the
+   * iteration by a {@code close database}, an idle close, a drop or a server stop, or closed and still registered
+   * as a snapshot swap leaves it - is skipped, and counted neither as refreshed nor as a failure: its permissions
+   * are derived from the document in force when it is opened, by {@code LocalDatabase.open()} or by the server
+   * registering an instance it found open. Resolving the name through the loading lookup instead reopened the
+   * database behind whoever had closed it, and dropped the mark of a {@code close database} with it.
+   * <p>
    * Blocking, by nature: {@link #updateSchema} walks every user that has cached a
    * {@link ServerSecurityDatabaseUser} for each open database. Callers on a thread that may not block - the Raft
    * state-machine apply thread above all - must go through {@link #scheduleDatabasePermissionsRefresh()}.
@@ -1636,15 +1645,15 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
     for (final String databaseName : server.getDatabaseNames())
       try {
-        updateSchema(server.getDatabaseForOperator(databaseName));
+        final ServerDatabase database = openDatabaseOrNull(databaseName);
+        if (database == null)
+          continue;
+        updateSchema(database);
         ++refreshed;
       } catch (final Exception e) {
         ++failures;
-        // Guarded PER DATABASE, not once around the loop. server.getDatabase() can refuse a name this iteration
-        // has already seen - it is dropped meanwhile, or its directory still carries the interrupted-snapshot
-        // marker ArcadeDBServer.getDatabase() throws DatabaseNotAvailableException for - and a peer mid-snapshot
-        // install is precisely a node that also receives replicated group entries. One such refusal must cost
-        // that database's refresh only: aborting the sweep would leave every database after it in the iteration
+        // Guarded PER DATABASE, not once around the loop: one database that cannot be re-derived must cost that
+        // database's refresh only. Aborting the sweep would leave every database after it in the iteration
         // waiting for the reload tick, which is the lag this method exists to remove.
         LogManager.instance().log(this, Level.WARNING,
             "Could not refresh the cached permissions of database '%s'; it converges on the '%s' reload tick, or "
@@ -1655,6 +1664,20 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     // apply, the server-groups.json watcher and an inline refresh - and an operator comparing it against
     // entriesApplied is comparing two numbers that mean the same thing on every node (issue #7529).
     permissionRefreshMetrics.sweepCompleted(refreshed, failures);
+  }
+
+  /**
+   * The database registered under {@code databaseName} when it is open, null when it is not. Never opens one: the
+   * lookup that does not load refuses a database that is not open, or one dropped meanwhile, with the exception
+   * caught here.
+   */
+  private ServerDatabase openDatabaseOrNull(final String databaseName) {
+    try {
+      final ServerDatabase database = server.getDatabase(databaseName, false, false);
+      return database != null && database.isOpen() ? database : null;
+    } catch (final DatabaseNotAvailableException e) {
+      return null;
+    }
   }
 
   public String getEncodedHash(final String password, final String salt, final int iterations) {
@@ -2885,10 +2908,13 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * The cached permissions of the open databases are refreshed by the caller, as for {@link #saveGroupClusterWide}.
    *
    * @throws IllegalArgumentException           when the document cannot be imported, with every reason: nothing was changed
-   * @throws ClusterCapabilityNotReadyException when the cluster is not ready for the first document, as for a change of the groups
-   *                                            alone: nothing was changed
-   * @throws SecurityImportIncompleteException  when a document was not applied for any other reason, the first one included, or
-   *                                            the cluster is not ready for a later one
+   * @throws ClusterCapabilityNotReadyException  when the cluster is not ready for the first document, as for a change of the
+   *                                             groups alone: nothing was changed
+   * @throws SecurityGroupsNotMergeableException in a merge, when the groups in force on this server hold an entry the merge
+   *                                             cannot read: nothing was changed, and the same import fails again until
+   *                                             the entry is corrected (issue #16287)
+   * @throws SecurityImportIncompleteException   when a document was not applied for any other reason, the first one included,
+   *                                             or the cluster is not ready for a later one
    */
   public SecurityImportResult importSecurityClusterWide(final JSONObject document, final SecurityImportMode mode,
       final boolean includeRoot) {
@@ -2931,7 +2957,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   /**
    * Runs the changes in order, up to the first that fails: {@code null} when none did.
    *
-   * @throws ClusterCapabilityNotReadyException when it refused the first change
+   * @throws ClusterCapabilityNotReadyException  when it refused the first change
+   * @throws SecurityGroupsNotMergeableException when the first change, the groups, was refused by the groups in force
    */
   private static SecurityImportIncompleteException importDocuments(final Map<String, Runnable> changes) {
     final List<String> notApplied = new ArrayList<>(changes.keySet());
@@ -2947,6 +2974,9 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
       } catch (final RuntimeException e) {
         // Nothing was changed, so the caller gets the refusal itself, with the status it has for a change of the groups alone
         if (applied.isEmpty() && e instanceof ClusterCapabilityNotReadyException)
+          throw e;
+        // Nothing was changed either, and running the import again cannot complete it (issue #16287)
+        if (applied.isEmpty() && e instanceof SecurityGroupsNotMergeableException)
           throw e;
         return new SecurityImportIncompleteException(applied, List.of(), notApplied, e);
       }

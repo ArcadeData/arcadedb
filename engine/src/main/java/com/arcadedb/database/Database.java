@@ -132,6 +132,9 @@ public interface Database extends BasicDatabase {
    * is terminated, otherwise it continues to
    * the next record.
    *
+   * A record the running transaction has updated is handed over as that transaction holds it, the same instance its commit writes:
+   * a change made to it, or a {@code reload()}, acts on the pending update.
+   *
    * @param typeName    The name of the type
    * @param polymorphic true if the records of all the subtypes must be included, otherwise only the records strictly
    *                   contained in the #typeName
@@ -147,6 +150,9 @@ public interface Database extends BasicDatabase {
    * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan
    * is terminated, otherwise it continues to
    * the next record.
+   *
+   * A record the running transaction has updated is handed over as that transaction holds it, the same instance its commit writes:
+   * a change made to it, or a {@code reload()}, acts on the pending update.
    *
    * @param typeName            The name of the type
    * @param polymorphic         true if the records of all the subtypes must be included, otherwise only the records
@@ -165,6 +171,9 @@ public interface Database extends BasicDatabase {
    * terminated, otherwise it continues to
    * the next record.
    *
+   * A record the running transaction has updated is handed over as that transaction holds it, the same instance its commit writes:
+   * a change made to it, or a {@code reload()}, acts on the pending update.
+   *
    * @param bucketName The name of the bucket
    * @param callback   Callback to handle the loaded record document. Returns false to interrupt the scan operation,
    *                   otherwise true to continue till the end
@@ -176,6 +185,9 @@ public interface Database extends BasicDatabase {
    * For each record found a call to #RecordCallback.onRecord is invoked. If the callback returns false, the scan is
    * terminated, otherwise it continues to
    * the next record.
+   *
+   * A record the running transaction has updated is handed over as that transaction holds it, the same instance its commit writes:
+   * a change made to it, or a {@code reload()}, acts on the pending update.
    *
    * @param bucketName          The name of the bucket
    * @param callback            Callback to handle the loaded record document. Returns false to interrupt the scan

@@ -302,9 +302,9 @@ public abstract class IndexBuilder<T extends Index> {
    * <p>
    * Only for callers whose statement genuinely means "make this the definition", not merely "create it if missing":
    * the Cypher {@code CREATE CONSTRAINT ... IS UNIQUE} over a property that already carries a plain index is the one
-   * in the engine today. Neo4j keeps the range index and the constraint as two separate objects there; ArcadeDB has a
-   * single index per property set, and a unique one indexes exactly the same keys, so upgrading it is the equivalent
-   * end state.
+   * in the engine today. ArcadeDB has a single index per property set, and a unique one indexes exactly the same keys. The
+   * index that was there is what {@link TypeIndexBuilder#getReplacedIndex()} answers, for the statement that drops the constraint to
+   * put back (issue #16374).
    * <p>
    * An index the type only INHERITS is never replaced even with this set - taking it away would silently remove the
    * parent type's index (issue #4083). The replacement is also undone if the new index cannot be built, so a failed

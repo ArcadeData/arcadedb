@@ -109,6 +109,10 @@ public class DropIndexStatement extends DDLStatement {
         // the bucket index of a type index goes with the type index, never alone (#11303)
         TypeIndex.requireNotABucketIndex(schema, indexName);
         schema.dropIndex(indexName);
+      } else if (schema.getEmbedded().isLostIndex(indexName)) {
+        // no index of the schema: the first page of its file is lost, and only its definition is left (issue #16253)
+        MultiTypeIndexes.requireNotMember(schema, indexName);
+        schema.dropIndex(indexName);
       } else if (!schema.getEmbedded().forgetPendingIndexRebuild(indexName) && !ifExists)
         // neither an index nor the definition of one a truncate dropped and did not create again, which the test discards (#14339)
         throw new SchemaException("Index not found: " + indexName);

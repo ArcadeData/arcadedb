@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
@@ -1244,6 +1245,621 @@ class CypherEagerWriteRegressionTest {
     private long countNodes(final String label) {
       final List<Result> rows = command("MATCH (n:" + label + ") RETURN count(n) AS nodes");
       return ((Number) rows.getFirst().getProperty("nodes")).longValue();
+    }
+
+    private String explain(final String query) {
+      try (final ResultSet rs = database.command("opencypher", "EXPLAIN " + query)) {
+        return rs.getExecutionPlan().get().prettyPrint(0, 2);
+      }
+    }
+  }
+
+  /**
+   * Issue #16291: a write of a subtype is a write of its supertypes. Every statement runs over 250 rows, more than the 100 of a pull
+   * batch, and walks the two writes in opposite orders, so the rows of one batch meet what the rows of a later one write.
+   */
+  @Nested
+  class WriteOfASubtypeAndMergeOfItsSupertype extends TestHelper {
+    private static final String ROWS = "UNWIND range(1, 250) AS i ";
+    // planned by the optimizer
+    private static final String MATCHED_ROWS = "MATCH (s:Seed) WITH s.i AS i ORDER BY i ";
+
+    @Override
+    protected void beginTest() {
+      database.command("sqlscript", """
+          CREATE VERTEX TYPE P;
+          CREATE VERTEX TYPE K EXTENDS P;
+          CREATE VERTEX TYPE KK EXTENDS K;
+          CREATE VERTEX TYPE U;
+          CREATE VERTEX TYPE Seed;
+          CREATE VERTEX TYPE H;
+          CREATE EDGE TYPE R;
+          CREATE EDGE TYPE R1 EXTENDS R;
+          """);
+      command("UNWIND range(1, 250) AS i CREATE (:Seed {i: i})");
+    }
+
+    @Test
+    void mergeOfTheSupertypeFindsWhatAnEarlierMergeCreates() {
+      for (final String rows : List.of(ROWS, MATCHED_ROWS, "MATCH (s:Seed) WITH s, s.i AS i "))
+        for (final String subtype : List.of("K", "KK")) {
+          final String query = rows + "MERGE (:" + subtype + " {id: 251 - i}) MERGE (p:P {id: i}) RETURN count(*) AS c";
+          assertThat(count(query)).as(query).isEqualTo(250);
+          assertThat(nodes("P")).as(query).isEqualTo(250);
+          clear();
+        }
+    }
+
+    @Test
+    void mergeOfTheSupertypeFindsWhatAnEarlierMergeOfAMatchedRowCreates() {
+      final String query = "MATCH (s:Seed) MERGE (:K {id: 251 - s.i}) MERGE (p:P {id: s.i}) RETURN count(*) AS c";
+      assertThat(count(query)).isEqualTo(250);
+      assertThat(nodes("P")).isEqualTo(250);
+    }
+
+    @Test
+    void mergeOfTheSupertypeFindsWhatAnEarlierCreateOrCallBodyCreates() {
+      for (final String write : List.of("CREATE (:K {id: 251 - i}) ", "CALL (i) { CREATE (:K {id: 251 - i}) } ",
+          "CALL (i) { MERGE (:K {id: 251 - i}) } ")) {
+        final String query = ROWS + write + "MERGE (p:P {id: i}) RETURN count(*) AS c";
+        assertThat(count(query)).as(query).isEqualTo(250);
+        assertThat(nodes("P")).as(query).isEqualTo(250);
+        clear();
+      }
+    }
+
+    @Test
+    void mergeOfASuperRelationshipFindsWhatAnEarlierMergeCreates() {
+      command("UNWIND range(1, 250) AS i CREATE (:H {i: i})");
+      final String query = ROWS + "MATCH (a:H {i: 251 - i}), (b:H {i: i}) WITH a, b "
+          + "MERGE (a)-[:R1]->(a) MERGE (b)-[:R]->(b) RETURN count(*) AS c";
+      assertThat(count(query)).isEqualTo(250);
+      assertThat(count("MATCH ()-[r:R]->() RETURN count(r) AS c")).isEqualTo(250);
+    }
+
+    // The other direction: the MERGE of a later row must not find the subtype node a later clause wrote for an earlier row
+
+    @Test
+    void mergeOfTheSupertypeDoesNotSeeWhatALaterMergeCreates() {
+      for (final String rows : List.of(ROWS, MATCHED_ROWS)) {
+        final String query = rows + "MERGE (p:P {id: i}) MERGE (:K {id: 251 - i}) RETURN count(*) AS c";
+        assertThat(count(query)).as(query).isEqualTo(250);
+        assertThat(nodes("K")).as(query).isEqualTo(250);
+        assertThat(nodes("P")).as(query).isEqualTo(500);
+        clear();
+      }
+    }
+
+    @Test
+    void mergeOfTheSupertypeDoesNotSeeWhatALaterCreateOrBodyCreates() {
+      for (final String write : List.of("CREATE (:K {id: 251 - i}) ", "CALL (i) { CREATE (:K {id: 251 - i}) } ",
+          "FOREACH (x IN [1] | CREATE (:K {id: 251 - i})) ")) {
+        final String query = ROWS + "MERGE (p:P {id: i}) " + write + "RETURN count(*) AS c";
+        assertThat(count(query)).as(query).isEqualTo(250);
+        assertThat(nodes("P")).as(query).isEqualTo(500);
+        clear();
+      }
+    }
+
+    @Test
+    void mergeOfASuperRelationshipDoesNotSeeWhatALaterWriteCreates() {
+      command("UNWIND range(1, 250) AS i CREATE (:H {i: i})");
+      for (final String write : List.of("MERGE", "CREATE")) {
+        final String query = ROWS + "MATCH (a:H {i: 251 - i}), (b:H {i: i}) WITH a, b "
+            + "MERGE (b)-[:R]->(b) " + write + " (a)-[:R1]->(a) RETURN count(*) AS c";
+        assertThat(count(query)).as(query).isEqualTo(250);
+        assertThat(count("MATCH ()-[r:R]->() RETURN count(r) AS c")).as(query).isEqualTo(500);
+        command("MATCH (:H)-[r]->() DELETE r");
+      }
+    }
+
+    @Test
+    void mergeOfTheSupertypeDoesNotSeeALaterLabelWrite() {
+      final String query = ROWS + "CREATE (u:U {id: 251 - i}) MERGE (p:P {id: i}) SET u:K RETURN count(*) AS c";
+      assertThat(count(query)).isEqualTo(250);
+      assertThat(nodes("P")).isEqualTo(500);
+    }
+
+    @Test
+    void unrelatedTypesAndSameKeyUpsertsKeepStreaming() {
+      assertThat(explain(ROWS + "MERGE (:K {id: i}) MERGE (:U {id: i})")).doesNotContain("EAGER");
+      assertThat(explain(ROWS + "MERGE (:K {id: i}) MERGE (:K {id: 251 - i})")).doesNotContain("EAGER");
+      assertThat(explain(ROWS + "CREATE (:P {id: i}) MERGE (:K {id: i})")).as("a P is not a K").doesNotContain("EAGER");
+      assertThat(explain(ROWS + "MERGE (:K {id: i}) CREATE (:P {id: i})")).as("a P is not a K").doesNotContain("EAGER");
+      assertThat(explain("MATCH (a:H), (b:H) MERGE (a)-[:R]->(b) MERGE (b)-[:R1 {k: 1}]->(a)")).contains("EAGER");
+      assertThat(explain(ROWS + "MERGE (p:P {id: i}) ON CREATE SET p.n = 1 MERGE (:K {id: i})"))
+          .as("that MERGE runs for every row before it hands one out").doesNotContain("EAGER");
+      assertThat(explain(ROWS + "MERGE (:K {id: i}) MERGE (:P {id: i})")).contains("EAGER");
+      assertThat(explain(ROWS + "MERGE (:P {id: i}) MERGE (:K {id: i})")).contains("EAGER");
+    }
+
+    private void clear() {
+      command("MATCH (n:P) DETACH DELETE n");
+    }
+
+    private long nodes(final String label) {
+      return count("MATCH (n:" + label + ") RETURN count(n) AS c");
+    }
+
+    private long count(final String query) {
+      return ((Number) command(query).getFirst().getProperty("c")).longValue();
+    }
+
+    private List<Result> command(final String query) {
+      final List<Result> rows = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", query)) {
+          while (rs.hasNext())
+            rows.add(rs.next());
+        }
+      });
+      return rows;
+    }
+
+    private String explain(final String query) {
+      try (final ResultSet rs = database.command("opencypher", "EXPLAIN " + query)) {
+        return rs.getExecutionPlan().get().prettyPrint(0, 2);
+      }
+    }
+  }
+
+  /**
+   * Issue #16298: a MERGE in the body of a FOREACH or of a CALL runs after the MERGE before it has run for every row, as the same MERGE
+   * outside a body does. Every statement runs over 250 rows, more than the 100 of a pull batch, and walks the two writes in opposite
+   * orders, so the rows of one batch meet what the rows of a later one write.
+   */
+  @Nested
+  class MergeThenMergeInABody extends TestHelper {
+    private static final String       ROWS   = "UNWIND range(1, 250) AS i ";
+    // each one runs the MERGE put in the place of %s once per row
+    private static final List<String> BODIES = List.of(
+        "FOREACH (x IN [1] | %s) ",
+        "FOREACH (x IN [1] | FOREACH (y IN [1] | %s)) ",
+        "CALL (i) { %s } ",
+        "CALL (*) { %s } ",
+        "CALL { WITH i %s } ",
+        "CALL (i) { FOREACH (x IN [1] | %s) } ",
+        "CALL (i) { CALL (i) { %s } } ",
+        "CALL (i) { MERGE (:U {id: i}) RETURN 1 AS one UNION ALL %s RETURN 1 AS one } ");
+
+    @Override
+    protected void beginTest() {
+      database.command("sqlscript", """
+          CREATE VERTEX TYPE P;
+          CREATE VERTEX TYPE K EXTENDS P;
+          CREATE VERTEX TYPE U;
+          CREATE VERTEX TYPE H;
+          CREATE EDGE TYPE R;
+          CREATE EDGE TYPE R1 EXTENDS R;
+          """);
+    }
+
+    @Test
+    void mergeDoesNotFindWhatTheBodyMergesForEarlierRows() {
+      for (final String body : BODIES)
+        for (final String merge : List.of("MERGE (:P {id: 251 - i, g: 1})", "MERGE (:K {id: 251 - i})", "MERGE (:K {id: 251 - i, g: 1})",
+            "MERGE (:H {id: i})-[:R]->(:P {id: 251 - i})")) {
+          final String query = ROWS + "MERGE (p:P {id: i}) " + body.formatted(merge) + "RETURN count(*) AS c";
+          command(query);
+          assertThat(count("MATCH (n:P) RETURN count(n) AS c")).as(query).isEqualTo(500);
+          command("MATCH (n) DETACH DELETE n");
+        }
+    }
+
+    @Test
+    void mergeWithNoLabelDoesNotFindWhatTheBodyMergesForEarlierRows() {
+      for (final String body : BODIES)
+        for (final String merge : List.of("MERGE (:P {id: 251 - i, g: 1})", "MERGE (:H {k: i})-[:R]->({id: 251 - i})")) {
+          final String query = ROWS + "MERGE (p {id: i}) " + body.formatted(merge) + "RETURN count(*) AS c";
+          command(query);
+          assertThat(count("MATCH (n) WHERE n.id IS NOT NULL AND NOT n:U RETURN count(n) AS c")).as(query).isEqualTo(500);
+          command("MATCH (n) DETACH DELETE n");
+        }
+    }
+
+    @Test
+    void mergeDoesNotFindADynamicLabelTheBodyMergesForEarlierRows() {
+      for (final String body : BODIES)
+        for (final String merge : List.of("MERGE (:$('P') {id: 251 - i, g: 1})", "MERGE (:H {k: i})-[:R]->(:$('P') {id: 251 - i})")) {
+          final String query = ROWS + "MERGE (p:P {id: i}) " + body.formatted(merge) + "RETURN count(*) AS c";
+          command(query);
+          assertThat(count("MATCH (n:P) RETURN count(n) AS c")).as(query).isEqualTo(500);
+          command("MATCH (n) DETACH DELETE n");
+        }
+    }
+
+    @Test
+    void bodyMergeFindsWhatTheMergeBeforeItCreatesForEveryRow() {
+      for (final String body : BODIES) {
+        final String query = ROWS + "MERGE (k:K {id: i}) " + body.formatted("MERGE (:P {id: 251 - i})") + "RETURN count(*) AS c";
+        command(query);
+        assertThat(count("MATCH (n:P) RETURN count(n) AS c")).as(query).isEqualTo(250);
+        command("MATCH (n) DETACH DELETE n");
+      }
+    }
+
+    @Test
+    void pathMergeDoesNotFindTheRelationshipsTheBodyMergesForEarlierRows() {
+      command("UNWIND range(1, 250) AS i CREATE (:H {i: i})");
+      for (final String body : List.of("FOREACH (x IN [1] | %s) ", "CALL (a) { %s } ", "CALL { WITH a %s } "))
+        for (final String merge : List.of("MERGE (a)-[:R1]->(a)", "MERGE (a)-[:R {g: 1}]->(a)")) {
+          final String query = ROWS + "MATCH (a:H {i: 251 - i}), (b:H {i: i}) WITH a, b MERGE (b)-[:R]->(b) " + body.formatted(merge) + "RETURN count(*) AS c";
+          command(query);
+          assertThat(count("MATCH ()-[r:R]->() RETURN count(r) AS c")).as(query).isEqualTo(500);
+          command("MATCH (:H)-[r]->() DELETE r");
+        }
+    }
+
+    @Test
+    void mergeWithAnActionDoesNotFindWhatTheBodyMergesForEarlierRows() {
+      for (final String body : BODIES) {
+        final String query = ROWS + "MERGE (p:P {id: i}) ON CREATE SET p.n = 1 " + body.formatted("MERGE (:P {id: 251 - i, g: 1})")
+            + "RETURN count(*) AS c";
+        command(query);
+        assertThat(count("MATCH (n:P) RETURN count(n) AS c")).as(query).isEqualTo(500);
+        command("MATCH (n) DETACH DELETE n");
+      }
+    }
+
+    @Test
+    void sameKeyUpsertsAndBoundNodesKeepStreaming() {
+      for (final String body : BODIES) {
+        assertThat(explain(ROWS + "MERGE (a:P {id: i}) " + body.formatted("MERGE (b:P {id: 251 - i})") + "RETURN count(*) AS c")).as(body).doesNotContain("EAGER");
+        assertThat(explain(ROWS + "MERGE (a:P {id: i}) " + body.formatted("MERGE (b:U {id: 251 - i})") + "RETURN count(*) AS c")).as(body).doesNotContain("EAGER");
+        assertThat(explain(ROWS + "MERGE (a:P {id: i}) " + body.formatted("MERGE (b:P {id: 251 - i, g: 1})") + "RETURN count(*) AS c")).as(body).contains("EAGER");
+      }
+      final String friends = "UNWIND [{id: 1, friends: [2, 3]}, {id: 2, friends: [3]}] AS row MERGE (a:P {id: row.id}) ";
+      final String load = friends + "FOREACH (x IN row.friends | MERGE (b:P {id: x}) MERGE (a)-[:R]->(b))";
+      assertThat(explain(load)).doesNotContain("EAGER");
+      assertThat(explain(friends + "CALL (a, row) { UNWIND row.friends AS x MERGE (b:P {id: x}) MERGE (a)-[:R]->(b) }")).doesNotContain(
+          "EAGER");
+      assertThat(explain(friends + "CALL { WITH a, row UNWIND row.friends AS x MERGE (b:P {id: x}) MERGE (a)-[:R]->(b) }")).doesNotContain(
+          "EAGER");
+      command(load);
+      assertThat(count("MATCH (n:P) RETURN count(n) AS c")).isEqualTo(3);
+      assertThat(count("MATCH ()-[r:R]->() RETURN count(r) AS c")).isEqualTo(3);
+    }
+
+    private long count(final String query) {
+      return ((Number) command(query).getFirst().getProperty("c")).longValue();
+    }
+
+    private List<Result> command(final String query) {
+      final List<Result> rows = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", query)) {
+          while (rs.hasNext())
+            rows.add(rs.next());
+        }
+      });
+      return rows;
+    }
+
+    private String explain(final String query) {
+      try (final ResultSet rs = database.command("opencypher", "EXPLAIN " + query)) {
+        return rs.getExecutionPlan().get().prettyPrint(0, 2);
+      }
+    }
+  }
+
+  /**
+   * Issue #16350: a MATCH in the body of a CALL reads every entity the clauses before the CALL create, as the same MATCH outside a body
+   * does. Every statement runs over 150 rows, more than the 100 of a pull batch.
+   */
+  @Nested
+  class CreateThenMatchInABody extends TestHelper {
+    private static final String       ROWS   = "UNWIND range(1, 150) AS i ";
+    private static final long         ALL    = 150L * 150L;
+    // each one runs the clauses put in the place of %s, which return n, once per row
+    private static final List<String> BODIES = List.of(
+        "CALL { %s } ",
+        "CALL (i) { %s } ",
+        "CALL (*) { %s } ",
+        "CALL { WITH i %s } ",
+        "CALL { WITH * %s } ",
+        "CALL (i) { CALL (i) { %s } RETURN n } ",
+        "CALL { MATCH (u:U) RETURN count(u) AS n UNION ALL %s } ",
+        "CALL (i) { CREATE (:U {id: i}) WITH i %s } ");
+
+    @Override
+    protected void beginTest() {
+      database.command("sqlscript", """
+          CREATE VERTEX TYPE P;
+          CREATE VERTEX TYPE K EXTENDS P;
+          CREATE VERTEX TYPE U;
+          CREATE VERTEX TYPE H;
+          CREATE EDGE TYPE R;
+          CREATE EDGE TYPE R1 EXTENDS R;
+          CREATE EDGE TYPE S;
+          """);
+    }
+
+    @Test
+    void bodyMatchReadsTheNodesCreatedForEveryRow() {
+      for (final String write : List.of("MERGE (p:P {id: i}) ", "CREATE (p:P {id: i}) ", "MERGE (p:K {id: i}) ", "CREATE (p:K {id: i}) ",
+          "CREATE (p:$('P') {id: i}) ", "CALL (i) { CREATE (:P {id: i}) } ", "CALL (i) { CALL (i) { MERGE (:K {id: i}) } } "))
+        for (final String body : BODIES)
+          assertSum(ROWS + write + body.formatted("MATCH (b:P) RETURN count(b) AS n"), ALL);
+      for (final String read : List.of("OPTIONAL MATCH (b:P) RETURN count(b) AS n", "MATCH (b) WHERE b:P RETURN count(b) AS n"))
+        for (final String body : BODIES)
+          assertSum(ROWS + "MERGE (p:P {id: i}) " + body.formatted(read), ALL);
+    }
+
+    @Test
+    void bodyMatchReadsTheRelationshipsCreatedForEveryRow() {
+      for (final String write : List.of("CREATE (:H {id: i})-[:R]->(:H) ", "CREATE (:H {id: i})-[:R1]->(:H) ", "MERGE (:H {id: i})-[:R]->(:H) ",
+          "CALL (i) { CREATE (:H {id: i})-[:R]->(:H) } "))
+        for (final String body : BODIES)
+          assertSum(ROWS + write + body.formatted("MATCH ()-[r:R]->() RETURN count(r) AS n"), ALL);
+      for (final String read : List.of("MATCH ()-[r]->() RETURN count(r) AS n", "MATCH (a:H) ((x)-[:R]->(y)){1,1} (b) RETURN count(b) AS n"))
+        assertSum(ROWS + "MERGE (:H {id: i})-[:R]->(:H) CALL { " + read + " } ", ALL);
+    }
+
+    @Test
+    void theWhereOfABodyMatchReadsWhatIsCreatedForEveryRow() {
+      for (final String where : List.of("EXISTS { MATCH (:P {id: 151 - i}) }", "COUNT { MATCH (b:P) } = 150",
+          "EXISTS { MATCH (:P {id: 151 - i})-[:S]->(:H) }")) {
+        command("CREATE (:U {id: 0})");
+        assertSum(ROWS + "CREATE (p:P {id: i})-[:S]->(:H) CALL (i) { MATCH (u:U) WHERE " + where + " RETURN count(u) AS n } ", 150);
+      }
+    }
+
+    /** The names a branch of a UNION does not import are new ones, whatever another branch imports. */
+    @Test
+    void eachBranchImportsItsOwnNames() {
+      assertSum(ROWS + "MERGE (p:P {id: i}) CALL { WITH * RETURN i - i AS n UNION ALL MATCH (p:P) RETURN count(p) AS n } ", ALL);
+    }
+
+    @Test
+    void bodiesThatReadNothingCreatedKeepStreaming() {
+      for (final String write : List.of("MERGE (p:P {id: i}) ", "CREATE (p:P {id: i}) ", "MERGE (p:P {id: i}) MERGE (p)-[:S]->(p) "))
+        for (final String body : List.of("CALL { MATCH (b:U) RETURN count(b) AS n } ", "CALL (p) { MATCH (p)-[:R]->(x) RETURN count(x) AS n } ",
+            "CALL (*) { MATCH (p)-[:R]->(x) RETURN count(x) AS n } ", "CALL { WITH p MATCH (p)-[:R]->(x) RETURN count(x) AS n } ",
+            "CALL { WITH * MATCH (p)-[:R]->(x) RETURN count(x) AS n } ",
+            "CALL (p) { CALL { WITH * MATCH (p)-[:R]->(x) RETURN count(x) AS n } RETURN n } ",
+            "CALL (p) { CALL (p) { WITH p AS q RETURN * } MATCH (q)-[:R]->(x) RETURN count(x) AS n } ",
+            "CALL (p) { WITH 1 AS one MATCH (p)-[:R]->(x) RETURN count(x) AS n } ",
+            "CALL (p) { MATCH (p) ((x)-[:R]->(y)){1,2} (b) RETURN count(b) AS n } "))
+          assertThat(explain(ROWS + write + body + "RETURN sum(n) AS c")).as(write + body).doesNotContain("EAGER");
+      assertThat(explain(ROWS + "MERGE (p:P {id: i}) CALL { MATCH (b:P) RETURN count(b) AS n } RETURN sum(n) AS c")).contains("EAGER");
+    }
+
+    /** The batches of a CALL IN TRANSACTIONS hand their rows on as they commit: what they create is no reason to read them all first. */
+    @Test
+    void bodyMatchAfterCallInTransactionsReadsWhatTheBatchesCommitted() {
+      final String batches = "CALL (i) { CREATE (:P {id: i}) } IN TRANSACTIONS OF 50 ROWS ";
+      final String body = "CALL { MATCH (b:P) RETURN count(b) AS n } RETURN sum(n) AS c";
+      assertThat(explain(ROWS + batches + body)).doesNotContain("EAGER");
+      // what another clause creates is weighed, and so are the batches by the MATCH and the MERGE that were already weighed against them
+      assertThat(explain(ROWS + "CREATE (:P {id: i}) " + batches + body)).contains("EAGER");
+      assertThat(explain(ROWS + batches + "MATCH (b:P) RETURN count(b) AS c")).contains("EAGER");
+      assertThat(explain(ROWS + batches + "CALL (i) { MERGE (:P {id: 151 - i, g: 1}) } RETURN count(*) AS c")).contains("EAGER");
+    }
+
+    private void assertSum(final String query, final long expected) {
+      assertThat(((Number) command(query + "RETURN sum(n) AS c").getFirst().getProperty("c")).longValue()).as(query).isEqualTo(expected);
+      command("MATCH (n) DETACH DELETE n");
+    }
+
+    private List<Result> command(final String query) {
+      final List<Result> rows = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", query)) {
+          while (rs.hasNext())
+            rows.add(rs.next());
+        }
+      });
+      return rows;
+    }
+
+    private String explain(final String query) {
+      try (final ResultSet rs = database.command("opencypher", "EXPLAIN " + query)) {
+        return rs.getExecutionPlan().get().prettyPrint(0, 2);
+      }
+    }
+  }
+
+  /**
+   * Issue #16379: the patterns an expression reads (an EXISTS / COUNT / COLLECT subquery, a pattern predicate, a pattern comprehension)
+   * see every entity the clauses before create, whatever the clause that holds the expression. Every statement runs over 150 rows, more
+   * than the 100 of a pull batch.
+   */
+  @Nested
+  class CreateThenReadInAnExpression extends TestHelper {
+    private static final String       ROWS   = "UNWIND range(1, 150) AS i ";
+    private static final long         ALL    = 150L * 150L;
+    private static final String       COUNT  = "COUNT { MATCH (b:P) }";
+    private static final List<String> WRITES = List.of("MERGE (p:P {id: i}) ", "CREATE (p:P {id: i}) ", "MERGE (p:K {id: i}) ",
+        "CREATE (p:$('P') {id: i}) ", "CALL (i) { MERGE (:K {id: i}) } ");
+
+    @Override
+    protected void beginTest() {
+      // a CREATE collects 20,000 rows before it writes: with a batch of two it writes while the rows after them are still to come
+      GlobalConfiguration.OPENCYPHER_BULK_CREATE_BATCH_SIZE.setValue(2);
+      database.command("sqlscript", """
+          CREATE VERTEX TYPE P;
+          CREATE VERTEX TYPE K EXTENDS P;
+          CREATE VERTEX TYPE U;
+          CREATE VERTEX TYPE H;
+          CREATE EDGE TYPE R;
+          CREATE EDGE TYPE S;
+          """);
+    }
+
+    @Override
+    protected void endTest() {
+      GlobalConfiguration.OPENCYPHER_BULK_CREATE_BATCH_SIZE.reset();
+    }
+
+    /** The four statements of the issue, and the other clauses an expression can stand in. */
+    @Test
+    void anExpressionReadsTheNodesCreatedForEveryRow() {
+      for (final String write : WRITES)
+        for (final String read : List.of(
+            "RETURN sum(" + COUNT + ") AS c",
+            "WITH " + COUNT + " AS n RETURN sum(n) AS c",
+            "CALL { RETURN " + COUNT + " AS n } RETURN sum(n) AS c",
+            "UNWIND COLLECT { MATCH (b:P) RETURN b.id } AS n RETURN count(n) AS c",
+            "RETURN sum(size(COLLECT { MATCH (b:P) RETURN b.id })) AS c",
+            "RETURN sum(COUNT { (:P) }) AS c",
+            "RETURN sum(COUNT { MATCH (b) WHERE b:P }) AS c",
+            "RETURN sum(COUNT { CALL { MATCH (b:P) RETURN b } RETURN b }) AS c",
+            "RETURN sum(COUNT { MATCH (b:P) RETURN b UNION ALL MATCH (b:U) RETURN b }) AS c",
+            "WITH i, sum(" + COUNT + ") AS n RETURN sum(n) AS c",
+            "CREATE (u:U {n: " + COUNT + "}) RETURN sum(u.n) AS c",
+            "MERGE (u:U {id: i}) ON CREATE SET u.n = " + COUNT + " RETURN sum(u.n) AS c",
+            "CREATE (u:U) SET u.n = " + COUNT + " RETURN sum(u.n) AS c"))
+          assertCount(ROWS + write + read, ALL);
+    }
+
+    @Test
+    void anExpressionThatFiltersReadsTheNodesCreatedForEveryRow() {
+      for (final String write : WRITES)
+        for (final String read : List.of(
+            "WITH i WHERE EXISTS { MATCH (:P {id: 151 - i}) } RETURN count(*) AS c",
+            "WITH i WHERE " + COUNT + " = 150 RETURN count(*) AS c",
+            "WITH i, EXISTS { (:P {id: 151 - i}) } AS e WHERE e RETURN count(*) AS c",
+            "RETURN sum(CASE WHEN EXISTS { MATCH (:P {id: 151 - i}) } THEN 1 ELSE 0 END) AS c"))
+          assertCount(ROWS + write + read, 150);
+    }
+
+    @Test
+    void anExpressionReadsTheRelationshipsCreatedForEveryRow() {
+      for (final String write : List.of("MERGE (:H {id: i})-[:R]->(:H) ", "CREATE (:H {id: i})-[:R]->(:H) ",
+          "CALL (i) { CREATE (:H {id: i})-[:R]->(:H) } "))
+        for (final String read : List.of("COUNT { ()-[:R]->() }", "COUNT { ()-->() }", "size([()-[r:R]->() | r])",
+            "COUNT { MATCH (a:H) ((x)-[:R]->(y)){1,1} (b) }"))
+          assertCount(ROWS + write + "RETURN sum(" + read + ") AS c", ALL);
+      // a relationship from a node every row holds: its pattern predicate and its comprehension grow with the rows of the write
+      for (final String read : List.of("sum(size([(h)-[:R]->(x) | x]))", "sum(COUNT { (h)-[:R]->() })")) {
+        command("CREATE (:H {id: 0})");
+        assertCount("MATCH (h:H {id: 0}) WITH h " + ROWS + "CREATE (h)-[:R]->(:U) RETURN " + read + " AS c", ALL);
+      }
+    }
+
+    /** In every clause of a CALL body, at any depth, in each branch of a UNION. */
+    @Test
+    void anExpressionOfABodyReadsTheNodesCreatedForEveryRow() {
+      for (final String write : WRITES)
+        for (final String body : List.of(
+            "CALL (i) { RETURN " + COUNT + " AS n } ",
+            "CALL { WITH i RETURN " + COUNT + " AS n } ",
+            "CALL (i) { WITH i, " + COUNT + " AS n RETURN n } ",
+            "CALL { UNWIND COLLECT { MATCH (b:P) RETURN b.id } AS x RETURN count(x) AS n } ",
+            "CALL (i) { CALL (i) { RETURN " + COUNT + " AS n } RETURN n } ",
+            "CALL (i) { RETURN 0 AS n UNION ALL RETURN " + COUNT + " AS n } ",
+            "CALL (i) { RETURN count(i) AS one, " + COUNT + " AS n } ",
+            "CALL (i) { CREATE (u:U {n: " + COUNT + "}) RETURN u.n AS n } ",
+            "CALL (i) { WITH i, count(*) AS one WHERE " + COUNT + " = 150 RETURN 150 * one AS n } "))
+          assertCount(ROWS + write + body + "RETURN sum(n) AS c", ALL);
+    }
+
+    @Test
+    void anExpressionOfAForeachReadsTheNodesCreatedForEveryRow() {
+      for (final String write : WRITES)
+        for (final String foreach : List.of(
+            "FOREACH (x IN [1] | CREATE (:U {n: " + COUNT + "})) ",
+            "FOREACH (x IN [1] | FOREACH (y IN [1] | CREATE (:U {n: " + COUNT + "}))) ",
+            "FOREACH (x IN [" + COUNT + "] | CREATE (:U {n: x})) ")) {
+          command(ROWS + write + foreach);
+          assertCount("MATCH (u:U) RETURN sum(u.n) AS c", ALL);
+        }
+    }
+
+    /** The statement starts with a MATCH the optimizer plans. */
+    @Test
+    void anExpressionReadsTheNodesCreatedForEveryRowOfAMatch() {
+      for (final String write : List.of("MERGE (p:P {id: h.id}) ", "CREATE (p:P {id: h.id}) ", "MERGE (p:K {id: h.id}) "))
+        for (final String read : List.of("RETURN sum(" + COUNT + ") AS c", "WITH " + COUNT + " AS n RETURN sum(n) AS c",
+            "UNWIND COLLECT { MATCH (b:P) RETURN b.id } AS n RETURN count(n) AS c",
+            "CREATE (u:U {n: " + COUNT + "}) RETURN sum(u.n) AS c")) {
+          command(ROWS + "CREATE (:H {id: i})");
+          assertCount("MATCH (h:H) " + write + read, ALL);
+        }
+    }
+
+    /** The values a CREATE or a MERGE writes are evaluated before its entities exist: a subquery in them that uses such a name binds a new one. */
+    @Test
+    void anInlinePropertyReadsTheNodesCreatedForEveryRow() {
+      for (final String name : List.of("b", "u"))
+        for (final String read : List.of("CREATE (u:U {n: COUNT { MATCH (%s:P) }}) RETURN sum(u.n) AS c",
+            "MERGE (u:U {id: i, n: COUNT { MATCH (%s:P) }}) RETURN sum(u.n) AS c"))
+          assertCount(ROWS + "MERGE (p:P {id: i}) " + read.formatted(name), ALL);
+      for (final String pattern : List.of("(u:U {n: COUNT { MATCH (b:P) }})", "(h:H), (u:U {n: COUNT { MATCH (b:P) }})")) {
+        command("CREATE (:U {n: 150}), (:H)");
+        assertCount(ROWS + "MERGE (p:P {id: i}) MATCH " + pattern + " RETURN count(*) AS c", 150);
+      }
+      // in a MATCH the name is the node it finds, which is no read of P
+      assertThat(explain(ROWS + "MERGE (p:P {id: i}) MATCH (u:U {n: COUNT { MATCH (u:P) }}) RETURN count(*) AS c")).doesNotContain("EAGER");
+    }
+
+    /** A top-k sort evaluates its key as each row arrives. */
+    @Test
+    void anOrderByReadsTheNodesCreatedForEveryRow() {
+      for (final String read : List.of("RETURN i AS c ORDER BY COUNT { MATCH (b:P) WHERE b.id = 151 - i } DESC, i DESC LIMIT 1",
+          "WITH i ORDER BY COUNT { MATCH (b:P) WHERE b.id = 151 - i } DESC, i DESC LIMIT 1 RETURN i AS c"))
+        assertCount(ROWS + "MERGE (p:P {id: i}) " + read, 150);
+    }
+
+    @Test
+    void expressionsThatReadNothingCreatedKeepStreaming() {
+      for (final String write : List.of("MERGE (p:P {id: i}) ", "CREATE (p:P {id: i}) ", "MERGE (p:P {id: i}) MERGE (p)-[:S]->(p) "))
+        for (final String read : List.of(
+            "RETURN count(*) AS c",
+            "RETURN sum(COUNT { MATCH (b:U) }) AS c",
+            "RETURN sum(COUNT { (p)-[:R]->() }) AS c",
+            "RETURN sum(size([(p)-[:R]->(x:U) WHERE (x)-[:R]->(:H) | x])) AS c",
+            "RETURN sum(COUNT { MATCH (p)-[:R]->(x:U) WITH x MATCH (x)-[:R]->(:H) MATCH (p)-[:R]->(x) }) AS c",
+            "RETURN sum(COUNT { MATCH (u:U) WHERE EXISTS { (u)-[:R]->() } }) AS c",
+            "RETURN [x IN [p] WHERE EXISTS { (x)-[:R]->() } | x.id] AS c",
+            "WITH p WHERE EXISTS { (p)-[:R]->(:U) } RETURN count(p) AS c",
+            "WITH p AS q WHERE EXISTS { (q)-[:R]->(:U) } RETURN count(q) AS c",
+            "WITH count(p) AS n WHERE n < " + COUNT + " RETURN n AS c",
+            "RETURN count(p) AS c ORDER BY " + COUNT,
+            "UNWIND COLLECT { MATCH (u:U) RETURN u } AS u RETURN count(u) AS c",
+            "CREATE (:U {n: COUNT { (p)-[:R]->() }}) RETURN count(*) AS c",
+            "MERGE (u:U {id: i}) ON CREATE SET u.n = COUNT { (u)-[:R]->() } RETURN count(u) AS c",
+            "FOREACH (x IN [p] | CREATE (:U {n: COUNT { (x)-[:R]->() }})) RETURN count(*) AS c",
+            "CALL (p) { RETURN COUNT { (p)-[:R]->() } AS n } RETURN sum(n) AS c",
+            "CALL { WITH p RETURN COUNT { (p)-[:R]->() } AS n } RETURN sum(n) AS c",
+            "CALL (p) { MATCH (u:U) WITH u WHERE EXISTS { (u)-[:R]->(p) } RETURN count(u) AS n } RETURN sum(n) AS c"))
+          assertThat(explain(ROWS + write + read)).as(write + read).doesNotContain("EAGER");
+      assertThat(explain(ROWS + "MERGE (p:P {id: i}) RETURN sum(" + COUNT + ") AS c")).contains("EAGER");
+    }
+
+    /** One barrier is enough, however many clauses after it read what was created before it. */
+    @Test
+    void oneBarrierServesEveryReadAfterIt() {
+      final String plan = explain(ROWS + "MERGE (p:P {id: i}) WITH i, " + COUNT + " AS a UNWIND [" + COUNT + "] AS b RETURN sum(a + b + "
+          + COUNT + ") AS c");
+      assertThat(plan.split("EAGER", -1)).hasSize(2);
+    }
+
+    /** The batches of a CALL IN TRANSACTIONS hand their rows on as they commit: an expression after them reads what they committed. */
+    @Test
+    void anExpressionAfterCallInTransactionsReadsWhatTheBatchesCommitted() {
+      final String batches = "CALL (i) { CREATE (:P {id: i}) } IN TRANSACTIONS OF 50 ROWS ";
+      for (final String read : List.of("RETURN sum(" + COUNT + ") AS c", "WITH " + COUNT + " AS n RETURN sum(n) AS c",
+          "CALL { RETURN " + COUNT + " AS n } RETURN sum(n) AS c")) {
+        assertThat(explain(ROWS + batches + read)).as(read).doesNotContain("EAGER");
+        assertThat(explain(ROWS + "CREATE (:P {id: i}) " + batches + read)).as(read).contains("EAGER");
+      }
+    }
+
+    private void assertCount(final String query, final long expected) {
+      assertThat(((Number) command(query).getFirst().getProperty("c")).longValue()).as(query).isEqualTo(expected);
+      command("MATCH (n) DETACH DELETE n");
+    }
+
+    private List<Result> command(final String query) {
+      final List<Result> rows = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", query)) {
+          while (rs.hasNext())
+            rows.add(rs.next());
+        }
+      });
+      return rows;
     }
 
     private String explain(final String query) {

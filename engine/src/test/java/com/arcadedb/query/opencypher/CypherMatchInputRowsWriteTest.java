@@ -1192,13 +1192,11 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         .isEqualTo(counts(database, ON_THE_STEPS + relationships));
   }
 
-  /** What a body writes for a row is met by the rows the steps read after it: such a statement keeps its steps. */
+  /** A body that deletes the node the rows after it bind again (#15593). */
   @Test
-  void aWriteInABodyKeepsTheSteps() {
-    for (final String write : new String[] { "FOREACH (x IN [n] | DETACH DELETE x) RETURN k", "CALL (n) { DETACH DELETE n } RETURN k",
-        "SET n.x = own.body(k)" })
-      assertThat(BothPaths.compareWrites(CypherMatchInputRowsWriteTest::fixture,
-          "UNWIND range(1, 250) AS k MATCH (n:U {id: k % 4}) " + write, Map.of()).verdict()).as(write).isEqualTo(Verdict.NOT_OPTIMIZED);
+  void aDeleteInABody() {
+    for (final String write : new String[] { "FOREACH (x IN [n] | DETACH DELETE x) RETURN k", "CALL (n) { DETACH DELETE n } RETURN k" })
+      assertPathsAgree(CypherMatchInputRowsWriteTest::fixture, "UNWIND range(1, 250) AS k MATCH (n:U {id: k % 4}) " + write);
   }
 
   /**

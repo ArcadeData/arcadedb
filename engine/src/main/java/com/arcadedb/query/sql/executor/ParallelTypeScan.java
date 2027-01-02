@@ -27,6 +27,7 @@ import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.engine.MemoryPressure;
 import com.arcadedb.engine.ScanReadAheadBudget;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.DatabaseIsClosedException;
@@ -759,8 +760,15 @@ final class ParallelTypeScan {
   }
 
   private boolean hasReadAheadRoom(final int unitIndex, final UnitChannel channel) {
+    if (isShortOfMemory())
+      // #16310: ONE WORKER GOES ON, THE ONE THE CONSUMER WAITS FOR
+      return unitIndex == consumerUnit && channel.queue.isEmpty();
     return readAheadLimit <= 0 || ScanReadAheadBudget.getReservedBytes() < readAheadLimit || (unitIndex == consumerUnit
         && channel.queue.isEmpty());
+  }
+
+  private static boolean isShortOfMemory() {
+    return MemoryPressure.getLevel() >= MemoryPressure.HIGH;
   }
 
   /** Wakes the producers waiting for room, when there is any: the consumer took a batch or moved to the next unit. */
@@ -858,6 +866,9 @@ final class ParallelTypeScan {
       final CommandContext workerContext = workerContext(context);
       final P partial = partialFactory.apply(workerContext);
       while (true) {
+        if (!onCaller && isShortOfMemory())
+          // #16310: THE CALLER SCANS WHAT IS LEFT BY ITSELF
+          return partial;
         final int unitIndex = nextUnit.getAndIncrement();
         if (unitIndex >= units.size())
           return partial;

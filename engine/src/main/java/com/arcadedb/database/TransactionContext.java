@@ -515,7 +515,7 @@ public class TransactionContext implements Transaction {
   // #15840: the vertices whose edge lists this transaction appended to, whichever way the append is committed: each must still be
   // the vertex it read. Not in the lock set of the commit, see refuseAppendsToVerticesDeletedSinceBegin
   private       RidHashSet                           edgeListOwners;
-  // #10588: TransactionManager.getIndexRegistrationSequence() when this transaction began. An index bound to a type after it owes
+  // #10588: TransactionManager.getIndexRegistrationSequenceAtBegin() when this transaction began. An index bound to a type after it owes
   // this transaction's writes to the buckets it covers an entry each, made up at the commit
   private       long                                 indexRegistrationSequenceAtBegin;
   // #10588: the indexes an index build already queued this transaction's writes for, which the commit must not queue again
@@ -525,6 +525,8 @@ public class TransactionContext implements Transaction {
   // writes into one bucket, the common case; it is reset wherever the map is (begin() and reset(), which a rollback reaches)
   private       LongLongHashMap                      bucketFirstWriteSequences;
   private       int                                  lastNotedBucket = -1;
+  // #14770: whether records were validated without the lock that excludes a schema change, see validatesOutsideTheLock()
+  private       boolean                              validatesOutsideTheLock;
   // #16118: the types this commit was let through for with a record its partition key does not map to, to tell them when it ends
   private       List<LocalDocumentType>              misplacedIn;
   // #8610: identifies the transaction a vertex was read in. Drawn from one JVM-wide sequence, not counted per context,
@@ -718,13 +720,14 @@ public class TransactionContext implements Transaction {
     statementsBegun = 0;
     // a statement that began this transaction from inside another (a script's BEGIN) ends past it: the statements of this one count
     statementDepth = 0;
-    indexRegistrationSequenceAtBegin = database.getTransactionManager().getIndexRegistrationSequence();
+    indexRegistrationSequenceAtBegin = database.getTransactionManager().getIndexRegistrationSequenceAtBegin();
     publishedCommitsAtBegin = database.getTransactionManager().getPublishedCommits();
     nestedPublications = 0;
     mergedEdgeEpoch = database.getTransactionManager().getMergedEdges().getSequence();
     vertexDeleteEpoch = database.getTransactionManager().getVertexDeleteSequence();
     bucketFirstWriteSequences = null;
     lastNotedBucket = -1;
+    validatesOutsideTheLock = false;
     begunUnderWriteRefusal = database instanceof LocalDatabase local ? local.getWriteRefusal() : null;
 
     // Read once per transaction (DATABASE-scope, constant for the DB lifetime): keeps the per-append hot path
@@ -3147,6 +3150,25 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * {@link #getPageForAbsoluteReads} for a reader that keeps nothing of the page, nor a view of it, past the read it is part of: a scan
+   * may then use the memory of the page again (issue #16310).
+   */
+  public BasePage getPageForTransientReads(final PageId pageId, final int size) throws IOException {
+    if (isRepeatableRead())
+      return getPage(pageId, size);
+
+    final BasePage page = getPageHeldByTransaction(pageId);
+    return page != null ? page : database.getPageManager().getSharedPageForTransientReads(pageId, size);
+  }
+
+  /** {@link #getPageForTransientReads} for a page the caller knows the transaction does not hold, see {@link #getPinnedPage}. */
+  public BasePage getPageNotHeldForTransientReads(final PageId pageId, final int size) throws IOException {
+    return isRepeatableRead() ?
+        getPageNotHeldForAbsoluteReads(pageId, size) :
+        database.getPageManager().getSharedPageForTransientReads(pageId, size);
+  }
+
+  /**
    * {@link #getPageForAbsoluteReads} for a page that is NEVER pinned, whatever the isolation level: a page the transaction wrote
    * is answered as {@code getPageForAbsoluteReads} answers it, any other is the newest committed version of the page, and a
    * {@code REPEATABLE_READ} transaction keeps nothing of it (issue #13050).
@@ -5528,7 +5550,7 @@ public class TransactionContext implements Transaction {
   }
 
   /** What the commit still adds to the transaction while it is BEGUN, before it takes its locks. */
-  private void completeWritesBeforeCommit() {
+  private void completeWritesBeforeCommit(final boolean isLeader) {
     // Issue #15582: before the before-commit callbacks, which read the changes a view's capture holds
     reconcileMaterializedViewsRegisteredSinceBegin();
 
@@ -5540,8 +5562,11 @@ public class TransactionContext implements Transaction {
     // Issue #16118: before any entry is queued for a transaction it refuses
     refuseRecordsMisplacedByAPartitioningChange();
 
+    // Issue #14770: here for the same reason
+    refuseRecordsViolatingADeclaration();
+
     // Issue #10588: while the transaction is still BEGUN, the one state an index queues an entry instead of writing it
-    reconcileIndexesRegisteredSinceBegin();
+    reconcileIndexesRegisteredSinceBegin(isLeader);
 
     // Issue #11751: the same state, for what was assigned to a record after the save() that queued it, since the flush below writes the
     // record as it is now and does not index. After the reconciliation, which brings the new indexes to the pending values of the records.
@@ -5612,7 +5637,7 @@ public class TransactionContext implements Transaction {
 
     completingWrites = true;
     try {
-      completeWritesBeforeCommit();
+      completeWritesBeforeCommit(isLeader);
     } finally {
       completingWrites = false;
     }
@@ -5862,7 +5887,15 @@ public class TransactionContext implements Transaction {
 
       return new TransactionPhase1(result, pages);
 
-    } catch (final DuplicatedKeyException | NeedRetryException e) {
+    } catch (final DuplicatedKeyException | ExplicitLockViolationException e) {
+      // Read before the rollback clears it
+      final boolean ofANewIndex = !isLeader && indexesReconciled != null
+          && (!(e instanceof DuplicatedKeyException duplicate) || isIndexReconciled(duplicate.getIndexName()));
+      rollback();
+      if (ofANewIndex)
+        throw refusedByAnIndexOfTheLeader(e);
+      throw e;
+    } catch (final NeedRetryException e) {
       // NeedRetryException covers ConcurrentModificationException AND every other retryable conflict, notably
       // LockTimeoutException from the commit file-lock acquisition: wrapping those in the generic
       // TransactionException below silently made a retryable contention error NON-retryable, so under heavy
@@ -6073,6 +6106,7 @@ public class TransactionContext implements Transaction {
       final long pageWALSyncTicket = Math.max(deferredWALSyncTicket, database.getTransactionManager().getPendingWALSyncTicket());
       for (final MutablePage page : pagesToPublish) {
         page.markPublished();
+        page.setDescribedByWAL(changes.result != null);
         if (pageWALSyncTicket > 0)
           page.setWALSyncTicket(pageWALSyncTicket);
       }
@@ -8054,7 +8088,7 @@ public class TransactionContext implements Transaction {
    * Runs while the status is still {@code BEGUN}: an index queues an entry on the transaction only in that state, and writes it at
    * once in any other. A failure rolls the transaction back, as one in the commit itself does.
    */
-  private void reconcileIndexesRegisteredSinceBegin() {
+  private void reconcileIndexesRegisteredSinceBegin(final boolean isLeader) {
     if (database.getTransactionManager().getIndexRegistrationSequence() == indexRegistrationSequenceAtBegin)
       return;
 
@@ -8063,13 +8097,43 @@ public class TransactionContext implements Transaction {
       // not skip) a transaction that owes some and is committing underneath another one: queueing them for it from underneath
       // would put them in the wrong transaction, and skipping them would publish records the new index does not know
       database.getSchema().getEmbedded().reconcileIndexesRegisteredSince(this, indexRegistrationSequenceAtBegin);
-    } catch (final DuplicatedKeyException | NeedRetryException | TransactionException e) {
+    } catch (final NeedRetryException e) {
       rollback();
       throw e;
     } catch (final Exception e) {
       rollback();
+      if (!isLeader)
+        throw refusedByAnIndexOfTheLeader(e);
+      if (e instanceof DuplicatedKeyException || e instanceof TransactionException)
+        throw (ArcadeDBException) e;
       throw new TransactionException("Transaction error on commit", e);
     }
+  }
+
+  /**
+   * The answer of a replica to a transaction that an index its leader created meanwhile refuses, a duplicate of a UNIQUE one in the first
+   * place (issue #16289). The leader refuses the transaction whatever it holds, retryably, because it was prepared before the schema
+   * change (issue #8686). The failure of the entries made up here must not turn that into a final one: the retry runs under the new
+   * schema, and can find the record that holds the key instead of creating another.
+   * <p>
+   * Whatever the failure is: the retry begins after the registration of the index, so it makes up no entry for it and does not come back
+   * here. What is wrong with the records themselves is then refused for good. A duplicate in an index that was there before is refused for
+   * good at once.
+   */
+  private static ConcurrentModificationException refusedByAnIndexOfTheLeader(final Exception cause) {
+    return new ConcurrentModificationException("An index was created on a type while this transaction was writing to it, and refuses "
+        + "what the transaction wrote (" + cause.getMessage() + "). Please retry the transaction", cause);
+  }
+
+  /**
+   * Whether the commit made up entries for the index of that name, of a bucket or of a type. A type index counts when they were for one of
+   * its bucket indexes only: a duplicate names the type index, and not the bucket index it was found for.
+   */
+  private boolean isIndexReconciled(final String indexName) {
+    // An index reconciled while the schema load was still publishing it has got its number since, whatever its name is by now
+    final boolean whilePublished = isIndexReconciled(Long.MAX_VALUE);
+    return database.getSchema().getEmbedded().isIndexRegisteredSince(indexName, indexRegistrationSequenceAtBegin,
+        registration -> whilePublished || isIndexReconciled(registration));
   }
 
   /**
@@ -8127,6 +8191,74 @@ public class TransactionContext implements Transaction {
       rollback();
       throw new TransactionException("Transaction error on commit", e);
     }
+  }
+
+  /**
+   * Refuses a transaction that wrote a record violating a property, or a constraint of one, declared after the record was saved (issue
+   * #14770). The statement that declared it checked the committed records and could not find the ones of this transaction, whose saves had
+   * validated them against the schema as it was. Committed as they are, they could take no later update, and the planners trust MANDATORY and
+   * NOTNULL to mean that an index holds every record. Not retryable: the same records would violate it again.
+   * <p>
+   * Asked while the database read lock is held, which a schema change excludes: a commit that passes is published before the next
+   * declaration checks the records. Costs one volatile read to a transaction no property was declared under.
+   */
+  private void refuseRecordsViolatingADeclaration() {
+    if (database.getTransactionManager().getLastConstraintDeclaration() <= indexRegistrationSequenceAtBegin)
+      return;
+
+    try {
+      deriveAgainWhatWasAssignedAfterItsSave();
+      new PendingRecordsCheck(database, this, indexRegistrationSequenceAtBegin).requireDeclarations(newRecords, updatedRecords,
+          immediateWrites);
+    } catch (final ArcadeDBException e) {
+      rollback();
+      throw e;
+    } catch (final Exception e) {
+      rollback();
+      throw new TransactionException("Transaction error on commit", e);
+    }
+  }
+
+  /**
+   * The derived properties of a record assigned after its save are the ones of the values the save found, and the commit writes the ones of
+   * the values the record holds now (see {@link #indexPropertiesAssignedAfterTheirSave}, which computes them after it validated the record).
+   * Computed here already, so that the check of the declarations, and that validation, read what is written. The check itself cannot
+   * wait for that step: the entries owed to an index created since are queued before it, from values the declaration can refuse.
+   */
+  private void deriveAgainWhatWasAssignedAfterItsSave() {
+    if (updatedRecords == null)
+      return;
+
+    for (final Record rec : updatedRecords.values())
+      if (rec instanceof MutableDocument document && document.isAssignedAfterSave() && document.isDirty())
+        try {
+          ((LocalDocumentType) document.getType()).applyDerivedProperties(document);
+        } catch (final RuntimeException e) {
+          // Computed from values nothing validated yet: what is wrong with them comes first, as it does in a save
+          document.validate();
+          throw e;
+        }
+  }
+
+  /**
+   * Called by a writer that validates its records without the database read lock (the asynchronous executor): a property can be declared
+   * between the validation and the write, so its commit checks every record it wrote against what was declared since it began.
+   */
+  public void validatesOutsideTheLock() {
+    validatesOutsideTheLock = true;
+  }
+
+  /**
+   * The declaration sequence every record of this transaction in the bucket was validated at, or after (issue #14770). The begin of the
+   * transaction once a reload of the schema declared something: a reload does not wait for the writes in progress, so a save can have
+   * taken the type as it was and be written after it.
+   */
+  long getValidatedSince(final int bucketId) {
+    if (database.getTransactionManager().getLastReloadedDeclaration() > indexRegistrationSequenceAtBegin)
+      return indexRegistrationSequenceAtBegin;
+    final long firstWrite =
+        validatesOutsideTheLock || bucketFirstWriteSequences == null ? -1L : bucketFirstWriteSequences.get(bucketId, -1L);
+    return firstWrite >= 0L ? firstWrite : indexRegistrationSequenceAtBegin;
   }
 
   /**

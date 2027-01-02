@@ -82,6 +82,29 @@ public class UnionStatement implements CypherStatement {
     return leaves;
   }
 
+  @Override
+  public List<NodePattern> getNodesWithRowIndependentLabels() {
+    List<NodePattern> found = List.of();
+    for (final CypherStatement query : queries) {
+      final List<NodePattern> ofQuery = query.getNodesWithRowIndependentLabels();
+      if (found.isEmpty())
+        found = ofQuery;
+      else if (!ofQuery.isEmpty()) {
+        found = new ArrayList<>(found);
+        found.addAll(ofQuery);
+      }
+    }
+    return found;
+  }
+
+  @Override
+  public boolean hasLabelsOfTheRun() {
+    for (final CypherStatement query : queries)
+      if (query.hasLabelsOfTheRun())
+        return true;
+    return false;
+  }
+
   private void collectLeafQueries(final List<CypherStatement> leaves) {
     for (final CypherStatement query : queries)
       if (query instanceof UnionStatement nested)

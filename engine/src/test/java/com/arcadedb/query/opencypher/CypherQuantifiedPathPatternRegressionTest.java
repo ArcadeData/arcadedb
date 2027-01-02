@@ -66,9 +66,8 @@ class CypherQuantifiedPathPatternRegressionTest {
    * per repetition, inner variables surfacing outside the group as parallel {@code LIST<NODE>} /
    * {@code LIST<RELATIONSHIP>} bindings, and a path variable over a group binding one path through every repetition.
    *
-   * <p>Every query here plans on the legacy pipeline: {@code CypherExecutionPlanner} declines a
-   * quantified group, so the optimizer never sees one. {@link #quantifiedGroupPlansAsAQuantifiedPathStep()}
-   * pins that, since a test that silently drifted onto the other path would prove nothing about this one.
+   * <p>The optimizer plans the group of a query (#15593), which {@link #aQuantifiedGroupPlansAsAWalkOfItsOwn()} pins. The answers of the
+   * two paths are compared in {@code CypherMatchQuantifiedPathTest}.
    */
   @Nested
   class QuantifiedPathPatternPhaseB {
@@ -347,17 +346,17 @@ class CypherQuantifiedPathPatternRegressionTest {
     // ---------------------------------------------------------------------------
 
     // Regression: #4531
-    // Issue #4531: a Phase B group is planned as a QuantifiedPathStep on the legacy pipeline. A Phase A
+    // Issue #4531: a Phase B group is planned as a QuantifiedExpand, or as a QuantifiedPathStep on the steps. A Phase A
     // group - one relationship, no inner WHERE, and endpoints that constrain nothing - keeps its
     // variable-length lowering.
     @Test
-    void quantifiedGroupPlansAsAQuantifiedPathStep() {
+    void aQuantifiedGroupPlansAsAWalkOfItsOwn() {
       createWeightedChain();
 
       assertThat(explainOf("MATCH (s:P {name:'A'}) ((m:P)-[r:KNOWS]->(n:P))+ (t:P) RETURN t.name AS name"))
-          .contains("QUANTIFIED PATH");
+          .contains("QuantifiedExpand");
       assertThat(explainOf("MATCH (s:P {name:'A'}) (()-[:KNOWS]->())+ (t:P) RETURN t.name AS name"))
-          .doesNotContain("QUANTIFIED PATH");
+          .contains("VarLengthExpand").doesNotContain("QuantifiedExpand");
     }
 
     // Regression: #4531
@@ -528,7 +527,7 @@ class CypherQuantifiedPathPatternRegressionTest {
      * Issue #4531: the repetition count is bounded only by the quantifier and by relationship isomorphism,
      * so on a chain it reaches the thousands. While the search recursed once per repetition it threw
      * {@link StackOverflowError} from about five thousand - a size a graph reaches trivially - so
-     * {@code QuantifiedPathStep} drives that level from an explicit stack. Ten thousand repetitions pins
+     * {@code QuantifiedPathWalk} drives that level from an explicit stack. Ten thousand repetitions pins
      * it; the recursive version died at half that. Tagged slow: it builds and walks a 10,000-vertex chain.
      */
     @Test

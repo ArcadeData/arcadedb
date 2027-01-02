@@ -24,6 +24,7 @@ import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.RunningQueryRegistry;
+import com.arcadedb.utility.WaitBound;
 
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
@@ -54,7 +55,7 @@ import java.util.concurrent.locks.Lock;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public final class WorkGuard {
+public final class WorkGuard implements WaitBound {
   /**
    * Iterations between two checks in {@link #checkPeriodically(int)}. One less than a power of two so the
    * throttle is a single AND, and small enough that the work between two checks stays well under a
@@ -213,6 +214,7 @@ public final class WorkGuard {
    *
    * @throws InterruptedException if the thread is interrupted while it waits
    */
+  @Override
   public void sleep(final long millis) throws InterruptedException {
     if (millis <= 0)
       return;
@@ -242,6 +244,7 @@ public final class WorkGuard {
    * wait, as it does not end {@link Lock#lock()}: the flag is set again once the wait is over. A free lock is taken without a check, and
    * a guard that has nothing to check waits in one piece.
    */
+  @Override
   public void lock(final Lock lock) {
     if (lock.tryLock())
       return;
@@ -291,6 +294,7 @@ public final class WorkGuard {
    * Aborts the call if the statement was terminated, the query thread was interrupted or the command deadline has
    * passed. Call from a loop whose single iteration already costs enough to swallow a flag test.
    */
+  @Override
   public void check() {
     if (runningQuery != null)
       runningQuery.checkNotTerminated(what);

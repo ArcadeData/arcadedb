@@ -589,6 +589,69 @@ class SecurityBackupDocumentTest {
     assertThat(imported.getJSONObject("databases").getJSONObject("db1").has("groups")).isFalse();
   }
 
+  // Regression: #16287 a merge names the entry of the groups in force it cannot read, instead of a JSONException
+  @Test
+  void mergeRefusesGroupsInForceWhoseEntryOfAnImportedDatabaseIsNotAnObject() {
+    final JSONObject imported = groupsOf(2, new JSONObject().put("*", dbEntry("admin", group()))
+        .put("entry", dbEntry("a", group())).put("groups", dbEntry("a", group())).put("nullEntry", dbEntry())
+        .put("nullGroups", dbEntry("a", group())).put("fine", dbEntry("a", group())).put("new", dbEntry("a", group())));
+    final JSONObject current = new JSONObject("""
+        {"version":2,"databases":{"*":{"groups":{"admin":{}}},"entry":[],"groups":{"groups":[]},"nullEntry":null,
+        "nullGroups":{"groups":null},"fine":{"groups":{"b":{}}},"notImported":"x","alsoNotImported":{"groups":1}}}""");
+    final String currentBefore = current.toString();
+    final String importedBefore = imported.toString();
+
+    assertThatThrownBy(() -> SecurityBackupDocument.groups(current, imported, MERGE))
+        .isInstanceOfSatisfying(SecurityGroupsNotMergeableException.class, e -> {
+          assertThat(e.databases()).containsExactlyInAnyOrder("entry", "groups", "nullEntry", "nullGroups");
+          assertThat(e.getMessage()).contains("nothing was changed", SecurityGroupFileRepository.FILE_NAME,
+                  "not in the imported document", "database 'entry' is not a JSON object",
+                  "database 'groups' has a 'groups' that is not a JSON object", "database 'nullEntry' is not a JSON object",
+                  "database 'nullGroups' has a 'groups' that is not a JSON object")
+              .doesNotContain("'fine'", "'notImported'", "'alsoNotImported'", "'new'", "'*'");
+        });
+    assertThat(current.toString()).isEqualTo(currentBefore);
+    assertThat(imported.toString()).isEqualTo(importedBefore);
+  }
+
+  // Regression: #16287 only what the merge has to read is checked, and a replace reads nothing of the groups in force
+  @Test
+  void aMalformedEntryOfTheGroupsInForceIsLeftAloneWhereTheMergeDoesNotReadIt() {
+    final JSONObject current = new JSONObject("""
+        {"version":2,"databases":{"*":{"groups":{"admin":{}}},"notImported":[],"withoutImportedGroups":{"groups":[]}}}""");
+    final JSONObject imported = groupsOf(2, new JSONObject().put("*", dbEntry("admin", group(), "a", group()))
+        .put("withoutImportedGroups", new JSONObject()));
+
+    final JSONObject merged = SecurityBackupDocument.groups(current, imported, MERGE).getJSONObject("databases");
+    assertThat(merged.getJSONObject("*").getJSONObject("groups").keySet()).containsExactlyInAnyOrder("admin", "a");
+    assertThat(merged.get("notImported")).isInstanceOf(JSONArray.class);
+    assertThat(merged.getJSONObject("withoutImportedGroups").get("groups")).isInstanceOf(JSONArray.class);
+
+    final JSONObject malformed = new JSONObject("{\"version\":2,\"databases\":{\"*\":[],\"db\":{\"groups\":[]}}}");
+    final JSONObject replacing = groupsOf(2, new JSONObject().put("*", dbEntry("admin", group())).put("db", dbEntry("a", group())));
+    final JSONObject replaced = SecurityBackupDocument.groups(malformed, replacing, REPLACE).getJSONObject("databases");
+    assertThat(replaced.getJSONObject("*").getJSONObject("groups").keySet()).containsExactly("admin");
+    assertThat(replaced.getJSONObject("db").getJSONObject("groups").keySet()).containsExactly("a");
+  }
+
+  // Regression: #16287 the message is sent to the client, so it stays short and on one line whatever the file holds
+  @Test
+  void theRefusalOfAMergeNamesABoundedNumberOfDatabasesOnOneLine() {
+    final JSONObject currentDatabases = new JSONObject().put("line\nbreak", new JSONArray());
+    final JSONObject importedDatabases = new JSONObject().put("*", dbEntry("admin", group())).put("line\nbreak", dbEntry());
+    for (int i = 0; i < 30; i++) {
+      currentDatabases.put("db" + i, new JSONArray());
+      importedDatabases.put("db" + i, dbEntry());
+    }
+
+    assertThatThrownBy(
+        () -> SecurityBackupDocument.groups(groupsOf(2, currentDatabases), groupsOf(2, importedDatabases), MERGE))
+        .isInstanceOfSatisfying(SecurityGroupsNotMergeableException.class, e -> {
+          assertThat(e.databases()).hasSize(31);
+          assertThat(e.getMessage()).contains("and 21 more").doesNotContain("\n");
+        });
+  }
+
   @Test
   void everyValidDocumentCanBeMergedAndThenRead() {
     final List<JSONObject> documents = new ArrayList<>();

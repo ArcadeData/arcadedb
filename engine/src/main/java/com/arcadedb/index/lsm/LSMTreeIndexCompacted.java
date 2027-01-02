@@ -876,6 +876,50 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
   }
 
   /**
+   * The entries of every series in {@code range}, see {@link LSMTreeIndex#estimateRange}. The root of a series names the lowest key of
+   * each of its leaves, so only the leaves the two bounds fall in are read; each leaf between them counts as the fuller of the two.
+   */
+  long estimateRange(final ProbeRange range) throws IOException {
+    long total = 0L;
+    for (int pageNumber = Math.min(getCompactedPageNumberOfSeries(getHeaderPage()), getTotalPages()) - 1; pageNumber > 0; --pageNumber) {
+      final int leaves = getCompactedPageNumberOfSeries(getSeriesPage(pageNumber));
+      if (leaves == 0 || leaves > pageNumber)
+        // EMPTY OR INVALID SERIES MARKER: SKIP THE PAGE (same tolerance as newIterators)
+        continue;
+      pageNumber -= leaves;
+      total += estimateRangeInSeries(pageNumber, leaves, range);
+    }
+    return total;
+  }
+
+  private long estimateRangeInSeries(final int rootPageNumber, final int leaves, final ProbeRange range) throws IOException {
+    final Binary root = new Binary(getSeriesPage(rootPageNumber).slice());
+    // The leaf a bound falls in is the last one whose lowest key comes before it
+    final int first = range.lower() == null ? 0 :
+        Math.max(0, entriesBefore(rootPageNumber, leaves, root, range.lower(), !range.lowerInclusive()) - 1);
+    final int last = range.upper() == null ? leaves - 1 :
+        Math.max(0, entriesBefore(rootPageNumber, leaves, root, range.upper(), range.upperInclusive()) - 1);
+    if (last < first)
+      return 0L;
+
+    final BasePage firstLeaf = getSeriesPage(rootPageNumber + 1 + first);
+    if (first == last)
+      return estimateRangeInPage(firstLeaf, range);
+
+    final BasePage lastLeaf = getSeriesPage(rootPageNumber + 1 + last);
+    long entries = estimateRangeInPage(firstLeaf, range) + estimateRangeInPage(lastLeaf, range);
+    if (last - first > 1) {
+      final ProbeRange wholeLeaf = new ProbeRange(null, true, null, true);
+      entries += (last - first - 1) * Math.max(estimateRangeInPage(firstLeaf, wholeLeaf), estimateRangeInPage(lastLeaf, wholeLeaf));
+    }
+    return entries;
+  }
+
+  private BasePage getSeriesPage(final int pageNumber) throws IOException {
+    return database.getTransaction().getPage(new PageId(database, file.getFileId(), pageNumber), pageSize);
+  }
+
+  /**
    * The header page of the file, which says how many pages hold published series. It is the only page of the file that changes
    * once written: an incremental compaction round appends its series after the published ones and then rewrites the header to
    * name them, together with the swap that puts in the new, empty mutable file. A {@code REPEATABLE_READ} transaction must not

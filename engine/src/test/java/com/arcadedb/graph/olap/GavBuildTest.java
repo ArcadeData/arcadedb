@@ -707,16 +707,24 @@ class GavBuildTest {
    * scan (for the vertices it had already passed) nor the overlay (the change listeners were armed only after the
    * build published), so it was lost from the view for good while the view reported itself READY and not stale.
    * <p>
-   * Writers add edges, parallel edges and vertices, and delete edges, for as long as the view is building. Once it is
-   * ready and the writers are done, every vertex's degree in the view must match its record.
+   * A writer adds edges, parallel edges and vertices, and deletes edges, for as long as the view is building. Once it is
+   * ready and the writer is done, every vertex's degree in the view must match its record.
+   * <p>
+   * A scan of this graph takes about 14 ms, in which a busy machine may not let the writer commit once (issue #16330), so the
+   * scan is paused halfway through the vertices until enough commits landed. The pause is in the iterator the view gets from its
+   * database, between two vertices, where the scan holds no lock.
    *
    * @author Luca Garulli (l.garulli@arcadedata.com)
    */
   @Nested
   @Tag("slow")
   class GAVBuildRacesCommits extends TestHelper {
-    private static final int PERSONS = 20_000;
-    private final List<RID>  persons = new ArrayList<>(PERSONS);
+    private static final int                PERSONS             = 20_000;
+    private static final int                COMMITS_DURING_SCAN = 50;
+    private static final long               HANG_SECONDS        = 60;
+    private final        List<RID>          persons             = new ArrayList<>(PERSONS);
+    // Taken by the first scan that gets halfway: a rebuild that follows the raced build is not paused
+    private final AtomicReference<Runnable> halfwayThroughScan  = new AtomicReference<>();
 
     @Override
     protected void beginTest() {
@@ -765,7 +773,7 @@ class GavBuildTest {
     @Test
     void synchronousBlockingRebuildDoesNotStallCommitsAndKeepsThem() {
       // REBUILD GRAPH ANALYTICAL VIEW runs build() on a view that already has a CSR: the commits racing it must still
-      // complete while it scans (raceBuild() counts only commits that began and ended during the build)
+      // complete while it scans (raceBuild() counts only commits that began and ended while the scan was halfway)
       final GraphAnalyticalView view = builder(GraphAnalyticalView.UpdateMode.SYNCHRONOUS).build();
       raceBuild(() -> {
         view.build();
@@ -802,7 +810,7 @@ class GavBuildTest {
 
     @Test
     void offBuildRacedByACommitIsPublishedStale() {
-      final GraphAnalyticalView view = raceBuild(() -> builder(GraphAnalyticalView.UpdateMode.OFF).buildAsync());
+      final GraphAnalyticalView view = raceBuild(() -> builder(GraphAnalyticalView.UpdateMode.OFF).buildAsync(), false);
       // Not kept up to date, so it cannot hold the raced commits: it must say so rather than claim to be current
       assertThat(view.isStale()).isTrue();
     }
@@ -825,7 +833,7 @@ class GavBuildTest {
     @Test
     void offBlockingBuildRacedByACommitIsPublishedStale() {
       // The commits racing a blocking build() only mark its watch: they neither wait for the scan nor get lost
-      final GraphAnalyticalView view = raceBuild(() -> builder(GraphAnalyticalView.UpdateMode.OFF).build());
+      final GraphAnalyticalView view = raceBuild(() -> builder(GraphAnalyticalView.UpdateMode.OFF).build(), false);
       assertThat(view.isStale()).isTrue();
     }
 
@@ -844,18 +852,65 @@ class GavBuildTest {
     }
 
     private GraphAnalyticalViewBuilder builder(final GraphAnalyticalView.UpdateMode mode) {
-      return GraphAnalyticalView.builder(database).withName("gav8378").withVertexTypes("Person").withEdgeTypes("KNOWS")
-          .withProperties("id").withUpdateMode(mode).withCompactionThreshold(0);
+      return GraphAnalyticalView.builder(databaseWithPausableScan()).withName("gav8378").withVertexTypes("Person")
+          .withEdgeTypes("KNOWS").withProperties("id").withUpdateMode(mode).withCompactionThreshold(0);
     }
 
     /**
-     * Starts a writer, starts the build, and keeps the writer committing until the view has left BUILDING. Returns once
-     * the writer has stopped, so every commit it made has been delivered to the view.
+     * The database as the view sees it: the same one, but the iteration of a type, which only the scan of a build asks it for,
+     * runs {@link #halfwayThroughScan} once it is halfway. The scan has then read the vertices of the first half and not those
+     * of the second.
      */
+    private DatabaseInternal databaseWithPausableScan() {
+      return (DatabaseInternal) Proxy.newProxyInstance(DatabaseInternal.class.getClassLoader(),
+          new Class<?>[] { DatabaseInternal.class }, (proxy, method, args) -> {
+            final Object result;
+            try {
+              result = method.invoke(database, args);
+            } catch (final InvocationTargetException e) {
+              throw e.getCause();
+            }
+            return method.getName().equals("iterateType") ? pausable((Iterator<?>) result) : result;
+          });
+    }
+
+    private <T> Iterator<T> pausable(final Iterator<T> vertices) {
+      return new Iterator<>() {
+        private int visited;
+
+        @Override
+        public boolean hasNext() {
+          return vertices.hasNext();
+        }
+
+        @Override
+        public T next() {
+          if (++visited == PERSONS / 2) {
+            final Runnable pause = halfwayThroughScan.getAndSet(null);
+            if (pause != null)
+              pause.run();
+          }
+          return vertices.next();
+        }
+      };
+    }
+
     private GraphAnalyticalView raceBuild(final Supplier<GraphAnalyticalView> startBuild) {
+      return raceBuild(startBuild, true);
+    }
+
+    /**
+     * Starts a writer, starts the build, pauses its scan halfway until {@link #COMMITS_DURING_SCAN} transactions began and
+     * committed, and keeps the writer committing until the view has left BUILDING. Returns once the writer has stopped, so
+     * every commit it made has been delivered to the view.
+     *
+     * @param commitAfterPause false to stop the writer before the scan goes on: a commit that lands once the build published
+     *                         marks an OFF view STALE by itself, which would hide a build that ignored the ones it raced with
+     */
+    private GraphAnalyticalView raceBuild(final Supplier<GraphAnalyticalView> startBuild, final boolean commitAfterPause) {
       final AtomicBoolean stop = new AtomicBoolean();
-      final AtomicReference<GraphAnalyticalView> viewRef = new AtomicReference<>();
-      final AtomicInteger commitsDuringBuild = new AtomicInteger();
+      final AtomicBoolean scanPaused = new AtomicBoolean();
+      final AtomicInteger commitsDuringScan = new AtomicInteger();
       final AtomicReference<Throwable> writerError = new AtomicReference<>();
       final AtomicBoolean writerStarted = new AtomicBoolean();
       // A view's FIRST build arms the change listeners, and a transaction already open then reported its earlier changes to
@@ -880,43 +935,59 @@ class GavBuildTest {
               }
               holdUntilArmed.set(false);
             }
-            // Looked up in the registry: a blocking build() registers the view before scanning, and returns only after
-            final GraphAnalyticalView before = GraphAnalyticalViewRegistry.get(database, "gav8378");
-            final boolean building = before != null && before.getStatus() == GraphAnalyticalView.Status.BUILDING;
+            final boolean paused = scanPaused.get();
             database.transaction(() -> mutate(random));
             writerStarted.set(true);
-            if (building && before.getStatus() == GraphAnalyticalView.Status.BUILDING)
-              commitsDuringBuild.incrementAndGet();
+            if (paused && scanPaused.get())
+              commitsDuringScan.incrementAndGet();
           }
         } catch (final Throwable t) {
           writerError.set(t);
         }
       });
+      halfwayThroughScan.set(() -> {
+        scanPaused.set(true);
+        // Ends with the commits, or with the writer. The deadline is a hang detector: commits that wait for the scan never land
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(HANG_SECONDS);
+        while (commitsDuringScan.get() < COMMITS_DURING_SCAN && writer.isAlive() && System.nanoTime() - deadline < 0)
+          Thread.yield();
+        scanPaused.set(false);
+        if (!commitAfterPause) {
+          stop.set(true);
+          join(writer);
+        }
+      });
       writer.start();
-      while (!writerStarted.get())
+      while (!writerStarted.get() && writer.isAlive())
         Thread.onSpinWait();
       if (firstBuild) {
         holdUntilArmed.set(true);
-        while (!writerHeld.get())
+        while (!writerHeld.get() && writer.isAlive())
           Thread.onSpinWait();
       }
 
-      final GraphAnalyticalView view = startBuild.get();
-      viewRef.set(view);
-      final long deadline = System.currentTimeMillis() + 60_000;
-      while (view.getStatus() == GraphAnalyticalView.Status.BUILDING && System.currentTimeMillis() < deadline)
-        Thread.onSpinWait();
-
-      stop.set(true);
+      final GraphAnalyticalView view;
       try {
-        writer.join(60_000);
+        view = startBuild.get();
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2 * HANG_SECONDS);
+        while (view.getStatus() == GraphAnalyticalView.Status.BUILDING && System.nanoTime() - deadline < 0)
+          Thread.onSpinWait();
+      } finally {
+        stop.set(true);
+        join(writer);
+      }
+      assertThat(writerError.get()).isNull();
+      // Commits that began and ended while the scan was halfway: without them the test would prove nothing
+      assertThat(commitsDuringScan.get()).isGreaterThanOrEqualTo(COMMITS_DURING_SCAN);
+      return view;
+    }
+
+    private static void join(final Thread writer) {
+      try {
+        writer.join(TimeUnit.SECONDS.toMillis(HANG_SECONDS));
       } catch (final InterruptedException e) {
         Thread.currentThread().interrupt();
       }
-      assertThat(writerError.get()).isNull();
-      // Commits that began and ended while the view was building: without them the test would prove nothing
-      assertThat(commitsDuringBuild.get()).isPositive();
-      return view;
     }
 
     private void mutate(final Random random) {

@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.opencypher.executor;
 
+import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.query.opencypher.LoadCSVRowContext;
 import com.arcadedb.query.opencypher.ast.ChainedPropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.CollectExpression;
@@ -42,7 +44,9 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.util.Collections;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The values an index seek can be built from before any row exists: the value side of {@code n.key = <value>}, of an
@@ -52,9 +56,9 @@ import java.util.Map;
  * <p>
  * A value qualifies when it reads no variable and gives the same answer for every row of the statement: a literal, a parameter, a
  * field of a parameter ({@code $d.u}, {@code $d['u']}, {@code $ids[0]}), and any deterministic function, arithmetic, list or map of
- * those ({@code toLower($name)}, {@code date($day)}). It does not when it reads a variable ({@code other.key}: only a row binds it),
- * reads the graph (a pattern, a subquery: the statement may be writing what it reads), calls a function that answers differently on
- * each call ({@code rand()}) or aggregates.
+ * those ({@code toLower($name)}, {@code date($day)}). It does not when it reads a variable ({@code other.key}: only a row binds it)
+ * or the line of a LOAD CSV ({@code linenumber()}), reads the graph (a pattern, a subquery: the statement may be writing what it
+ * reads), calls a function that answers differently on each call ({@code rand()}) or aggregates.
  * <p>
  * Two degrees: {@link #isRowIndependent} is every such value, which the relationship seek takes (it unwraps the Cypher temporal
  * values itself); {@link #isParameterDerived} is the part of it the node seeks take, what the caller passed: a literal, a parameter
@@ -66,6 +70,15 @@ import java.util.Map;
 public final class RowIndependentValues {
   /** The row a row-independent value is evaluated against: it reads nothing from it, a parameter resolves from the context. */
   private static final Result NO_ROW = new ResultInternal(Collections.emptyMap());
+
+  /** The temporal functions that read the clock when they are called without an argument. */
+  private static final Set<String> CLOCK_WITHOUT_ARGUMENTS = Set.of("date", "localtime", "local_time", "time", "zoned_time",
+      "localdatetime", "local_datetime", "datetime", "zoned_datetime");
+  /** Functions of their arguments alone that {@link DistinctSemiJoin#DETERMINISTIC_FUNCTIONS} does not list. */
+  private static final Set<String> TEMPORAL_FUNCTIONS      = Set.of("date.truncate", "localdatetime.truncate", "datetime.truncate",
+      "datetime.fromepoch", "datetime.fromepochmillis");
+
+  private static final Set<String> SLEEP_FUNCTIONS         = Set.of("util.sleep", "apoc.util.sleep");
 
   private RowIndependentValues() {
   }
@@ -102,6 +115,46 @@ public final class RowIndependentValues {
   }
 
   /**
+   * Whether a range of an index can start or end at {@code expression}: a value the caller passed ({@link #isParameterDerived}), or one
+   * the statement computes from such values, {@code datetime({epochMillis: $from})} or {@code $day + duration({days: 1})}.
+   * <p>
+   * Wider than what an equality takes, because the comparison is evaluated again on every node the range reads: the range only has to
+   * hold every node the comparison accepts, so the key conversion never decides an answer. The range and the comparison evaluate the
+   * value separately, so only functions known to answer the same for the same arguments are taken, not one registered at run time and
+   * not a read of the clock ({@code datetime()}). {@code util.sleep} is left to the comparison too: a range would wait once more.
+   */
+  public static boolean isRangeBound(final Expression expression) {
+    if (isParameterDerived(expression))
+      return true;
+    if (!isRowIndependent(expression))
+      return false;
+    final boolean[] varying = new boolean[1];
+    CypherExpressionWalker.walk(expression, new CypherExpressionWalker.Visitor() {
+      @Override
+      public void visit(final Expression node) {
+        if (node instanceof FunctionCallExpression call && isVaryingOrClock(call))
+          varying[0] = true;
+      }
+    });
+    return !varying[0];
+  }
+
+  private static boolean isVaryingOrClock(final FunctionCallExpression call) {
+    final String name = call.getFunctionName().toLowerCase(Locale.ROOT);
+    if (call.getArguments().isEmpty() && CLOCK_WITHOUT_ARGUMENTS.contains(name))
+      return true;
+    if (SLEEP_FUNCTIONS.contains(name))
+      return true;
+    // A call keeps the function it resolved first, also when an application has unregistered its own since: that one runs, not the
+    // built-in the name answers for now
+    if (CypherFunctionRegistry.isUserFunction(call.getCachedFunction()))
+      return true;
+    if (TEMPORAL_FUNCTIONS.contains(name))
+      return !CypherFunctionRegistry.isBuiltInOrUnregistered(name);
+    return DistinctSemiJoin.isVaryingFunction(name);
+  }
+
+  /**
    * Whether {@code expression}, the whole right side of an IN, is a list the statement computes ({@code range(0, $max)}, a list
    * comprehension, a variable bound to one) rather than one the caller wrote out or passed: a parameter or a part of one, or a list
    * literal of such values ({@code ['a', $b]}). A computed list can be far longer than the type it is matched against, and is read
@@ -131,7 +184,7 @@ public final class RowIndependentValues {
     final CypherReferencedVariables referenced = CypherReferencedVariables.of(expression);
     if (!referenced.isComplete() || !referenced.getNames().isEmpty())
       return false;
-    return isDeterministic(expression);
+    return isDeterministic(expression) && !LoadCSVRowContext.isReadBy(expression);
   }
 
   /**

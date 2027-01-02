@@ -28,6 +28,7 @@ import com.arcadedb.engine.block.BlockCorruptionException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.Type;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IntHashSet;
 
@@ -244,6 +245,18 @@ public final class ColumnarProjection {
   }
 
   /**
+   * Refuses a dictionary of an earlier version that may key a floating point number past 2^53 as its shortest decimal (issue #16338):
+   * the values extracted from now on key it as the integer it holds, and one number would be two values. The projection is rebuilt
+   * then, once: the manifest a rebuild publishes says its keys are exact. No other dictionary needs it.
+   */
+  private static void requireExactNumberKeys(final ColumnarManifest.DictionaryEntry entry, final GlobalDictionary dictionary) {
+    for (int ordinal = 0; ordinal < dictionary.size(); ordinal++)
+      if (Type.mayBeDecimalKeyOfLargeDouble(dictionary.valueOf(ordinal)))
+        throw new BlockCorruptionException("Dictionary " + entry.file() + " was written by an earlier version, which keyed large floating "
+            + "point numbers by their shortest decimal: the projection is rebuilt");
+  }
+
+  /**
    * Opens the projection of the bucket from {@code ColumnarStore.bucketDir(databasePath, bucket.getFileId())} (R9): manifest, segments
    * with their dead sets, dictionaries and owner maps. Never rebuilds and never calls the rebuild requester (V-M10): a manifest naming a
    * file that does not exist records {@code missing}, a file failing its CRC or format check records {@code corrupt}, and the
@@ -388,6 +401,8 @@ public final class ColumnarProjection {
       loaded.put(property, readOnly ?
           GlobalDictionary.openReadOnly(file, entry.bytes(), entry.entries()) :
           GlobalDictionary.open(file, entry.bytes(), entry.entries()));
+      if (!found.hasExactNumberKeys())
+        requireExactNumberKeys(entry, loaded.get(property));
     }
 
     for (final ColumnarManifest.SegmentEntry entry : found.segments()) {

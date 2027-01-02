@@ -27,6 +27,7 @@ import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.SimpleCypherStatement;
 import com.arcadedb.query.opencypher.ast.WhereClause;
@@ -219,6 +220,15 @@ final class DisconnectedCountParts {
       if (relationship.hasWhereExpression()
           && !addNames(names, CypherReferencedVariables.of(relationship.getWhereExpression())))
         return null;
+      // so can the conditions inside a quantified group, whose names are lists the WHERE of the clause may read (#16375)
+      if (relationship instanceof QuantifiedPathPattern group) {
+        final Set<String> inside = patternNames(group.getInnerPattern());
+        if (inside == null)
+          return null;
+        names.addAll(inside);
+        if (group.getInnerWhere() != null && !addNames(names, CypherReferencedVariables.of(group.getInnerWhere())))
+          return null;
+      }
     }
     return names;
   }

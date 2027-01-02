@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.QueryHeapBudgetTestSupport;
 import com.arcadedb.query.sql.executor.Result;
@@ -92,7 +93,8 @@ class CypherQuantifiedPathPatternStreamingTest {
     final String query = "MATCH (s:P {name:'a'}) " + GROUP + " (t:P) RETURN t.name AS name LIMIT 1";
 
     assertThat(rowsOf(query)).hasSize(1);
-    final String plan = profileOf(query);
+    // The steps tell how many rows they built. The operator of the optimizer runs the same search
+    final String plan = profileOnTheSteps(query);
     assertThat(plan).contains("QUANTIFIED PATH");
     // 100 is the batch the statement pulls with: the step may build up to it, and nothing near the 5250 rows of its search
     assertThat(rowsBuiltBy(plan)).isLessThanOrEqualTo(100);
@@ -234,8 +236,8 @@ class CypherQuantifiedPathPatternStreamingTest {
     return description.toString();
   }
 
-  private String profileOf(final String query) {
-    try (final ResultSet resultSet = database.command("opencypher", "PROFILE " + query)) {
+  private String profileOnTheSteps(final String query) {
+    try (final ResultSet resultSet = LegacySteps.query(database, "PROFILE " + query)) {
       while (resultSet.hasNext())
         resultSet.next();
       return resultSet.getExecutionPlan().get().prettyPrint(0, 2);

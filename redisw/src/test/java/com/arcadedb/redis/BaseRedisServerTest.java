@@ -32,9 +32,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 
 /**
- * Base for the tests that start the Redis plugin. The plugin is started on port {@code 0}, so the operating system
- * assigns a free port, and every test must connect to {@link #getServerRedisPort()} rather than to 6379 or to the
- * configured {@link GlobalConfiguration#REDIS_PORT}: anything already listening on the production default (a
+ * Base for the tests that start the Redis plugin. The plugin is started on a port drawn by
+ * {@link #allocateFreePorts(int)}, below the ephemeral range (issue #16324), and every test must connect to
+ * {@link #getServerRedisPort()} rather than to 6379: anything already listening on the production default (a
  * developer's own Redis, a second concurrent build, another agent) used to fail the module at {@code @BeforeEach} or,
  * worse, answer the test's connections (issue #8209).
  *
@@ -47,7 +47,8 @@ public abstract class BaseRedisServerTest extends BaseGraphServerTest {
     super.setTestConfiguration();
     // After resetAll(), which super.setTestConfiguration() runs: set earlier the value would be discarded before the
     // server reads it. A subclass that needs a fixed port sets its own after calling this method.
-    GlobalConfiguration.REDIS_PORT.setValue(0);
+    // Not 0: an ephemeral port may be shared with another program listening on 127.0.0.1, which then gets the client.
+    GlobalConfiguration.REDIS_PORT.setValue(allocateFreePorts(1)[0]);
   }
 
   /**

@@ -259,12 +259,9 @@ class CypherMatchAfterWriteTest extends TestHelper {
           + write + " (n)-[:S]->(a)")).contains("OPTIMIZED MATCH (physical operators, clause 3)").doesNotContain("EAGER");
   }
 
-  /** Every run after the write is planned. One before a body that writes keeps the steps, whatever comes after. */
+  /** Every run is planned, before the write and after it. */
   private void assertPlanned(final String query) {
-    final String plan = plan(query);
-    final int body = Math.max(plan.indexOf("+ FOREACH"), plan.indexOf("+ CALL SUBQUERY"));
-    assertThat(plan.substring(Math.max(0, body))).as(query).contains("OPTIMIZED")
-        .doesNotContain("MATCH NODE", "MATCH RELATIONSHIP", "+ OPTIONAL MATCH");
+    assertThat(plan(query)).as(query).contains("OPTIMIZED").doesNotContain("MATCH NODE", "MATCH RELATIONSHIP", "+ OPTIONAL MATCH");
   }
 
   private String plan(final String query) {

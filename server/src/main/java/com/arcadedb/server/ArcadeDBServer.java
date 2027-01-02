@@ -27,6 +27,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.query.RunningQueryRegistry;
+import com.arcadedb.schema.ExternalBucketFiles;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MaintenanceCoordinator;
@@ -3030,9 +3031,14 @@ public class ArcadeDBServer {
           // still registered, and wrapping it here would put a closed database in the server registry in place of
           // the files on disk. The open below then either opens the directory or refuses it as still in use.
           final Database activeDatabase = DatabaseFactory.getActiveDatabaseInstance(path);
-          if (activeDatabase != null && activeDatabase.isOpen())
+          if (activeDatabase != null && activeDatabase.isOpen()) {
             embDatabase = (DatabaseInternal) activeDatabase;
-          else {
+            // Not opened here, so nothing derived the permissions the users cached for this name: an open does it itself,
+            // and the permission sweep skips a database that is not open (issue #16322)
+            final ServerSecurity currentSecurity = security;
+            if (currentSecurity != null)
+              currentSecurity.updateSchema(embDatabase);
+          } else {
             // A name with no directory is answered here, with the name alone: the engine's own message carries the absolute
             // database directory of the server, which gRPC and Bolt handed to their client (issue #12830). The same for a
             // directory that holds no database, which the engine now refuses too instead of creating a database in it (issue #14365)
@@ -3239,8 +3245,11 @@ public class ArcadeDBServer {
     try {
       final File directory = new File(databasePathOf(databaseName));
       checkNoOtherProcessHoldsDatabase(databaseName, directory);
+      // Listed while its schema is there to say which are of this database (issue #16272)
+      final List<File> externalFiles = ExternalBucketFiles.list(directory);
       FileUtils.deleteRecursively(directory);
       checkDatabaseDirectoryIsGone(databaseName, directory.toPath());
+      ExternalBucketFiles.delete(externalFiles);
       // As a dropped database: the requests that failed on it were tagged with its name, and those series go with it (issue #15083)
       removeDroppedDatabase(databaseName);
     } catch (final RuntimeException e) {
@@ -3482,8 +3491,9 @@ public class ArcadeDBServer {
    * container is restoring a large archive at boot is served - and used to answer "nothing running" about the
    * very database being built. Always retired in the {@code finally}, on failure as on success.
    * <p>
-   * Two steps rather than {@code performRestore}'s three: this command restores straight into the final
-   * directory, so there is no temporary directory to swap in, and it does not force a cluster snapshot.
+   * Two steps rather than {@code performRestore}'s three: this command does not force a cluster snapshot. As there, the archive
+   * is restored into a temporary sibling directory, and the existing database is dropped only once that copy is complete, so a
+   * restore that fails leaves it as it was (issue #16273).
    * <h2>The maintenance slot (issue #7454)</h2>
    * Issue #7384 gave every backup, restore and import that goes through {@code ServerControlPlane} a
    * per-database exclusive slot. This command does not go through the control plane and took nothing, while
@@ -3498,8 +3508,8 @@ public class ArcadeDBServer {
    * {@link #reserveDatabaseNameForRestore}/{@link #releaseDatabaseNameReservedForRestore}, exactly as
    * {@code ServerControlPlane.restoreDatabase} and {@code restoreBackup} do (issue #7441). The two protections
    * are not interchangeable: {@code create database} is not a participant in the maintenance slot at all, so
-   * the claim is the only thing that refuses a client creating this name while the archive is being extracted
-   * into its directory. The claim is taken before the drop, because the window a create can slip through opens
+   * the claim is the only thing that refuses a client creating this name while the archive is being extracted.
+   * The claim is taken before the drop, because the window a create can slip through opens
    * the moment the directory this command is replacing goes away.
    * <p>
    * A conflict is <b>refused</b>, not waited out, and the refusal is fatal to startup because
@@ -3592,38 +3602,24 @@ public class ArcadeDBServer {
       // and then destroyed with it (issue #10689), as the control-plane restores wait in reserveRestoreTarget
       awaitCommitsInFlightOn(databaseName);
 
-      // DROP THE DATABASE BECAUSE THE RESTORE OPERATION WILL TAKE CARE OF CREATING A NEW DATABASE.
-      //
-      // NODE-LOCAL, DELIBERATELY (issue #7643): 'restore:' is the operator's per-node boot configuration, not a
-      // cluster snapshot install - unlike ServerControlPlane.performRestore, it does not force one, and every node
-      // booting with the same arcadedb.server.defaultDatabases string is expected to run this same command for
-      // itself. Routing the drop cluster-wide (ServerControlPlane.dropDatabase's path) would make one node's boot
-      // drop the database out from under every peer in turn during a rolling restart, which is a worse outcome
-      // than the one this guards against.
-      //
-      // What is NOT acceptable is doing this silently on a replicated database: a node that diverges from its
-      // peers at boot with nothing in the log saying so is the #7389 failure mode. So a replicated database gets a
-      // WARNING naming exactly what happened, even though the drop itself stays local.
-      if (existsDatabase(databaseName)) {
-        final ServerDatabase existing = getDatabaseForOperator(databaseName);
-        if (existing.getWrappedDatabaseInstance() instanceof HAReplicatedDatabase)
-          LogManager.instance().log(this, Level.WARNING,
-              "The startup 'restore:' command for database '%s' is dropping this node's copy ONLY: the rest of "
-                  + "the cluster is not told, and every peer keeps its current copy of '%s' until it restores from "
-                  + "the same startup command or is otherwise brought back in sync", null, databaseName, databaseName);
-
-        // Through the same drop the control plane uses: the registry mutation runs under databasesLock, keeping the defect-2
-        // invariant consistent, and the name is held until the files are gone (this path is startup-single-threaded, but
-        // consistency is cheaper to keep than to reason about the exception).
-        dropLocalDatabase(((DatabaseInternal) existing).getEmbedded(), databaseName);
-      }
+      // INTO A TEMPORARY SIBLING, WHICH REPLACES THE EXISTING DATABASE ONLY ONCE IT IS COMPLETE (issue #16273), AS THE RESTORES OF
+      // THE CONTROL PLANE DO: AN ARCHIVE THAT IS TRUNCATED, UNREADABLE OR REFUSED LEAVES THE DATABASE THAT WAS THERE
+      final File finalDir = new File(databasePath).getAbsoluteFile();
+      final boolean replaceExisting = existsDatabase(databaseName);
+      if (!replaceExisting && finalDir.exists())
+        // NOT A DATABASE THIS SERVER HAS OPEN, SO NOT ONE THIS COMMAND MAY DELETE
+        throw new CommandExecutionException("Error on restoring database: directory '" + finalDir
+            + "' already exists and holds no database this server has open");
+      final File tempDir = new File(finalDir.getParentFile(),
+          RESERVED_DATABASE_PREFIX + "restore-tmp-" + databaseName + "-" + System.nanoTime());
 
       final OperationProgress progress = OperationProgressRegistry.instance()
           .register(databaseName, STARTUP_RESTORE_OPERATION);
       progress.onProgress(RestoreProgress.STEP_EXTRACT, 1, STARTUP_RESTORE_STEPS, 0, -1);
       try {
+        final ServerControlPlane controlPlane = new ServerControlPlane(this);
         final Class<?> clazz = Class.forName("com.arcadedb.integration.restore.Restore");
-        final Object restorer = clazz.getConstructor(String.class, String.class).newInstance(url, databasePath);
+        final Object restorer = clazz.getConstructor(String.class, String.class).newInstance(url, tempDir.getAbsolutePath());
         // The local-URL policy the fetch inside FullRestoreFormat runs under, resolved from THIS server's own
         // ContextConfiguration rather than left to that class's fallback on the static GlobalConfiguration value
         // (issue #7468). Without this call RestoreSettings.allowLocalUrls stays null, and a per-instance override
@@ -3633,12 +3629,14 @@ public class ArcadeDBServer {
         // ContextConfiguration.getValueAsBoolean falls through to the static value when nothing is overlaid, so a
         // deployment that never overrode the setting sees exactly the behaviour it saw before.
         clazz.getMethod("setAllowLocalUrls", boolean.class)
-            .invoke(restorer, new ServerControlPlane(this).isRestoreImportLocalUrlsAllowed());
+            .invoke(restorer, controlPlane.isRestoreImportLocalUrlsAllowed());
         RestoreProgress.installCallback(clazz, restorer, progress, STARTUP_RESTORE_STEPS);
 
         clazz.getMethod("restoreDatabase").invoke(restorer);
 
         progress.onProgress(RestoreProgress.STEP_ACTIVATE, 2, STARTUP_RESTORE_STEPS, 0, -1);
+        controlPlane.swapRestoredDatabase(databaseName, finalDir, tempDir, replaceExisting,
+            () -> dropDatabaseForStartupRestore(databaseName));
         getDatabaseForOperator(databaseName);
       } catch (final InvocationTargetException e) {
         throw new CommandExecutionException("Error on restoring database", e.getTargetException());
@@ -3652,12 +3650,41 @@ public class ArcadeDBServer {
             Error on restoring database, restore libs not found in \
             classpath""", e);
       } finally {
+        // NOTHING IS LEFT THERE AFTER THE SWAP
+        FileUtils.deleteRecursively(tempDir);
         OperationProgressRegistry.instance().unregister(progress);
       }
     } finally {
       releaseDatabaseNameReservedForRestore(databaseName);
       backupCoordinator.end(databaseName, Operation.RESTORE);
     }
+  }
+
+  /**
+   * Drops the copy of {@code databaseName} the startup restore replaces.
+   * <p>
+   * NODE-LOCAL, DELIBERATELY (issue #7643): 'restore:' is the operator's per-node boot configuration, not a cluster snapshot
+   * install - unlike ServerControlPlane.performRestore, it does not force one, and every node booting with the same
+   * arcadedb.server.defaultDatabases string is expected to run this same command for itself. Routing the drop cluster-wide
+   * (ServerControlPlane.dropDatabase's path) would make one node's boot drop the database out from under every peer in turn during
+   * a rolling restart, which is a worse outcome than the one this guards against.
+   * <p>
+   * What is NOT acceptable is doing this silently on a replicated database: a node that diverges from its peers at boot with
+   * nothing in the log saying so is the #7389 failure mode. So a replicated database gets a WARNING naming exactly what happened,
+   * even though the drop itself stays local.
+   */
+  private void dropDatabaseForStartupRestore(final String databaseName) {
+    final ServerDatabase existing = getDatabaseForOperator(databaseName);
+    if (existing.getWrappedDatabaseInstance() instanceof HAReplicatedDatabase)
+      LogManager.instance().log(this, Level.WARNING,
+          "The startup 'restore:' command for database '%s' is dropping this node's copy ONLY: the rest of "
+              + "the cluster is not told, and every peer keeps its current copy of '%s' until it restores from "
+              + "the same startup command or is otherwise brought back in sync", null, databaseName, databaseName);
+
+    // Through the same drop the control plane uses: the registry mutation runs under databasesLock, keeping the defect-2
+    // invariant consistent, and the name is held until the files are gone (this path is startup-single-threaded, but
+    // consistency is cheaper to keep than to reason about the exception).
+    dropLocalDatabase(((DatabaseInternal) existing).getEmbedded(), databaseName);
   }
 
   /**

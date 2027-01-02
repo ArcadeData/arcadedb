@@ -89,9 +89,9 @@ public final class PermissionRefreshMetrics {
    * @param sweepsFailed            sweeps that ended in the worker's catch-all, i.e. the node fell back to
    *                                converging on the reload tick
    * @param databasesRefreshed      databases whose cached permissions were re-derived, summed over every sweep
-   * @param databaseRefreshFailures per-database refusals inside a sweep (a database dropped mid-iteration, or one
-   *                                still carrying an interrupted-snapshot marker). The sweep continues past them,
-   *                                so this can rise while {@code sweepsFailed} stays at 0
+   * @param databaseRefreshFailures databases a sweep could not re-derive. The sweep continues past them, so this
+   *                                can rise while {@code sweepsFailed} stays at 0. A database that is not open is
+   *                                not one: it has nothing to re-derive until it is opened (issue #16322)
    * @param lastEntryAppliedAt      epoch ms of the most recent applied group document, 0 when none
    * @param lastSweepAt             epoch ms at which the most recent sweep finished, 0 when none
    */

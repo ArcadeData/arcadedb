@@ -50,6 +50,8 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiPredicate;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 
@@ -178,6 +180,22 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     }
   }
 
+  /** The sum of what the index of each bucket estimates, or -1 when one of them cannot tell. */
+  @Override
+  public long estimateRange(final Object[] lowerKeys, final boolean lowerInclusive, final Object[] upperKeys,
+      final boolean upperInclusive) {
+    checkIsReadable();
+    long total = 0L;
+    for (final Index index : subIndexesToRead()) {
+      final long entries = index instanceof RangeIndex rangeIndex ?
+          rangeIndex.estimateRange(lowerKeys, lowerInclusive, upperKeys, upperInclusive) : -1L;
+      if (entries < 0)
+        return -1L;
+      total += entries;
+    }
+    return total;
+  }
+
   /**
    * {@link #get(Object[])} for a reader that answers a client with what it finds - a protocol's key lookup, a query - rather
    * than for index maintenance (issue #9811). It answers only a lookup that read the whole index, and raises the
@@ -193,8 +211,95 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * {@link #get(Object[])} itself stays raw: the uniqueness check at commit reads through it, and a commit must not fail
    * because an index it does not even need any more is being dropped. The check after the read is sound because every arm of
    * {@code get} collects its entries before it returns. It costs two reads of a counter, and no copy of the sub-index list.
+   * <p>
+   * A number past 2^53 the index of an undeclared property holds under two texts is looked up under both ({@link EqualNumberKeys},
+   * issue #16311).
    */
   public IndexCursor getForQuery(final Object[] keys) {
+    final List<Object[]> equalKeys = equalNumberKeys(keys);
+    return equalKeys == null ? getOneKeyForQuery(keys) : unionOf(equalKeys, this::getOneKeyForQuery);
+  }
+
+  /** The keys {@code keys} is to be looked up under, or null when it is the only one: see {@link EqualNumberKeys#of}. */
+  public List<Object[]> equalNumberKeys(final Object[] keys) {
+    return EqualNumberKeys.of((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, keys);
+  }
+
+  /** Whether a lookup of {@code keys} can find, under one text, records of other numbers, see {@link #numbersOf}. */
+  public boolean mayFindOtherNumbers(final Object[] keys) {
+    return keys != null && EqualNumberKeys.mayFindOtherNumbers((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, keys);
+  }
+
+  /**
+   * Whether the record a lookup of {@code keys} found holds the large numbers of it, compared by {@code equality} (the value of the record
+   * first), or others with the same text (issue #16338).
+   */
+  public EqualNumberKeys.SoughtNumbers numbersOf(final RID rid, final Object[] keys, final BiPredicate<Object, Object> equality) {
+    return EqualNumberKeys.numbersOf((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, rid, keys, equality);
+  }
+
+  /**
+   * Whether two equal numbers can be under two keys of this index, an integer past 2^53 and the FLOAT holding the same number: only when
+   * it keys a property nothing declares (issue #16337).
+   */
+  public boolean mayHoldEqualNumbersApart() {
+    return EqualNumberKeys.hasUndeclaredKeys((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this);
+  }
+
+  /**
+   * The keys a number equal to one of {@code storedKey}, a key as this index stores it, can be under besides that one, or null when there
+   * is none (issue #16337): what a uniqueness check reads next to the key itself. A holder found under one of them holds the same value
+   * only when {@link #holdEqualNumbers} says so.
+   */
+  public List<Object[]> equalNumberStoredKeys(final Object[] storedKey) {
+    return EqualNumberKeys.ofStored((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, storedKey);
+  }
+
+  /** Whether the records hold equal numbers under the two stored keys, the second one of {@link #equalNumberStoredKeys} of the first. */
+  public boolean holdEqualNumbers(final RID rid1, final Object[] storedKey1, final RID rid2, final Object[] storedKey2) {
+    return EqualNumberKeys.holdEqualNumbers((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, rid1, storedKey1, rid2,
+        storedKey2);
+  }
+
+  /**
+   * The first record, other than {@code rid}, that holds in this index a number equal to one {@code rid} holds under {@code storedKey},
+   * under another key than that one; null when there is none. {@code storedKey} may still hold the numbers of the record.
+   */
+  public RID findHolderOfEqualNumber(final RID rid, final Object[] storedKey) {
+    final Object[] stored = EqualNumberKeys.storedKeyOf(storedKey);
+    final List<Object[]> otherKeys = equalNumberStoredKeys(stored);
+    if (otherKeys == null)
+      return null;
+    for (int i = 0; i < otherKeys.size(); i++) {
+      final Object[] otherKey = otherKeys.get(i);
+      try (final IndexCursor found = get(otherKey, -1)) {
+        while (found.hasNext()) {
+          final Identifiable next = found.next();
+          if (next != null && !next.getIdentity().equals(rid) && EqualNumberKeys.holdEqualNumbersInOneCommit(
+              (DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, rid, stored, next.getIdentity(), otherKey))
+            return next.getIdentity();
+        }
+      }
+    }
+    return null;
+  }
+
+  /** The entries of every key, each record once: a list indexed {@code BY ITEM} can hold both spellings of one number. */
+  private static IndexCursor unionOf(final List<Object[]> keys, final Function<Object[], IndexCursor> reader) {
+    final List<IndexCursor> cursors = new ArrayList<>(keys.size());
+    try {
+      for (int i = 0; i < keys.size(); i++)
+        cursors.add(reader.apply(keys.get(i)));
+    } catch (final RuntimeException e) {
+      for (final IndexCursor cursor : cursors)
+        cursor.close();
+      throw e;
+    }
+    return new MultiIndexCursor(cursors, -1, true, false, true);
+  }
+
+  /** {@link #getForQuery} for the key as it is, under one text. */
+  IndexCursor getOneKeyForQuery(final Object[] keys) {
     final long changesBefore = changesBeforeQuery();
     final IndexCursor cursor;
     try {
@@ -243,6 +348,12 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * {@code prefix} can be a whole key for that.
    */
   public IndexCursor prefixForQuery(final Object[] prefix) {
+    final List<Object[]> equalKeys = equalNumberKeys(prefix);
+    return equalKeys == null ? onePrefixForQuery(prefix) : unionOf(equalKeys, this::onePrefixForQuery);
+  }
+
+  /** {@link #prefixForQuery} for the prefix as it is, under one text. */
+  IndexCursor onePrefixForQuery(final Object[] prefix) {
     final long changesBefore = changesBeforeQuery();
     final Type[] keyTypes = getKeyTypes();
     final boolean widened = FloatingKeyBound.hasLooseSlot(keyTypes, prefix);
@@ -278,9 +389,17 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * answer it likes (a {@code LIMIT}, a {@code max()}).
    * <p>
    * It costs three volatile reads per call of the cursor, and no copy of the sub-index list.
+   * <p>
+   * A range whose two ends are the same array is the equality on a prefix of the key, and reads what {@link #prefixForQuery} does for a
+   * large number of an undeclared property (issue #16311).
    */
   public IndexCursor rangeForQuery(final boolean ascending, final Object[] beginKeys, final boolean beginKeysInclusive,
       final Object[] endKeys, final boolean endKeysInclusive) {
+    if (beginKeys == endKeys && beginKeysInclusive && endKeysInclusive) {
+      final List<Object[]> equalKeys = equalNumberKeys(beginKeys);
+      if (equalKeys != null)
+        return openForQuery(() -> unionOf(equalKeys, key -> range(ascending, key, true, key, true)));
+    }
     return openForQuery(() -> range(ascending, beginKeys, beginKeysInclusive, endKeys, endKeysInclusive));
   }
 
@@ -1004,6 +1123,12 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   public Object[] convertLookupKeys(final Object[] keys) {
     checkIsValid();
     return getFirstUnderlyingIndex().convertLookupKeys(keys);
+  }
+
+  @Override
+  public Object[] convertWrittenKeys(final Object[] keys) {
+    checkIsValid();
+    return getFirstUnderlyingIndex().convertWrittenKeys(keys);
   }
 
   @Override

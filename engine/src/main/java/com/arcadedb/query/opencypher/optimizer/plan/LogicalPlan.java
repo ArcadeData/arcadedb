@@ -22,6 +22,7 @@ import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
@@ -31,6 +32,7 @@ import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
@@ -42,8 +44,10 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
+import com.arcadedb.query.opencypher.planner.KnownLabels;
 
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -98,6 +102,7 @@ public class LogicalPlan {
   private final Map<String, List<List<String>>> labelGroups = new LinkedHashMap<>();
   /** The named paths of the patterns nothing reads: planned as patterns with no path (#15593). */
   private final Set<String> unreadPaths;
+  private final KnownLabels knownLabels;
   private final ReturnClause returnClause;
   private int anonNodeCounter = 0;
   /** Its rows hold the names of the segments before it, so no two segments of a statement may make up the same one. */
@@ -120,9 +125,10 @@ public class LogicalPlan {
   }
 
   private LogicalPlan(final CypherStatement statement, final List<MatchClause> matchClauses, final boolean wholeStatement,
-      final Set<String> unreadPaths) {
+      final Set<String> unreadPaths, final KnownLabels knownLabels) {
     this.statement = statement;
     this.unreadPaths = unreadPaths;
+    this.knownLabels = knownLabels;
     this.matchClauses = matchClauses;
     this.wholeStatement = wholeStatement;
     this.nodes = new HashMap<>();
@@ -141,6 +147,7 @@ public class LogicalPlan {
   LogicalPlan(final Map<String, LogicalNode> nodes) {
     this.statement = null;
     this.unreadPaths = Set.of();
+    this.knownLabels = KnownLabels.NONE;
     this.matchClauses = null;
     this.wholeStatement = true;
     this.nodes = new HashMap<>(nodes);
@@ -168,14 +175,15 @@ public class LogicalPlan {
    * @return logical plan
    */
   public static LogicalPlan fromAST(final CypherStatement statement) {
-    return fromAST(statement, Set.of());
+    return fromAST(statement, Set.of(), KnownLabels.NONE);
   }
 
   /**
-   * As {@link #fromAST(CypherStatement)}, without the named paths of {@code unreadPaths}.
+   * As {@link #fromAST(CypherStatement)}, without the named paths of {@code unreadPaths}, and with the dynamic labels of
+   * {@code knownLabels} written out.
    */
-  public static LogicalPlan fromAST(final CypherStatement statement, final Set<String> unreadPaths) {
-    return build(new LogicalPlan(statement, statement.getMatchClauses(), true, unreadPaths));
+  public static LogicalPlan fromAST(final CypherStatement statement, final Set<String> unreadPaths, final KnownLabels knownLabels) {
+    return build(new LogicalPlan(statement, statement.getMatchClauses(), true, unreadPaths, knownLabels));
   }
 
   /**
@@ -187,10 +195,11 @@ public class LogicalPlan {
    * @param firstClause the position of the first of them in the statement, which tells the made-up names of its anonymous nodes from
    *                    those of the other segments
    * @param unreadPaths the named paths nothing reads, which the plan leaves out
+   * @param knownLabels the dynamic labels the plan is made for
    */
   public static LogicalPlan fromMatches(final CypherStatement statement, final List<MatchClause> matches, final int firstClause,
-      final Set<String> unreadPaths) {
-    final LogicalPlan plan = new LogicalPlan(statement, matches, false, unreadPaths);
+      final Set<String> unreadPaths, final KnownLabels knownLabels) {
+    final LogicalPlan plan = new LogicalPlan(statement, matches, false, unreadPaths, knownLabels);
     plan.anonNodePrefix = "  __anon" + firstClause + "_";
     plan.pathHopPrefix = HOP_NAME + firstClause + "_";
     return build(plan);
@@ -247,7 +256,7 @@ public class LogicalPlan {
     final String[] nodeVars = new String[nodePatterns.size()];
     boolean namesOnlyNewNodes = true;
     for (int i = 0; i < nodePatterns.size(); i++) {
-      final NodePattern np = nodePatterns.get(i);
+      final NodePattern np = knownLabels.resolve(nodePatterns.get(i));
       final String variable = np.getVariable();
       nodeVars[i] = variable != null ? variable : anonNodePrefix + anonNodeCounter++;
 
@@ -255,8 +264,9 @@ public class LogicalPlan {
       final LogicalNode merged = mergeOccurrence(patternNodes.get(nodeVars[i]), nodeVars[i], np);
       patternNodes.put(nodeVars[i], merged);
       addLabelGroups(nodeVars[i], np);
-      if (variable != null)
-        nodes.put(variable, merged);
+      // A nameless node that no relationship reaches is found by its properties, which are predicates on the name the plan makes up
+      if (variable != null || relPatterns.isEmpty() && np.hasProperties())
+        nodes.put(nodeVars[i], merged);
 
       // Every occurrence's own property map is lowered, not just the merged one: two occurrences
       // pinning the same property to different values are a contradiction the merged map cannot
@@ -292,8 +302,8 @@ public class LogicalPlan {
           variable,
           nodeVars[i],
           nodeVars[i + 1],
-          relPattern.getTypes(),
-          relPattern.getDirection(),
+          relPattern instanceof QuantifiedPathPattern group ? typesOf(group) : relPattern.getTypes(),
+          relPattern instanceof QuantifiedPathPattern group ? directionOf(group) : relPattern.getDirection(),
           relPattern.getProperties(),
           relPattern.getMinHops(),
           relPattern.getMaxHops(),
@@ -313,6 +323,26 @@ public class LogicalPlan {
           pathPattern.needsAcyclicPathCheck(), List.copyOf(ownNames)));
   }
 
+  /** Every type a relationship of the group can have, none when one of its hops takes any. */
+  private static List<String> typesOf(final QuantifiedPathPattern group) {
+    final Set<String> types = new LinkedHashSet<>();
+    for (final RelationshipPattern relationship : group.getInnerPattern().getRelationships()) {
+      if (!relationship.hasTypes())
+        return List.of();
+      types.addAll(relationship.getTypes());
+    }
+    return List.copyOf(types);
+  }
+
+  /** The direction the hops of the group share, or both. */
+  private static Direction directionOf(final QuantifiedPathPattern group) {
+    final Direction direction = group.getInnerPattern().getRelationship(0).getDirection();
+    for (final RelationshipPattern relationship : group.getInnerPattern().getRelationships())
+      if (relationship.getDirection() != direction)
+        return Direction.BOTH;
+    return direction;
+  }
+
   /**
    * Folds one more occurrence of a variable into the node the plan already holds for it. Cypher
    * repeats a variable to mean the same vertex, so the constraints accumulate: the labels are ANDed
@@ -325,7 +355,7 @@ public class LogicalPlan {
       final NodePattern occurrence) {
     if (existing == null)
       return new LogicalNode(variable, occurrence.getLabels(), occurrence.getProperties(),
-          occurrence.isLabelDisjunction());
+          occurrence.isLabelDisjunction(), occurrence.hasDynamicLabels() ? occurrence : null);
 
     final List<String> labels;
     final boolean disjunction;
@@ -367,11 +397,12 @@ public class LogicalPlan {
     // occurrence is bare - so the node the plan already holds is returned rather than an identical
     // copy of it. Reference comparison, because every branch above either reuses one of the two lists
     // as-is or builds a new one.
+    final NodePattern rowLabels = existing.getRowLabels() != null || !occurrence.hasDynamicLabels() ? existing.getRowLabels() : occurrence;
     if (labels == existing.getLabels() && properties == existing.getProperties()
-        && disjunction == existing.isLabelDisjunction())
+        && disjunction == existing.isLabelDisjunction() && rowLabels == existing.getRowLabels())
       return existing;
 
-    return new LogicalNode(variable, labels, properties, disjunction);
+    return new LogicalNode(variable, labels, properties, disjunction, rowLabels);
   }
 
   /**
@@ -429,7 +460,8 @@ public class LogicalPlan {
 
   /** The node of {@code variable} as it is when it is found by {@code group} alone. */
   public LogicalNode nodeFoundBy(final String variable, final List<String> group) {
-    return new LogicalNode(variable, group, patternNodes.get(variable).getProperties(), group.size() > 1);
+    return new LogicalNode(variable, group, patternNodes.get(variable).getProperties(), group.size() > 1,
+        patternNodes.get(variable).getRowLabels());
   }
 
   /**

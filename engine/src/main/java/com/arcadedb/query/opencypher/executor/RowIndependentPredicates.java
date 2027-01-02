@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.executor;
 
+import com.arcadedb.query.opencypher.LoadCSVRowContext;
 import com.arcadedb.query.opencypher.ast.ArithmeticExpression;
 import com.arcadedb.query.opencypher.ast.BooleanCoercionExpression;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
@@ -81,7 +82,8 @@ public final class RowIndependentPredicates {
     final CypherReferencedVariables referenced = CypherReferencedVariables.of(predicate);
     if (!referenced.isComplete() || !referenced.getNames().isEmpty())
       return false;
-    return RowIndependentValues.isDeterministic(new BooleanWrapperExpression(predicate));
+    final Expression expression = new BooleanWrapperExpression(predicate);
+    return RowIndependentValues.isDeterministic(expression) && !LoadCSVRowContext.isReadBy(expression);
   }
 
   /**

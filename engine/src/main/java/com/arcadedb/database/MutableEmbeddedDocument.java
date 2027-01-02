@@ -75,6 +75,7 @@ public class MutableEmbeddedDocument extends MutableDocument implements Embedded
   void applyDefaultValuesOnCreation() {
     if (defaultsPending) {
       defaultsPending = false;
+      useCurrentType();
       type.applyDefaultValues(this);
     }
   }

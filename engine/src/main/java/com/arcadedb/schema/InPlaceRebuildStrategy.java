@@ -30,6 +30,7 @@ import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.SubMillisKeys;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.geospatial.LSMTreeGeoIndex;
@@ -91,6 +92,16 @@ abstract class InPlaceRebuildStrategy {
   }
 
   /**
+   * An index that cuts its keys to milliseconds (issue #16039) serves lookups and writes with cut keys until every bucket was swapped,
+   * so a rebuild in place would have to convert keys in two ways at once: it is created again, with complete keys from the start.
+   */
+  static String refusalOfCutKeys(final IndexInternal index, final SubMillisKeys keys) {
+    return keys.isCutting(index.getBinaryKeyTypes()) ?
+        "the keys of the index '" + index.getName() + "' are cut to milliseconds, which REBUILD INDEX ends by creating it again" :
+        null;
+  }
+
+  /**
    * Whether a bucket index of this kind can be created empty for a bucket its type index lacks and filled afterwards
    * ({@link IndexInternal#setAwaitingFill}). A kind that cannot is dropped and created again when its type index is incomplete (issue #13350).
    */
@@ -118,7 +129,10 @@ abstract class InPlaceRebuildStrategy {
   void afterTypeIndexRebuilt(final DatabaseInternal database, final TypeIndex typeIndex, final boolean bucketIndexesFilled) {
   }
 
-  /** Refuses a key two records of different buckets share, for a UNIQUE type index of more than one bucket. */
+  /**
+   * Refuses a key two records of different buckets share, for a UNIQUE type index of more than one bucket, and two records that hold one
+   * number under two keys ({@link TypeIndex#mayHoldEqualNumbersApart}), of one bucket too.
+   */
   void verifyUniqueAcrossBuckets(final DatabaseInternal database, final TypeIndex typeIndex, final int maxAttempts) {
     TypeIndexBuilder.verifyUniqueKeys(database, typeIndex, maxAttempts, true);
   }
@@ -186,6 +200,11 @@ abstract class InPlaceRebuildStrategy {
     }
 
     @Override
+    String refusal(final IndexInternal index) {
+      return refusalOfCutKeys(index, ((LSMTreeIndex) index).getSubMillisKeys());
+    }
+
+    @Override
     LSMTreeIndex lsmTreeOf(final IndexInternal index) {
       return (LSMTreeIndex) index;
     }
@@ -208,7 +227,7 @@ abstract class InPlaceRebuildStrategy {
     @Override
     void afterBucketIndexRebuilt(final DatabaseInternal database, final IndexInternal index) {
       final LSMTreeIndex lsmTree = (LSMTreeIndex) index;
-      if (!lsmTree.mayHoldLegacyKeys())
+      if (!lsmTree.mayHoldLegacyKeys() && !lsmTree.getSubMillisKeys().isUnmarked(lsmTree.getBinaryKeyTypes()))
         return;
       database.getSchema().getEmbedded().recordChange(lsmTree::markKeysCanonical);
     }
@@ -330,7 +349,9 @@ abstract class InPlaceRebuildStrategy {
     @Override
     String refusal(final IndexInternal index) {
       final List<String> problems = index.checkIntegrity();
-      return problems.isEmpty() ? null : "the file of the hash index '" + index.getName() + "' is damaged: " + problems.getFirst();
+      if (!problems.isEmpty())
+        return "the file of the hash index '" + index.getName() + "' is damaged: " + problems.getFirst();
+      return refusalOfCutKeys(index, ((HashIndex) index).getSubMillisKeys());
     }
 
     @Override
@@ -383,31 +404,39 @@ abstract class InPlaceRebuildStrategy {
     @Override
     void afterBucketIndexRebuilt(final DatabaseInternal database, final IndexInternal index) {
       final HashIndex hashIndex = (HashIndex) index;
-      if (hashIndex.takeCanonicalKeysChange())
+      if (hashIndex.takeCanonicalKeysChange() || hashIndex.getSubMillisKeys().isUnmarked(hashIndex.getBinaryKeyTypes()))
         database.getSchema().getEmbedded().recordChange(hashIndex::markKeysCanonical);
     }
 
     /**
-     * A hash index has no order to walk, so each key of a record is looked up in the bucket indexes after the one of its record: a
-     * key another bucket also holds is confirmed against every bucket index before it is refused, since a commit can move a key
-     * between two records while the walk runs.
+     * A hash index has no order to walk, so each key of a record, as the index stores it, is looked up in the bucket indexes after
+     * the one of its record: a key another bucket also holds is confirmed against every bucket index before it is refused, since a
+     * commit can move a key between two records while the walk runs.
      */
     @Override
     void verifyUniqueAcrossBuckets(final DatabaseInternal database, final TypeIndex typeIndex, final int maxAttempts) {
       final IndexInternal[] onBuckets = typeIndex.getIndexesOnBuckets();
       database.transaction(() -> {
-        for (int i = 0; i < onBuckets.length - 1; i++) {
+        // an integer past 2^53 and the FLOAT holding the same number can be under two keys of one bucket index too (issue #16337)
+        final boolean equalNumbersApart = typeIndex.mayHoldEqualNumbersApart();
+        for (int i = 0; i < (equalNumbersApart ? onBuckets.length : onBuckets.length - 1); i++) {
           final int from = i;
           final HashIndex hashIndex = (HashIndex) onBuckets[i];
           database.scanBucket(database.getSchema().getBucketById(hashIndex.getAssociatedBucketId()).getName(), record -> {
             final RID rid = record.getIdentity();
-            database.getIndexer().forEachIndexKey(hashIndex, (Document) record, keys -> {
+            database.getIndexer().forEachIndexKey(hashIndex, (Document) record, recordKeys -> {
+              final Object[] keys = hashIndex.convertStoredKeys(recordKeys, rid);
               if (LSMTreeIndexAbstract.isKeyNull(keys))
                 return;
+              if (equalNumbersApart) {
+                final RID holder = typeIndex.findHolderOfEqualNumber(rid, keys);
+                if (holder != null)
+                  throw new DuplicatedKeyException(typeIndex.getName(), Arrays.toString(keys), holder);
+              }
               for (int j = from + 1; j < onBuckets.length; j++) {
                 final RID other = firstHolder(onBuckets[j], keys);
                 if (other != null && !other.equals(rid) && isHeldByMoreThanOneRecord(onBuckets, keys))
-                  throw new DuplicatedKeyException(typeIndex.getName(), Arrays.toString(keys), other);
+                  throw new DuplicatedKeyException(typeIndex.getName(), Arrays.toString(recordKeys), other);
               }
             });
             return true;

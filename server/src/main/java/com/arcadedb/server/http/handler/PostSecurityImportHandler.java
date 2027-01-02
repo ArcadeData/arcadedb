@@ -21,6 +21,7 @@ package com.arcadedb.server.http.handler;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.http.HttpServer;
+import com.arcadedb.server.security.SecurityGroupsNotMergeableException;
 import com.arcadedb.server.security.SecurityImportIncompleteException;
 import com.arcadedb.server.security.SecurityImportMode;
 import com.arcadedb.server.security.SecurityImportResult;
@@ -30,7 +31,9 @@ import io.undertow.server.HttpServerExchange;
  * {@code POST /server/security/import?mode=merge|replace&includeRoot=false}: installs a document
  * {@link GetSecurityExportHandler} returned (issue #15716). A document that cannot be imported is a 400 with every reason, and
  * changes nothing. A cluster that is not ready for the groups, the first document, is the 409 a change of a group gets, and changes
- * nothing either. An import that stopped halfway is a 503 that names what is in force: the same request completes it.
+ * nothing either. A merge that the groups in force on this server cannot take is a 409 too, which names their databases at fault
+ * (issue #16287): nothing was changed, the request is not at fault, and sending it again does not help. An import that stopped
+ * halfway is a 503 that names what is in force: the same request completes it.
  */
 public class PostSecurityImportHandler extends AbstractSecurityDocumentHandler {
   private static final String MODE         = "mode";
@@ -54,6 +57,12 @@ public class PostSecurityImportHandler extends AbstractSecurityDocumentHandler {
       result = controlPlane.importSecurity(payload, getQueryParameter(exchange, MODE), includeRoot);
     } catch (final IllegalArgumentException e) {
       return refused(e.getMessage());
+    } catch (final SecurityGroupsNotMergeableException e) {
+      // Not the 400 of a document that cannot be imported: the document is fine. Not a 5xx either, which a client or a proxy
+      // sends again. The detail is sent in production mode too, as below: it names the entries root has to correct
+      return new Outcome(new ExecutionResponse(409,
+          error2json("The groups in force on this server cannot be merged with the security document", e.getMessage(), e, null,
+              null)), "refused (groups in force not mergeable)");
     } catch (final SecurityImportIncompleteException e) {
       // The detail is sent in production mode too: only root gets it, who needs it to know what is in force
       return new Outcome(new ExecutionResponse(503,

@@ -19,16 +19,22 @@
 package com.arcadedb.query.opencypher.query;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement.ConstraintKind;
+import com.arcadedb.query.opencypher.ast.CypherDDLStatement.IndexKind;
 import com.arcadedb.query.opencypher.ast.CypherTypeName;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.MultiTypeIndexes;
+import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.UnavailableIndex;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -50,6 +56,9 @@ import java.util.logging.Level;
  * <ul>
  *   <li>{@code kind} and {@code properties} - what the constraint requires</li>
  *   <li>{@code index} - the unique index this constraint created, absent when the index was already there</li>
+ *   <li>{@code replacedIndex} - the index that unique one took the place of, as a type holds one per property set: its name, its
+ *   definition and what Cypher recorded about it, so dropping the constraint puts it back (issue #16374). Absent when there was
+ *   none, and from an entry an older version wrote</li>
  *   <li>{@code mandatory} - the properties whose MANDATORY flag this constraint turned on</li>
  *   <li>{@code declared} - the properties this constraint declared, which were undeclared before it (#9706)</li>
  *   <li>{@code previous} - for a type constraint that changed the type of a declared property, the declaration it
@@ -68,6 +77,7 @@ final class CypherConstraintRegistry {
   static final String KEY_PREFIX = "cypher.constraint.";
   /** The custom value of a type that records the properties an index declared for itself: {@code <prefix><index name>} (#13725). */
   static final String INDEX_DECLARED_PREFIX = "cypher.index.declared.";
+  private static final String REPLACED_INDEX = "replacedIndex";
   // One monitor per open database, held only by the constraint statements themselves: never the schema's own monitor, which
   // the schema takes internally while it changes files. Kept on the database instance, so a database closed or dropped takes its
   // monitor with it. Not in a static map keyed by the database: two instances on one path are equal, so a weak map kept the key
@@ -84,6 +94,7 @@ final class CypherConstraintRegistry {
    * What a constraint statement created, recorded under the constraint's name so dropping it undoes exactly that.
    *
    * @param ownedIndex     the unique index it created, or null
+   * @param replacedIndex  the index that unique index took the place of ({@link #describeReplacedIndex}), or null
    * @param ownedMandatory the properties whose MANDATORY flag it turned on
    * @param declared       the properties it declared, undeclared before it
    * @param previous       for a type constraint, the declarations it replaced, by property
@@ -93,8 +104,8 @@ final class CypherConstraintRegistry {
    * @param ownedBounds    for a vector type constraint, the properties whose MIN and MAX it set to the dimension
    * @param propertyType   for a type constraint, the Cypher type it was written with
    */
-  record Ownership(String ownedIndex, List<String> ownedMandatory, List<String> declared, JSONObject previous, Type declaredType,
-                   String declaredOfType, int dimension, List<String> ownedBounds, String propertyType) {
+  record Ownership(String ownedIndex, JSONObject replacedIndex, List<String> ownedMandatory, List<String> declared,
+                   JSONObject previous, Type declaredType, String declaredOfType, int dimension, List<String> ownedBounds, String propertyType) {
   }
 
   /** A constraint as recorded, for listing. */
@@ -170,6 +181,8 @@ final class CypherConstraintRegistry {
     entry.put("properties", new JSONArray(properties));
     if (owned.ownedIndex() != null)
       entry.put("index", owned.ownedIndex());
+    if (owned.replacedIndex() != null)
+      entry.put(REPLACED_INDEX, owned.replacedIndex());
     entry.put("mandatory", new JSONArray(owned.ownedMandatory()));
     if (!owned.declared().isEmpty())
       entry.put("declared", new JSONArray(owned.declared()));
@@ -186,6 +199,114 @@ final class CypherConstraintRegistry {
     if (owned.propertyType() != null)
       entry.put("propertyType", owned.propertyType());
     type.setCustomValue(KEY_PREFIX + name, entry.toString());
+  }
+
+  /**
+   * Gives the constraint recorded on the type under {@code name} the unique index a statement built for it: one that asked for the
+   * same constraint while its index was gone, and so records none of its own.
+   */
+  static void ownIndex(final DocumentType type, final String name, final String ownedIndex, final JSONObject replacedIndex) {
+    final JSONObject entry = entry(type, KEY_PREFIX + name);
+    if (entry == null)
+      return;
+    entry.put("index", ownedIndex);
+    if (replacedIndex != null)
+      entry.put(REPLACED_INDEX, replacedIndex);
+    type.setCustomValue(KEY_PREFIX + name, entry.toString());
+  }
+
+  /**
+   * The index a constraint took the place of, as its entry records it, or null when it replaced none: its definition, and what Cypher
+   * recorded on the type about it (its kind, the properties it declared). Changes nothing: {@link #forgetReplacedIndex} does, once the
+   * entry is stored.
+   */
+  static JSONObject describeReplacedIndex(final DocumentType type, final PendingIndexRebuild replaced) {
+    if (replaced == null)
+      return null;
+    final JSONObject json = new JSONObject().put("name", replaced.name()).put("definition", replaced.toJSON());
+    final Object kind = type.getCustomValue(CypherIndexKinds.KEY_PREFIX + replaced.name());
+    if (kind != null)
+      json.put("kind", kind.toString());
+    final List<String> declared = indexDeclared(type, INDEX_DECLARED_PREFIX + replaced.name());
+    if (!declared.isEmpty())
+      json.put("declared", new JSONArray(declared));
+    return json;
+  }
+
+  /**
+   * Removes from the type what Cypher recorded about an index a constraint replaced: the name is free from now on, and another index
+   * created under it must not inherit it.
+   */
+  static void forgetReplacedIndex(final DocumentType type, final PendingIndexRebuild replaced) {
+    if (replaced == null)
+      return;
+    CypherIndexKinds.record(type, replaced.name(), IndexKind.RANGE);
+    if (type.getCustomValue(INDEX_DECLARED_PREFIX + replaced.name()) != null)
+      forgetIndexDeclaration(type, replaced.name());
+  }
+
+  /**
+   * Puts back the index a dropped constraint took the place of (issue #16374), once the unique index is gone. Nothing is done when an
+   * index is on the properties already: one created since, or the one an earlier, failed, drop put back. A name taken since by
+   * another index or constraint stays with it, and the index is created under the name derived from the type.
+   * <p>
+   * A failure that a retry can solve is raised, with the entry still in place for it. Any other is only logged: the uniqueness is
+   * lifted already, and a definition that cannot be built over the data stored since would make the constraint impossible to drop.
+   */
+  private static void restoreReplacedIndex(final Schema schema, final DocumentType type, final String droppedKey,
+      final JSONObject replaced) {
+    try {
+      // the type may have been renamed since
+      final PendingIndexRebuild recorded = PendingIndexRebuild.fromJSON(replaced.getString("name"),
+          replaced.getJSONObject("definition")).withTypeName(type.getName());
+      if (((LocalDocumentType) type).getIndexByProperties(recorded.propertyNames(), recorded.indexType()) != null)
+        return;
+      final PendingIndexRebuild definition = recorded.withName(freeNameFor(schema, recorded, droppedKey));
+      if (recorded.hasManualName() && !definition.name().equals(recorded.name()))
+        LogManager.instance().log(CypherConstraintRegistry.class, Level.WARNING,
+            "The index '%s' of type '%s' that a dropped constraint had replaced is created again as '%s': another index or constraint "
+                + "has taken its name since", null, recorded.name(), type.getName(), definition.name());
+
+      // Before the index, so the retry of a drop that failed in between finds them there with the index
+      if (IndexKind.POINT.name().equals(replaced.getString("kind", null)))
+        CypherIndexKinds.record(type, definition.name(), IndexKind.POINT);
+      final List<String> declared = toStrings(replaced.getJSONArray("declared", new JSONArray()));
+      if (!declared.isEmpty())
+        recordIndexDeclaration(type, definition.name(), declared);
+      try {
+        // an index a super type holds on the same properties does not stand for the type's own one
+        definition.create(schema, builder -> builder.withReplayOfOwnIndex(true));
+      } catch (final NeedRetryException e) {
+        throw e;
+      } catch (final RuntimeException e) {
+        forgetReplacedIndex(type, definition);
+        throw e;
+      }
+    } catch (final NeedRetryException e) {
+      throw e;
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(CypherConstraintRegistry.class, Level.WARNING,
+          "Cannot create again the index '%s' of type '%s' that a dropped constraint had replaced: the constraint is dropped, create "
+              + "the index with CREATE INDEX", e, replaced.getString("name", null), type.getName());
+    }
+  }
+
+  /** The name to put a replaced index back under: its own, or the one derived from the type, numbered while it is taken as well. */
+  private static String freeNameFor(final Schema schema, final PendingIndexRebuild definition, final String droppedKey) {
+    if (definition.hasManualName() && !isNameTaken(schema, definition.name(), droppedKey))
+      return definition.name();
+    final String derived = LocalDocumentType.defaultIndexName(definition.typeName(), definition.propertyNames(), definition.indexType());
+    String candidate = derived;
+    for (int i = 2; isNameTaken(schema, candidate, droppedKey); i++)
+      candidate = derived + "_" + i;
+    return candidate;
+  }
+
+  /** Whether an index, or a constraint other than the one being dropped, has the name. */
+  private static boolean isNameTaken(final Schema schema, final String name, final String droppedKey) {
+    final LocalSchema local = schema.getEmbedded();
+    return schema.existsIndex(name) || local.getUnavailableIndex(name) != null || local.getPendingIndexRebuild(name) != null
+        || MultiTypeIndexes.find(schema, name) != null || !droppedKey.equals(KEY_PREFIX + name) && findOwner(schema, name) != null;
   }
 
   /** A property declaration as recorded: its type and, for a collection, its element type. */
@@ -280,10 +401,24 @@ final class CypherConstraintRegistry {
         if (!key.startsWith(KEY_PREFIX))
           continue;
         final JSONObject entry = entry(type, key);
-        if (entry != null && indexName.equals(entry.getString("index", null)))
+        if (entry != null && indexName.equals(ownedIndex(type, entry)))
           return key.substring(KEY_PREFIX.length());
       }
     return null;
+  }
+
+  /**
+   * The name the unique index a constraint owns has now, or null when it owns none or the index is gone. The recorded name is derived
+   * from the type, and a rename of the type moves the index to the name derived from the new one. The recorded name can by then be
+   * that of an index of another type, which is not the constraint's.
+   */
+  private static String ownedIndex(final DocumentType type, final JSONObject entry) {
+    final String recorded = entry.getString("index", null);
+    if (recorded == null || type.getName().equals(indexTypeName(type.getSchema(), recorded)))
+      return recorded;
+    final String renamed = LocalDocumentType.defaultIndexName(type.getName(), toStrings(entry.getJSONArray("properties", new JSONArray())),
+        Schema.INDEX_TYPE.LSM_TREE);
+    return !renamed.equals(recorded) && type.getName().equals(indexTypeName(type.getSchema(), renamed)) ? renamed : null;
   }
 
   /**
@@ -338,7 +473,11 @@ final class CypherConstraintRegistry {
 
   /** The name of the type the index is on, read before the index is dropped; {@code null} for an unknown index. */
   static String indexTypeName(final Schema schema, final String indexName) {
-    return schema.existsIndex(indexName) ? schema.getIndexByName(indexName).getTypeName() : null;
+    if (schema.existsIndex(indexName))
+      return schema.getIndexByName(indexName).getTypeName();
+    // an index whose first page is lost is only a definition (issue #16253)
+    final UnavailableIndex unavailable = schema.getEmbedded().getUnavailableIndex(indexName);
+    return unavailable != null ? unavailable.typeName() : null;
   }
 
   /**
@@ -439,7 +578,8 @@ final class CypherConstraintRegistry {
    * constraint still needs it declared (a unique index is built over the declared type, a MANDATORY flag lives on the
    * declaration): that one then owns the declaration, and the property is undeclared when the last of them goes. A
    * declaration that also carries what no constraint created (a READONLY flag, a DEFAULT, bounds set with SQL) is left in
-   * place, as is anything a statement outside Cypher still depends on.
+   * place, as is anything a statement outside Cypher still depends on. The index the constraint's unique index took the place of is
+   * created again last, or passes to the constraint the unique index passes to (issue #16374).
    * <p>
    * The steps are separate schema changes, not one atomic one. Each is safe to repeat, which is what makes a retry after a
    * failure part-way through converge: the entry is removed last so the name is still there to retry with, an index
@@ -488,14 +628,22 @@ final class CypherConstraintRegistry {
     final List<String> properties = toStrings(entry.getJSONArray("properties", new JSONArray()));
 
     final String index = entry.getString("index", null);
+    JSONObject replacedIndex = entry.getJSONObject(REPLACED_INDEX, null);
     if (index != null) {
       final String heir = findHeir(type, key, null, properties);
       if (heir != null) {
         final JSONObject heirEntry = entry(type, heir);
         heirEntry.put("index", index);
+        // the index the unique one replaced goes back when the unique one goes, with the last constraint that needs it
+        if (replacedIndex != null)
+          heirEntry.put(REPLACED_INDEX, replacedIndex);
+        replacedIndex = null;
         type.setCustomValue(heir, heirEntry.toString());
-      } else if (schema.existsIndex(index))
-        schema.dropIndex(index);
+      } else {
+        final String owned = ownedIndex(type, entry);
+        if (owned != null)
+          schema.dropIndex(owned);
+      }
     }
 
     for (final String propertyName : toStrings(entry.getJSONArray("mandatory", new JSONArray()))) {
@@ -521,6 +669,10 @@ final class CypherConstraintRegistry {
       else
         undeclareIfUnused(type, propertyName);
     }
+
+    // After the declarations, so an index that was over an undeclared property is over one again, and does not keep it declared
+    if (replacedIndex != null)
+      restoreReplacedIndex(schema, type, key, replacedIndex);
 
     // Forgotten last, so a failure undoing the above leaves the name in place for a retry
     type.setCustomValue(key, null);

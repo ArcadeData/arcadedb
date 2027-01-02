@@ -603,12 +603,13 @@ public abstract class AbstractProperty implements Property {
     if (o == null || getClass() != o.getClass())
       return false;
     final AbstractProperty property = (AbstractProperty) o;
-    return id == property.id && Objects.equals(name, property.name) && Objects.equals(type, property.type) && Objects.equals(ofType,
+    return getId() == property.getId() && Objects.equals(name, property.name) && Objects.equals(type, property.type) && Objects.equals(ofType,
         property.ofType);
   }
 
   @Override
   public int hashCode() {
-    return id;
+    // Not the id, which a property read while the dictionary did not hold its name learns later (issue #16334)
+    return Objects.hashCode(name);
   }
 }

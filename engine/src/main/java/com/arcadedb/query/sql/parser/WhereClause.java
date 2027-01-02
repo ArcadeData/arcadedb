@@ -49,6 +49,11 @@ public class WhereClause extends SimpleNode {
   public WhereClause() {
   }
 
+  /** See {@link BooleanExpression#keepsNoReferenceToTheRow()}. */
+  public boolean keepsNoReferenceToTheRow() {
+    return baseExpression != null && baseExpression.keepsNoReferenceToTheRow();
+  }
+
   public Boolean matchesFilters(final Identifiable currentRecord, final CommandContext context) {
     if (baseExpression == null)
       return true;

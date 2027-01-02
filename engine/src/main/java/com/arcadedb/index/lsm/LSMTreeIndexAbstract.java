@@ -40,12 +40,17 @@ import com.arcadedb.serializer.BinaryComparator;
 
 import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.serializer.BinaryTypes;
+import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.RidHashSet;
 
 import java.io.File;
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
@@ -71,6 +76,8 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
   public enum NULL_STRATEGY {ERROR, SKIP, INDEX}
 
   public static final int DEF_PAGE_SIZE = 262_144;
+  /** The entries of a page read to learn how many values an entry of it holds, see {@link #sampleValues} */
+  private static final int RANGE_ESTIMATE_SAMPLES = 4;
   public final        RID REMOVED_ENTRY_RID;
 
   protected static final LSMTreeIndexCompacted.LookupResult LOWER     = new LSMTreeIndexCompacted.LookupResult(false, true, 0,
@@ -78,6 +85,8 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
   protected static final LSMTreeIndexCompacted.LookupResult HIGHER    = new LSMTreeIndexCompacted.LookupResult(false, true, 0,
       null);
   protected static final byte                               valueType = BinaryTypes.TYPE_COMPRESSED_RID;
+
+  private static final TimeZone UTC = TimeZone.getTimeZone("UTC");
 
   // the shapes numberTextKind() tells a key text apart by, see there
   /** The text is none of the shapes below. */
@@ -723,6 +732,8 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
       // that would extend the same mercy to every other mismatch, silently indexing a non-numeric string under a
       // null LONG key where it has always failed the build.
       convertedKeys[i] = convertKey(database, keys[i], keyTypes[i], typeName, propertyNames, i);
+      if (main != null)
+        convertedKeys[i] = main.getSubMillisKeys().toStoredKey(convertedKeys[i], keyTypes[i], main);
 
       if (convertedKeys[i] instanceof String string && caseInsensitiveKeys != null && i < caseInsensitiveKeys.length
           && caseInsensitiveKeys[i])
@@ -880,7 +891,78 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
       if ((key instanceof Collection || key.getClass().isArray()) && isUndeclaredProperty(database, typeName, propertyNames, keyIndex))
         return Type.canonicalListKey(key);
     }
-    return Type.convertIndexKeyOrNull(database, key, BinaryTypes.getClassFromType(keyType));
+    return convertToKeyType(database, key, keyType);
+  }
+
+  /** One key converted to the class of its key type and nothing more: what {@link #convertKey} does to any key but a STRING. */
+  public static Object convertToKeyType(final DatabaseInternal database, final Object key, final byte keyType) {
+    final Object converted = Type.convertIndexKeyOrNull(database, key, BinaryTypes.getClassFromType(keyType));
+    return switch (keyType) {
+      case BinaryTypes.TYPE_DATETIME, BinaryTypes.TYPE_DATETIME_SECOND, BinaryTypes.TYPE_DATETIME_MICROS, BinaryTypes.TYPE_DATETIME_NANOS ->
+          inUtc(converted);
+      default -> converted;
+    };
+  }
+
+  /**
+   * A DATETIME is stored as an instant, with no zone. In the zone it was sent with, the key of an INSERT did not equal the key that an
+   * UPDATE of the same transaction removes, and the old entry stayed in the index.
+   */
+  private static Object inUtc(final Object dateTime) {
+    if (dateTime instanceof ZonedDateTime zoned)
+      return zoned.withZoneSameInstant(ZoneOffset.UTC);
+    if (!(dateTime instanceof Calendar calendar))
+      return dateTime;
+    final Calendar utc = new GregorianCalendar(UTC);
+    utc.setTimeInMillis(calendar.getTimeInMillis());
+    return utc;
+  }
+
+  /**
+   * Issue #16356.
+   * <p>
+   * The key a write stores for a converted one: a DATE is stored as its UTC day, so a key that keeps the time of day or the zone it was
+   * given does not equal the one read back from the record. Not part of {@link #convertToKeyType}, which also converts the keys of a
+   * lookup: cut there, 10:00 of a day would find the records of that day. Answers a new object when it changes something, never the
+   * caller's one modified.
+   */
+  public static Object toWrittenKey(final Object convertedKey, final byte keyType) {
+    if (keyType != BinaryTypes.TYPE_DATE)
+      return convertedKey;
+    if (convertedKey instanceof LocalDateTime dateTime)
+      return dateTime.toLocalDate().atStartOfDay();
+    if (!(convertedKey instanceof Date || convertedKey instanceof Calendar))
+      return convertedKey;
+
+    final long day = DateUtils.dateToEpochDays(convertedKey);
+    if (day < -DateUtils.MAX_DATE_DAY_COUNT)
+      // the midnight of its day is before the first instant the class can hold
+      return convertedKey;
+    final long midnight = day * DateUtils.MS_IN_A_DAY;
+    if (convertedKey instanceof Date date)
+      // a subclass (java.sql.Timestamp) has an equals() of its own
+      return date.getClass() == Date.class && date.getTime() == midnight ? date : new Date(midnight);
+    final Calendar utc = new GregorianCalendar(UTC);
+    utc.setTimeInMillis(midnight);
+    return utc;
+  }
+
+  /** Whether a converted DATE key is an instant that is no midnight UTC, which no stored DATE equals. */
+  public static boolean hasTimeOfDay(final Object convertedKey) {
+    return switch (convertedKey) {
+      case Date date -> Math.floorMod(date.getTime(), DateUtils.MS_IN_A_DAY) != 0;
+      case Calendar calendar -> Math.floorMod(calendar.getTimeInMillis(), DateUtils.MS_IN_A_DAY) != 0;
+      case LocalDateTime dateTime -> !dateTime.toLocalTime().equals(LocalTime.MIDNIGHT);
+      case null, default -> false;
+    };
+  }
+
+  /** {@link #toWrittenKey(Object, byte)} for every key of {@code convertedKeys}, in place. */
+  static Object[] toWrittenKeys(final Object[] convertedKeys, final byte[] keyTypes) {
+    if (convertedKeys != null)
+      for (int i = 0; i < convertedKeys.length && i < keyTypes.length; ++i)
+        convertedKeys[i] = toWrittenKey(convertedKeys[i], keyTypes[i]);
+    return convertedKeys;
   }
 
   /** True when the schema declares no property for the i-th key: the Cypher fallback of an index created before any value existed. */
@@ -889,12 +971,70 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     return main != null && isUndeclaredProperty(database, main.getTypeName(), main.getPropertyNames(), keyIndex);
   }
 
-  private static boolean isUndeclaredProperty(final DatabaseInternal database, final String typeName,
+  /** True when the type declares no property for the i-th key of an index: its values keep their own types, see {@link #convertKey}. */
+  public static boolean isUndeclaredProperty(final DatabaseInternal database, final String typeName,
       final List<String> propertyNames, final int keyIndex) {
     if (typeName == null || propertyNames == null || keyIndex >= propertyNames.size())
       return false;
     final DocumentType type = database.getSchema().getTypeOrNull(typeName);
     return type != null && type.getPolymorphicPropertyIfExists(propertyNames.get(keyIndex)) == null;
+  }
+
+  /** The bounds of a range as a page is probed with them, null for an open side. */
+  record ProbeRange(Object[] lower, boolean lowerInclusive, Object[] upper, boolean upperInclusive) {
+  }
+
+  ProbeRange probeRange(final Object[] lowerKeys, final boolean lowerInclusive, final Object[] upperKeys, final boolean upperInclusive) {
+    return new ProbeRange(encodeKeysForPageProbe(convertKeysToDeclaredTypes(lowerKeys, binaryKeyTypes)), lowerInclusive,
+        encodeKeysForPageProbe(convertKeysToDeclaredTypes(upperKeys, binaryKeyTypes)), upperInclusive);
+  }
+
+  /**
+   * How many of the first {@code count} entries of a page come before a bound: those lower than {@code keys}, and those equal to it
+   * too when {@code afterEqual}.
+   */
+  protected int entriesBefore(final int pageNumber, final int count, final Binary pageBuffer, final Object[] keys,
+      final boolean afterEqual) {
+    // purpose 2 lands on the first entry not lower than the key, purpose 3 on the last one not higher
+    final LookupResult result = lookupInPage(pageNumber, count, pageBuffer, keys, afterEqual ? 3 : 2);
+    if (afterEqual)
+      return result.outside ? 0 : result.keyIndex + 1;
+    return result.outside ? count : result.keyIndex;
+  }
+
+  /** The values the entries of {@code page} in {@code range} hold. */
+  protected long estimateRangeInPage(final BasePage page, final ProbeRange range) {
+    final int count = getCount(page);
+    if (count < 1)
+      return 0L;
+    final int pageNumber = page.getPageId().getPageNumber();
+    final Binary buffer = new Binary(page.slice());
+    final int from = range.lower() != null ? entriesBefore(pageNumber, count, buffer, range.lower(), !range.lowerInclusive()) : 0;
+    final int to = range.upper() != null ? entriesBefore(pageNumber, count, buffer, range.upper(), range.upperInclusive()) : count;
+    if (to <= from)
+      return 0L;
+    // The null keys lead the page, and any number of records can share one, in a unique index too: they are counted apart, or a
+    // sample of them would stand for the other keys
+    final int nulls = from == 0 && getNullStrategy() == NULL_STRATEGY.INDEX ?
+        Math.min(to, entriesBefore(pageNumber, count, buffer, new Object[binaryKeyTypes.length], true)) : 0;
+    final int firstValue = Math.max(from, nulls);
+    return sampleValues(pageNumber, buffer, 0, nulls)
+        + (unique ? to - firstValue : sampleValues(pageNumber, buffer, firstValue, to));
+  }
+
+  /** The values held by the entries of a page from {@code from} to {@code to}, excluded, by the average of a few of them. */
+  private long sampleValues(final int pageNumber, final Binary buffer, final int from, final int to) {
+    final int entries = to - from;
+    if (entries < 1)
+      return 0L;
+    final int samples = Math.min(entries, RANGE_ESTIMATE_SAMPLES);
+    long values = 0L;
+    for (int i = 0; i < samples; i++) {
+      getKeyInPagePosition(pageNumber, buffer, from + (int) ((long) i * entries / samples));
+      // the key leaves the buffer on the number of values of its entry
+      values += (int) serializer.deserializeValue(database, buffer, BinaryTypes.TYPE_INT, null);
+    }
+    return values * entries / samples;
   }
 
   protected Object[] getPageKeyRange(final BasePage currentPage) {

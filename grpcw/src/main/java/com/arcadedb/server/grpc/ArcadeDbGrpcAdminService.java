@@ -48,6 +48,7 @@ import com.arcadedb.server.ServerPlugin;
 import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.security.DatabaseUserContext;
+import com.arcadedb.server.security.SecurityGroupsNotMergeableException;
 import com.arcadedb.server.security.SecurityImportIncompleteException;
 import com.arcadedb.server.security.SecurityImportMode;
 import com.arcadedb.server.security.SecurityImportResult;
@@ -740,6 +741,12 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
     } catch (final ClusterCapabilityNotReadyException e) {
       outcome = "refused (cluster not ready)";
       throw e;
+    } catch (final SecurityGroupsNotMergeableException e) {
+      outcome = "refused (groups in force not mergeable)";
+      // HTTP's 409 (issue #16287): nothing was changed and the same request fails again, so neither the UNAVAILABLE of an
+      // incomplete import, which a client sends again, nor the INVALID_ARGUMENT of a document that cannot be imported. Answered
+      // here because toStatus has no arm for it and would conceal, as INTERNAL, the sentence that names the entries to correct
+      throw Status.FAILED_PRECONDITION.withDescription(e.getMessage()).asException();
     } catch (final SecurityImportIncompleteException e) {
       outcome = "incomplete (applied " + e.applied() + ", unconfirmed " + e.unconfirmed() + ", not applied " + e.notApplied()
           + ")";

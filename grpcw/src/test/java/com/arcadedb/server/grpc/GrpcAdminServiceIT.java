@@ -564,6 +564,46 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
       adminStub.importSecurity(importRequest(credentials(), document, "merge"));
     }
 
+    /**
+     * The groups in force hold, for a database of the document, an entry the merge cannot read. It was the UNAVAILABLE of an
+     * incomplete import, which a client sends again and which failed again.
+     */
+    // Regression: #16287 a merge the groups in force cannot take is FAILED_PRECONDITION and names the database
+    @Test
+    void aMergeTheGroupsInForceCannotTakeIsAFailedPreconditionThatNamesTheDatabase() {
+      createAlice();
+      final JSONObject document = security().exportSecurity();
+      final JSONObject databases = document.getJSONObject("groups").getJSONObject("databases");
+      databases.put("db16287a", new JSONObject().put("groups", new JSONObject()))
+          .put("db16287b", new JSONObject().put("groups", new JSONObject()));
+      security().dropUser(ALICE);
+      final JSONObject stored = new JSONObject(security().getGroupsJsonPayload());
+      stored.getJSONObject("databases").put("db16287a", new JSONArray())
+          .put("db16287b", new JSONObject().put("groups", new JSONArray()));
+      security().applyReplicatedGroups(stored.toString());
+      final String before = security().exportSecurity().toString();
+      audit.clear();
+      records.clear();
+
+      final StatusRuntimeException refusal = assertRefused(
+          () -> adminStub.importSecurity(importRequest(credentials(), document.toString(), "merge")),
+          Status.Code.FAILED_PRECONDITION);
+
+      assertThat(refusal.getStatus().getDescription()).contains("nothing was changed", "server-groups.json",
+          "not in the imported document", "database 'db16287a' is not a JSON object",
+          "database 'db16287b' has a 'groups' that is not a JSON object");
+      assertThat(refusal.getTrailers().get(GrpcErrorMapper.EXCEPTION_CLASS_KEY)).as("not one a client retries or redirects on")
+          .isNull();
+      assertThat(audit).hasSize(1);
+      assertThat(audit.getFirst()).contains("import refused (groups in force not mergeable): user 'root'").contains("mode merge");
+      assertThat(security().exportSecurity().toString()).isEqualTo(before);
+      assertThat(security().existsUser(ALICE)).isFalse();
+
+      // A replace does not read the groups in force
+      adminStub.importSecurity(importRequest(credentials(), document.toString(), "replace"));
+      assertThat(security().existsUser(ALICE)).isTrue();
+    }
+
     /** Nothing was submitted, so the answer is the one of a group change refused for the same reason, and not a partial import. */
     @Test
     void anImportTheClusterIsNotReadyForIsAnsweredAsAGroupChange() {

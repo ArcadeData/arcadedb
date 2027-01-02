@@ -218,7 +218,7 @@ class OptimizerFailureTest extends TestHelper {
 
   @Test
   void anUnsupportedPatternReadsAsBefore() {
-    final String query = "MATCH (p:$('Person')) RETURN p";
+    final String query = "MATCH p = shortestPath((a:Person)-[:KNOWS*]->(b:Person)) RETURN p";
     final CypherExecutionPlan plan = new CypherExecutionPlanner((DatabaseInternal) database, parse(query), Map.of(), evaluator(),
         query).createExecutionPlan(database.getConfiguration());
     assertThat(plan.getOptimizerFailure()).isNull();

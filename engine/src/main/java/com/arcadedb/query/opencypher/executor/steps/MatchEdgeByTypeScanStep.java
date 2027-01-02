@@ -38,6 +38,7 @@ import com.arcadedb.query.opencypher.executor.operators.ParallelSafeExpressions;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -204,6 +205,7 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
 
         while (buffer.size() < n) {
           guard.check();
+          QueryHeapBudget.checkMemoryPressure(guard);
           if (records == null || !records.hasNext()) {
             if (++typeIndex >= edgeTypes.size()) {
               finished = true;

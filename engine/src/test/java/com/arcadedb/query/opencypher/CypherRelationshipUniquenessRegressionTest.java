@@ -261,7 +261,7 @@ class CypherRelationshipUniquenessRegressionTest {
 
     // Regression: #7165
     /**
-     * A quantified path pattern does its own relationship-isomorphism bookkeeping in {@code QuantifiedPathStep},
+     * A quantified path pattern does its own relationship-isomorphism bookkeeping in {@code QuantifiedPathWalk},
      * off the same scope, so it lost rows to a preceding CALL exactly as a plain relationship pattern did.
      */
     @Test
