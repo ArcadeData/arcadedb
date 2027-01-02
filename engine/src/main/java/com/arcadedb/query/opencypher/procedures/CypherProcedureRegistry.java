@@ -126,6 +126,7 @@ import com.arcadedb.query.opencypher.procedures.periodic.PeriodicSubmit;
 import com.arcadedb.query.opencypher.procedures.merge.MergeNode;
 import com.arcadedb.query.opencypher.procedures.merge.MergeRelationship;
 import com.arcadedb.query.opencypher.procedures.meta.MetaGraph;
+import com.arcadedb.query.opencypher.procedures.schema.SchemaAssert;
 import com.arcadedb.query.opencypher.procedures.meta.MetaNodeTypeProperties;
 import com.arcadedb.query.opencypher.procedures.meta.MetaRelTypeProperties;
 import com.arcadedb.query.opencypher.procedures.meta.MetaSchema;
@@ -335,6 +336,7 @@ public final class CypherProcedureRegistry {
     registerPathProcedures();
     // Meta/schema procedures
     registerMetaProcedures();
+    registerSchemaProcedures();
     // Database index procedures (Neo4j compatibility)
     registerDbProcedures();
     // Control-flow procedures (APOC compatibility)
@@ -462,6 +464,10 @@ public final class CypherProcedureRegistry {
     register(new DbAnalyticalViewList());
     register(new DbAnalyticalViewRebuild());
     register(new DbAnalyticalViewDrop());
+  }
+
+  private static void registerSchemaProcedures() {
+    register(new SchemaAssert());
   }
 
   private static void registerMetaProcedures() {
