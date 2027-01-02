@@ -394,6 +394,26 @@ final class CypherConstraintRegistry {
     return null;
   }
 
+  /**
+   * The Cypher type a type constraint recorded on {@code type} requires of the property, or null when there is none, or when the property
+   * is not declared as that constraint declared it (it was declared again since, outside Cypher).
+   */
+  static CypherTypeName requiredType(final DocumentType type, final String propertyName, final Type declaredAs) {
+    for (final String key : type.getCustomKeys()) {
+      if (!key.startsWith(KEY_PREFIX))
+        continue;
+      final JSONObject entry = entry(type, key);
+      if (entry == null || kindOf(entry) != ConstraintKind.TYPED
+          || !toStrings(entry.getJSONArray("properties", new JSONArray())).contains(propertyName))
+        continue;
+      final JSONObject declaredType = entry.getJSONObject("declaredType", null);
+      final String propertyType = entry.getString("propertyType", null);
+      if (propertyType != null && declaredType != null && declaredAs.name().equals(declaredType.getString("type", null)))
+        return CypherTypeName.fromText(propertyType);
+    }
+    return null;
+  }
+
   /** The name of the constraint that created this index, or null when no recorded constraint owns it. */
   static String findIndexOwner(final Schema schema, final String indexName) {
     for (final DocumentType type : schema.getTypes())

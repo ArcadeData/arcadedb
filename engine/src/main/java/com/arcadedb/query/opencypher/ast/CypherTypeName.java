@@ -43,6 +43,8 @@ public record CypherTypeName(String name, String elementName, boolean nonNull, b
   public static final String VECTOR       = "VECTOR";
   public static final int    NO_DIMENSION = -1;
 
+  private static final String NOT_NULL = " NOT NULL";
+
   public CypherTypeName(final String name, final String elementName, final boolean nonNull, final boolean elementNonNull) {
     this(name, elementName, nonNull, elementNonNull, NO_DIMENSION);
   }
@@ -70,14 +72,53 @@ public record CypherTypeName(String name, String elementName, boolean nonNull, b
     if (elementName != null) {
       sb.append('<').append(elementName);
       if (elementNonNull)
-        sb.append(" NOT NULL");
+        sb.append(NOT_NULL);
       sb.append('>');
     }
     if (dimension != NO_DIMENSION)
       sb.append('(').append(dimension).append(')');
     if (nonNull)
-      sb.append(" NOT NULL");
+      sb.append(NOT_NULL);
     return sb.toString();
+  }
+
+  /**
+   * Reads back what {@link #toString()} wrote, as a recorded type constraint keeps it.
+   *
+   * @return the type, or null when the text is not one {@link #toString()} writes
+   */
+  public static CypherTypeName fromText(final String text) {
+    String rest = text;
+    final boolean nonNull = rest.endsWith(NOT_NULL);
+    if (nonNull)
+      rest = rest.substring(0, rest.length() - NOT_NULL.length());
+
+    int dimension = NO_DIMENSION;
+    if (rest.endsWith(")")) {
+      final int open = rest.lastIndexOf('(');
+      if (open < 0)
+        return null;
+      try {
+        dimension = Integer.parseInt(rest.substring(open + 1, rest.length() - 1));
+      } catch (final NumberFormatException e) {
+        return null;
+      }
+      rest = rest.substring(0, open);
+    }
+
+    String elementName = null;
+    boolean elementNonNull = false;
+    if (rest.endsWith(">")) {
+      final int open = rest.indexOf('<');
+      if (open < 0)
+        return null;
+      elementName = rest.substring(open + 1, rest.length() - 1);
+      elementNonNull = elementName.endsWith(NOT_NULL);
+      if (elementNonNull)
+        elementName = elementName.substring(0, elementName.length() - NOT_NULL.length());
+      rest = rest.substring(0, open);
+    }
+    return rest.isEmpty() ? null : new CypherTypeName(rest, elementName, nonNull, elementNonNull, dimension);
   }
 
   /**

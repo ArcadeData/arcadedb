@@ -25,6 +25,7 @@ import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.query.opencypher.query.CypherTypeConstraintCheck;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.Property;
@@ -44,8 +45,13 @@ import java.util.Map;
  * Only what was declared since is asked, not the whole schema of the record: its save validated the rest.
  */
 final class PendingRecordsCheck {
-  /** @param constraints what the value is held to, its type included when the property itself is new to the transaction */
-  private record Declaration(Property property, long sequence, StoredValueConstraints constraints) {
+  /**
+   * @param constraints    what the value is held to, its type included when the property itself is new to the transaction
+   * @param typeConstraint the openCypher type constraint that declared the property, which is stricter than its declared type (issue
+   *                       #15560), or null
+   */
+  private record Declaration(Property property, long sequence, StoredValueConstraints constraints,
+                             CypherTypeConstraintCheck typeConstraint) {
   }
 
   private final DatabaseInternal                     database;
@@ -158,6 +164,9 @@ final class PendingRecordsCheck {
       } catch (final ValidationException e) {
         return refusal(document, property, e.getKind(), e.getMessage(), e);
       }
+      final String notOfTheType = declaration.typeConstraint() != null ? declaration.typeConstraint().violationOf(document) : null;
+      if (notOfTheType != null)
+        return refusal(document, property, ValidationException.Kind.TYPE, notOfTheType, null);
     }
     return null;
   }
@@ -186,9 +195,10 @@ final class PendingRecordsCheck {
           continue;
         if (declarations.isEmpty())
           declarations = new ArrayList<>(2);
+        final boolean declaredSince = local.getDeclaredAt() > sequenceAtBegin;
         declarations.add(new Declaration(property, sequence,
-            StoredValueConstraints.of(database, local.getDeclaredAt() > sequenceAtBegin, property.getMin(), property.getMax(),
-                property.getRegexp())));
+            StoredValueConstraints.of(database, declaredSince, property.getMin(), property.getMax(), property.getRegexp()),
+            declaredSince ? CypherTypeConstraintCheck.of(local) : null));
       }
     declarationsByType.put(type, declarations);
     return declarations;
