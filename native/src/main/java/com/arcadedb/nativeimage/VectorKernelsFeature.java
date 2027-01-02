@@ -41,7 +41,7 @@ import java.util.List;
 public final class VectorKernelsFeature implements Feature {
   private static final String SOURCE = "vector-kernels.c";
 
-  private Path object;
+  private List<Path> objects;
 
   @Override
   public String getDescription() {
@@ -52,7 +52,7 @@ public final class VectorKernelsFeature implements Feature {
   @Override
   public void beforeAnalysis(final BeforeAnalysisAccess access) {
     try {
-      object = compile(ImageSingletons.lookup(CCompilerInvoker.class));
+      objects = compile(ImageSingletons.lookup(CCompilerInvoker.class));
     } catch (final IOException e) {
       throw new IllegalStateException("Cannot compile " + SOURCE, e);
     } catch (final InterruptedException e) {
@@ -64,12 +64,12 @@ public final class VectorKernelsFeature implements Feature {
   @Override
   public void beforeImageWrite(final BeforeImageWriteAccess access) {
     ((BeforeImageWriteAccessImpl) access).registerLinkerInvocationTransformer(linker -> {
-      linker.addInputFile(object);
+      objects.forEach(linker::addInputFile);
       return linker;
     });
   }
 
-  private static Path compile(final CCompilerInvoker invoker) throws IOException, InterruptedException {
+  private static List<Path> compile(final CCompilerInvoker invoker) throws IOException, InterruptedException {
     final boolean windows = Platform.includedIn(Platform.WINDOWS.class);
     final Path source = invoker.tempDirectory.resolve(SOURCE);
     try (final InputStream in = VectorKernelsFeature.class.getResourceAsStream(SOURCE)) {
@@ -77,8 +77,19 @@ public final class VectorKernelsFeature implements Feature {
         throw new IOException("the file is not next to " + VectorKernelsFeature.class.getName() + " on the class path");
       Files.copy(in, source);
     }
-    final Path object = invoker.tempDirectory.resolve(windows ? "vector-kernels.obj" : "vector-kernels.o");
     final String march = NativeImageOptions.MicroArchitecture.getValue();
+    final CCompilerInvoker.CompilerInfo compiler = invoker.compilerInfo;
+    if (VectorKernelTargets.useDispatch(Platform.includedIn(Platform.AMD64.class), windows, march,
+        compiler.shortName, compiler.versionMajor))
+      return List.of(compile(invoker, source, windows, march, "DISPATCH"),
+          compile(invoker, source, windows, "x86-64-v3", "AVX2"),
+          compile(invoker, source, windows, "x86-64-v4", "AVX512"));
+    return List.of(compile(invoker, source, windows, march, ""));
+  }
+
+  private static Path compile(final CCompilerInvoker invoker, final Path source, final boolean windows, final String march,
+      final String variant) throws IOException, InterruptedException {
+    final Path object = invoker.tempDirectory.resolve("vector-kernels" + variant + (windows ? ".obj" : ".o"));
 
     final List<String> options = new ArrayList<>();
     if (windows) {
@@ -106,6 +117,11 @@ public final class VectorKernelsFeature implements Feature {
           : march.replace(NativeImageOptions.MICRO_ARCHITECTURE_COMPATIBILITY, oldest)));
       options.addAll(features);
     }
+
+    if (!variant.isEmpty())
+      options.add("-DARCADEDB_" + variant);
+    if ("AVX512".equals(variant))
+      options.add("-mprefer-vector-width=512");
 
     final Process compiler = new ProcessBuilder(invoker.createCompilerCommand(options, null, source)).redirectErrorStream(true).start();
     final String output = new String(compiler.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
