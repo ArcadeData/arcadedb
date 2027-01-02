@@ -78,6 +78,12 @@ function getEditorMode() {
 // THE INDEX SEARCH FORM (studio-vector.js) IS NOT UNDER TEST HERE: ONLY ORDINARY QUERY LANGUAGES ARE LOADED
 function vecLanguageChanged() {}
 
+// THE QUERY TABS (studio-query.js) ARE COVERED BY query-tabs.test.js: HERE THEY ONLY HEAR THAT THE TEXT WAS LOADED
+let markedClean = 0;
+function queryTabMarkClean() {
+  markedClean++;
+}
+
 function vecModeForLanguage() {
   return null;
 }

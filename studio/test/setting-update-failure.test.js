@@ -79,7 +79,7 @@ function run(file, fn, args) {
       },
     },
   };
-  vm.runInNewContext([extractFn(read("studio-utils.js"), "globalNotifyError"), extractFn(read(file), fn), fn + "(" + args + ")"].join("\n"), sandbox);
+  vm.runInNewContext([extractFn(read("studio-utils.js"), "globalErrorNotification"), extractFn(read("studio-utils.js"), "globalNotifyError"), extractFn(read(file), fn), fn + "(" + args + ")"].join("\n"), sandbox);
   return { notified, sent, refreshed };
 }
 

@@ -121,17 +121,23 @@ function globalPrompt(title, bodyHtml, confirmText, callback) {
     setTimeout(function() { firstInput.focus(); }, 200);
 }
 
-function globalNotifyError(response) {
+/** The title and the message a failed command's response shows: [title, message]. */
+function globalErrorNotification(response) {
   try {
     let json = JSON.parse(response);
 
     let title = json.error ? json.error : "Error";
     let message = json.detail ? json.detail : "Error on execution of the command";
 
-    globalNotify(title, message, "danger");
+    return [title, message];
   } catch (e) {
-    globalNotify("Error", response, "danger");
+    return ["Error", response];
   }
+}
+
+function globalNotifyError(response) {
+  let notification = globalErrorNotification(response);
+  globalNotify(notification[0], notification[1], "danger");
 }
 
 
