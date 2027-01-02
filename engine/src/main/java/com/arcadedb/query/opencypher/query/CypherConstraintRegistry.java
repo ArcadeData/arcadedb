@@ -69,8 +69,8 @@ import java.util.logging.Level;
  * </ul>
  * Only what the statement CREATED is owned, so dropping the constraint never removes an index, a flag or a declaration
  * that was there before it. Ownership passes to another constraint on the same type that still requires the same thing (a
- * NOT NULL and a NODE KEY over one property, a UNIQUE and a NODE KEY over one property set, any two constraints over a
- * property one of them declared), so dropping one of the two leaves the other enforced and dropping the second removes what
+ * NOT NULL and a NODE KEY over one property, a UNIQUE and a NODE KEY over one property set, any constraint but a UNIQUE
+ * over a property another one declared), so dropping one of the two leaves the other enforced and dropping the second removes what
  * neither needs any more.
  */
 final class CypherConstraintRegistry {
@@ -482,10 +482,9 @@ final class CypherConstraintRegistry {
 
   /**
    * Undoes what a dropped index declared for itself on the type it was on ({@link #indexTypeName}, read before the drop): the
-   * declarations are removed unless something else needs them, which is a constraint over the property, another index over it
-   * (the schema refuses to undeclare an indexed property), or anything the declaration carries besides its type
-   * ({@link #undeclareIfUnused}). Called after the index is gone. Only the marker of that type is read: a stale marker of the same
-   * name on another type is not the dropped index's.
+   * declarations are removed unless something else needs them, which is a constraint over the property, another index that cannot do
+   * without them, or anything the declaration carries besides its type ({@link #releaseDeclaration}). Called after the index is gone.
+   * Only the marker of that type is read: a stale marker of the same name on another type is not the dropped index's.
    */
   static void releaseIndexDeclaration(final Schema schema, final String typeName, final String indexName) {
     if (typeName == null || !schema.existsType(typeName))
@@ -504,11 +503,7 @@ final class CypherConstraintRegistry {
         continue;
       // a constraint created since over the property needs the declaration: it is handed over, as a dropped constraint hands
       // its own, so dropping that constraint later takes it back
-      final String heir = findUser(type, null, propertyName);
-      if (heir != null)
-        handDeclarationTo(type, heir, propertyName);
-      else
-        undeclareIfUnused(type, propertyName);
+      releaseDeclaration(type, null, propertyName);
     }
   }
 
@@ -575,8 +570,9 @@ final class CypherConstraintRegistry {
    * leaves the constraint whole. While another type constraint declaring the same type of the property is still there, the
    * declaration to restore passes to it instead, and is restored when the last of them is dropped. A property the constraint
    * declared is undeclared, which is what lifts a type restriction in a schema that has no "any" type, unless another
-   * constraint still needs it declared (a unique index is built over the declared type, a MANDATORY flag lives on the
-   * declaration): that one then owns the declaration, and the property is undeclared when the last of them goes. A
+   * constraint still needs it declared (another type constraint, or a NOT NULL or a NODE KEY, whose MANDATORY flag lives on the
+   * declaration): that one then owns the declaration, and the property is undeclared when the last of them goes. An index over the
+   * property, the one of a uniqueness constraint included, does not keep it: it is over an undeclared property then (#15553). A
    * declaration that also carries what no constraint created (a READONLY flag, a DEFAULT, bounds set with SQL) is left in
    * place, as is anything a statement outside Cypher still depends on. The index the constraint's unique index took the place of is
    * created again last, or passes to the constraint the unique index passes to (issue #16374).
@@ -662,13 +658,8 @@ final class CypherConstraintRegistry {
       }
     }
 
-    for (final String propertyName : toStrings(entry.getJSONArray("declared", new JSONArray()))) {
-      final String heir = findUser(type, key, propertyName);
-      if (heir != null)
-        handDeclarationTo(type, heir, propertyName);
-      else
-        undeclareIfUnused(type, propertyName);
-    }
+    for (final String propertyName : toStrings(entry.getJSONArray("declared", new JSONArray())))
+      releaseDeclaration(type, key, propertyName);
 
     // After the declarations, so an index that was over an undeclared property is over one again, and does not keep it declared
     if (replacedIndex != null)
@@ -808,6 +799,45 @@ final class CypherConstraintRegistry {
   }
 
   /**
+   * Releases the declaration of a property: handed to another constraint that requires it, otherwise removed. A uniqueness constraint
+   * says nothing about the type of the values, so it does not keep them converted to the one that goes (issue #15553): it takes the
+   * declaration over only when that could not be removed, to remove it with the last of them.
+   */
+  private static void releaseDeclaration(final DocumentType type, final String droppedKey, final String propertyName) {
+    String heir = findUser(type, droppedKey, propertyName, true);
+    if (heir == null) {
+      if (undeclareKeepingIndexes(type, propertyName))
+        return;
+      heir = findUser(type, droppedKey, propertyName, false);
+    }
+    if (heir != null)
+      handDeclarationTo(type, heir, propertyName);
+  }
+
+  /**
+   * As {@link #undeclareIfUnused}, for a declaration the indexes over the property are no reason to keep: an index over an undeclared
+   * property keys it as text, and one built over the declaration is built again so.
+   */
+  static boolean undeclareKeepingIndexes(final DocumentType type, final String propertyName) {
+    final Property property = type.getPropertyIfExists(propertyName);
+    if (property == null)
+      return true;
+    if (!carriesOnlyItsType(property))
+      return false;
+    try {
+      ((LocalDocumentType) type).dropPropertyKeepingIndexes(propertyName);
+      return true;
+    } catch (final NeedRetryException e) {
+      throw e;
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(CypherConstraintRegistry.class, Level.WARNING,
+          "The declaration of '%s.%s' stays after the constraint that made it, so the values written are still converted to %s: %s", null,
+          type.getName(), propertyName, property.getType(), e.getMessage());
+      return false;
+    }
+  }
+
+  /**
    * Hands the declaration of a property to another constraint that uses it. A type constraint that recorded the declaration
    * it replaced forgets it, since that declaration is the one leaving: dropping the heir later undeclares the property instead
    * of restoring it.
@@ -875,14 +905,19 @@ final class CypherConstraintRegistry {
     return null;
   }
 
-  /** Finds a constraint on the type, other than the one being dropped, over the property, of any kind. */
-  private static String findUser(final DocumentType type, final String droppedKey, final String propertyName) {
+  /**
+   * Finds a constraint on the type, other than the one being dropped, over the property: of any kind, or only one that
+   * {@code requiresDeclaration}, which every kind but UNIQUE does.
+   */
+  private static String findUser(final DocumentType type, final String droppedKey, final String propertyName,
+      final boolean requiresDeclaration) {
     for (final String key : type.getCustomKeys()) {
       if (!key.startsWith(KEY_PREFIX) || key.equals(droppedKey))
         continue;
       final JSONObject candidate = entry(type, key);
-      if (candidate != null && kindOf(candidate) != null && toStrings(candidate.getJSONArray("properties", new JSONArray())).contains(
-          propertyName))
+      final ConstraintKind kind = candidate != null ? kindOf(candidate) : null;
+      if (kind != null && !(requiresDeclaration && kind == ConstraintKind.UNIQUE) && toStrings(
+          candidate.getJSONArray("properties", new JSONArray())).contains(propertyName))
         return key;
     }
     return null;

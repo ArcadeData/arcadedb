@@ -55,6 +55,7 @@ import com.arcadedb.index.SubMillisKeys;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.IndexBuilder;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.LocalSchema;
@@ -122,6 +123,12 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * index carries it for the same reason (issue #14794).
    */
   public static final  String                        CANONICAL_KEYS = "canonicalKeys";
+  /**
+   * The schema entry key that tells {@link #CANONICAL_KEYS} holds for a STRING key over a property declared with another type too
+   * (issue #15553). Written only for an index that has such a key: a build before that issue wrote {@link #CANONICAL_KEYS} for it as
+   * well, and yet keyed 2.0 as "2.0" while the property was declared. Without it such an index may hold old spellings.
+   */
+  public static final  String                        CANONICAL_DECLARED_KEYS = "canonicalDeclaredKeys";
   /**
    * Compacted files replaced by a FULL compaction, awaiting their physical drop. The swap (under the write
    * lock) guarantees no NEW cursor can reach them, but live series cursors load pages lazily and may still
@@ -459,6 +466,17 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     updateCaseInsensitiveKeys();
   }
 
+  /**
+   * Called by a schema load after {@link #setMetadata(JSONObject)}, with the type of the index: its entries may be under an old spelling
+   * in spite of {@link #CANONICAL_KEYS} when a build before #15553 wrote them, see {@link #CANONICAL_DECLARED_KEYS}.
+   */
+  public void checkKeysOfDeclaredProperties(final DocumentType type, final JSONObject indexJSON) {
+    if (!mayHoldLegacyKeys && !indexJSON.getBoolean(CANONICAL_DECLARED_KEYS, false)
+        && Schema.INDEX_TYPE.LSM_TREE.name().equals(indexJSON.getString("type", Schema.INDEX_TYPE.LSM_TREE.name()))
+        && LSMTreeIndexAbstract.hasTextKeyOfTypedProperty(type, metadata.propertyNames, mutable.binaryKeyTypes))
+      mayHoldLegacyKeys = true;
+  }
+
   @Override
   public void updateTypeName(final String newTypeName) {
     final String oldTypeName = metadata.typeName;
@@ -625,8 +643,12 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     json.put("unique", isUnique());
     if (metadata.hasAnyCaseInsensitive())
       json.put("collations", metadata.collations);
-    if (!mayHoldLegacyKeys)
+    if (!mayHoldLegacyKeys) {
       json.put(CANONICAL_KEYS, true);
+      if (getTypeName() != null && LSMTreeIndexAbstract.hasTextKeyOfTypedProperty(getDatabase().getSchema().getTypeOrNull(getTypeName()),
+          getPropertyNames(), mutable.binaryKeyTypes))
+        json.put(CANONICAL_DECLARED_KEYS, true);
+    }
     subMillisKeys.save(json, mutable.binaryKeyTypes);
     return json;
   }

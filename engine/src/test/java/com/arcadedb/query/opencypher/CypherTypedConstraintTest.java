@@ -905,12 +905,14 @@ class CypherTypedConstraintTest {
     }
 
     @Test
-    void theDeclarationAUniqueConstraintIsBuiltOverStaysUntilItGoes() {
+    void aUniqueConstraintDoesNotKeepTheDeclarationItIsBuiltOver() {
       command("CREATE CONSTRAINT t FOR (n:L) REQUIRE n.p IS :: INTEGER");
       command("CREATE CONSTRAINT u FOR (n:L) REQUIRE n.p IS UNIQUE");
 
+      // it says nothing about the type of the values, so the one that goes is lifted (#15553)
       command("DROP CONSTRAINT t");
-      assertThat(property("L", "p").getType()).isEqualTo(Type.LONG);
+      assertThat(database.getSchema().getType("L").getPropertyIfExists("p")).isNull();
+      assertThat(database.getSchema().getType("L").getAllIndexes(false)).hasSize(1);
 
       command("DROP CONSTRAINT u");
       assertThat(database.getSchema().getType("L").getAllIndexes(false)).isEmpty();

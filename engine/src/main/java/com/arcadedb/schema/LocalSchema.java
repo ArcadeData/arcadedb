@@ -2517,6 +2517,14 @@ public class LocalSchema implements Schema {
     }
   }
 
+  /** Called once the properties of every type are loaded, see {@link LSMTreeIndex#checkKeysOfDeclaredProperties}. */
+  private static void checkKeysOfDeclaredProperties(final IndexInternal index, final LocalDocumentType type, final JSONObject indexJSON) {
+    if (index instanceof LSMTreeIndex lsmTree)
+      lsmTree.checkKeysOfDeclaredProperties(type, indexJSON);
+    else if (index instanceof HashIndex hash)
+      hash.checkKeysOfDeclaredProperties(type, indexJSON);
+  }
+
   /**
    * Restores one property of {@code type} from its definition in the schema file, and contains the failure to it (issue #11301): a
    * property loop that aborts on its first refusal loses every property, type index and inheritance link the loop had not reached
@@ -7292,6 +7300,7 @@ public class LocalSchema implements Schema {
               final IndexInternal loadedComponent = index;
               try {
                 index.setMetadata(indexJSON);
+                checkKeysOfDeclaredProperties(index, type, indexJSON);
                 // Apply the user-supplied TypeIndex name (issue #4139) here so it works for every
                 // index implementation (LSM, Hash, FullText, Geo, Sparse/Dense Vector). Each
                 // {@code setMetadata(JSONObject)} differs across classes and we do not want to
@@ -7469,7 +7478,10 @@ public class LocalSchema implements Schema {
                       // kind it declared is given back for this call, or an LSM_TREE index an older build wrote would read as another kind
                       // and lose the keys it holds under their old spelling (issues #12160 and #12233)
                       final String declaredKind = orphanIndexKinds.get(entry.getKey());
-                      index.setMetadata(declaredKind != null ? entry.getValue().copy().put("type", declaredKind) : entry.getValue());
+                      final JSONObject definition =
+                          declaredKind != null ? entry.getValue().copy().put("type", declaredKind) : entry.getValue();
+                      index.setMetadata(definition);
+                      checkKeysOfDeclaredProperties(index, type, definition);
                     } catch (final RuntimeException e) {
                       // Refused like on the by-name path above (issue #11568), and left out the same way. The definition is kept
                       // with the index kind it declared, not the component's: a full-text index relinks as its LSM-tree file.

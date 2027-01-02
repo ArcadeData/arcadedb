@@ -34,6 +34,7 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.SourceText;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinaryComparator;
@@ -770,7 +771,7 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     for (int i = 0; i < keys.length && i < convertedKeys.length; ++i) {
       final Object key = keys[i];
       if (!(key instanceof Collection || key instanceof Double || key instanceof Float || key instanceof BigDecimal)
-          || binaryKeyTypes[i] != BinaryTypes.TYPE_STRING || !isUndeclaredProperty(i))
+          || binaryKeyTypes[i] != BinaryTypes.TYPE_STRING || !isKeyedAsUndeclared(i))
         continue;
       // a list read from untyped text is the list here, as in convertKeysToDeclaredTypes: an older build wrote the text of its
       // elements, never the text a client sent it as (issue #12711)
@@ -799,7 +800,7 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
       return false;
     for (int i = 0; i < convertedKeys.length && i < binaryKeyTypes.length; ++i)
       if (binaryKeyTypes[i] == BinaryTypes.TYPE_STRING && convertedKeys[i] instanceof String string
-          && (isListText(string) || numberTextKind(string) != NOT_A_NUMBER) && isUndeclaredProperty(i))
+          && (isListText(string) || numberTextKind(string) != NOT_A_NUMBER) && isKeyedAsUndeclared(i))
         return true;
     return false;
   }
@@ -825,7 +826,7 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
         final int kind = numberTextKind(string);
         spellsOne = kind == DECIMAL_NUMBER || kind == EXPONENT_NUMBER;
       }
-      if (spellsOne && isUndeclaredProperty(i))
+      if (spellsOne && isKeyedAsUndeclared(i))
         return true;
     }
     return false;
@@ -885,10 +886,10 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
   public static Object convertKey(final DatabaseInternal database, final Object key, final byte keyType, final String typeName,
       final List<String> propertyNames, final int keyIndex) {
     if (keyType == BinaryTypes.TYPE_STRING) {
-      if ((key instanceof Double || key instanceof Float || key instanceof BigDecimal) && isUndeclaredProperty(database, typeName,
+      if ((key instanceof Double || key instanceof Float || key instanceof BigDecimal) && isKeyedAsUndeclared(database, typeName,
           propertyNames, keyIndex))
         return Type.canonicalNumberKey(key);
-      if ((key instanceof Collection || key.getClass().isArray()) && isUndeclaredProperty(database, typeName, propertyNames, keyIndex))
+      if ((key instanceof Collection || key.getClass().isArray()) && isKeyedAsUndeclared(database, typeName, propertyNames, keyIndex))
         return Type.canonicalListKey(key);
     }
     return convertToKeyType(database, key, keyType);
@@ -993,19 +994,45 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     return convertedKeys;
   }
 
-  /** True when the schema declares no property for the i-th key: the Cypher fallback of an index created before any value existed. */
-  private boolean isUndeclaredProperty(final int keyIndex) {
+  /** {@link #isKeyedAsUndeclared(DatabaseInternal, String, List, int)} for a key of this index. */
+  private boolean isKeyedAsUndeclared(final int keyIndex) {
     final LSMTreeIndex main = mainIndex;
-    return main != null && isUndeclaredProperty(database, main.getTypeName(), main.getPropertyNames(), keyIndex);
+    return main != null && isKeyedAsUndeclared(database, main.getTypeName(), main.getPropertyNames(), keyIndex);
   }
 
-  /** True when the type declares no property for the i-th key of an index: its values keep their own types, see {@link #convertKey}. */
-  public static boolean isUndeclaredProperty(final DatabaseInternal database, final String typeName,
+  /**
+   * Whether the i-th key of an index, which the caller knows to be a STRING one, is the key of a property nothing declares: its values
+   * keep their own types, see {@link #convertKey}. A property declared with any type but STRING counts too: an index built over that
+   * declaration would have its key type, so this one was built while the property was undeclared. Its entries are spelled one way
+   * whether the property is declared or not, or declaring it a FLOAT, and lifting that declaration again, each hid the entries written
+   * before (issue #15553).
+   */
+  public static boolean isKeyedAsUndeclared(final DatabaseInternal database, final String typeName,
       final List<String> propertyNames, final int keyIndex) {
     if (typeName == null || propertyNames == null || keyIndex >= propertyNames.size())
       return false;
     final DocumentType type = database.getSchema().getTypeOrNull(typeName);
-    return type != null && type.getPolymorphicPropertyIfExists(propertyNames.get(keyIndex)) == null;
+    if (type == null)
+      return false;
+    final Property property = type.getPolymorphicPropertyIfExists(propertyNames.get(keyIndex));
+    return property == null || property.getType() != Type.STRING;
+  }
+
+  /**
+   * Whether an index has a STRING key over a property declared with another type. A build before #15553 wrote the numbers and the lists
+   * of such a key under their Java text ("2.0"), whatever the entry of the index in the schema says of its keys: see
+   * {@link LSMTreeIndex#CANONICAL_DECLARED_KEYS}.
+   */
+  public static boolean hasTextKeyOfTypedProperty(final DocumentType type, final List<String> propertyNames, final byte[] keyTypes) {
+    if (type == null || propertyNames == null || keyTypes == null)
+      return false;
+    for (int i = 0; i < keyTypes.length && i < propertyNames.size(); ++i)
+      if (keyTypes[i] == BinaryTypes.TYPE_STRING) {
+        final Property property = type.getPolymorphicPropertyIfExists(propertyNames.get(i));
+        if (property != null && property.getType() != Type.STRING)
+          return true;
+      }
+    return false;
   }
 
   /** The bounds of a range as a page is probed with them, null for an open side. */
