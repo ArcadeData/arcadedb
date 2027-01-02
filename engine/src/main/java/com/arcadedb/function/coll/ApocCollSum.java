@@ -24,7 +24,8 @@ import java.util.List;
 
 /**
  * apoc.coll.sum(list), as APOC answers it (issues #13797, #12106): the sum of an empty list is null, as {@code apoc.coll.avg},
- * {@code apoc.coll.max} and {@code apoc.coll.min} answer it. ArcadeDB's own {@code coll.sum} answers 0.0 for it and keeps doing so.
+ * {@code apoc.coll.max} and {@code apoc.coll.min} answer it, and a null element is refused (issue #14101). ArcadeDB's own
+ * {@code coll.sum} answers 0.0 for an empty list, skips a null element and keeps doing so.
  */
 public class ApocCollSum extends CollSum {
   @Override
@@ -39,5 +40,10 @@ public class ApocCollSum extends CollSum {
     if (list != null && list.isEmpty())
       return null;
     return super.execute(args, context);
+  }
+
+  @Override
+  protected Number numberOf(final Object item) {
+    return requireNumber(item);
   }
 }

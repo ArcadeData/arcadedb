@@ -18,6 +18,7 @@
  */
 package com.arcadedb.function.map;
 
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 
@@ -54,8 +55,9 @@ public class MapMergeList extends AbstractMapFunction {
   @Override
   @SuppressWarnings("unchecked")
   public Object execute(final Object[] args, final CommandContext context) {
+    // A null list and a null element are refused, as in APOC (issue #14101)
     if (args[0] == null)
-      return new LinkedHashMap<>();
+      throw new InvalidArgumentException(getName() + "(): the list cannot be null");
 
     if (!(args[0] instanceof List)) {
       throw new IllegalArgumentException("map.mergeList() requires a list argument");
@@ -67,7 +69,9 @@ public class MapMergeList extends AbstractMapFunction {
     for (final Object item : list) {
       if (item instanceof Map)
         result.putAll((Map<String, Object>) item);
-      else if (item != null)
+      else if (item == null)
+        throw new InvalidArgumentException(getName() + "(): the list cannot hold null");
+      else
         // An element that is not a MAP is a type mismatch, as Neo4j refuses it, and not an element to skip (issue #13812)
         throw CypherFunctionHelper.typeMismatch(getName(), "a MAP", item);
     }

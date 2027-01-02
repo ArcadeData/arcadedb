@@ -69,9 +69,14 @@ public class CollMin extends AbstractCollFunction {
     for (final Object item : list) {
       if (item == null)
         continue;
-      if (min == null || CypherFunctionHelper.cypherCompare(item, min) < 0)
+      if (min == null || replaces(item, min))
         min = item;
     }
     return min;
+  }
+
+  /** Whether an element takes the place of the minimum found so far: here by the total order of {@code ORDER BY}, which ranks the types too. */
+  protected boolean replaces(final Object item, final Object min) {
+    return CypherFunctionHelper.cypherCompare(item, min) < 0;
   }
 }

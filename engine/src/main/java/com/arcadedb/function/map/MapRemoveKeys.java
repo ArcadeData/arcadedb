@@ -25,7 +25,6 @@ import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -71,15 +70,12 @@ public class MapRemoveKeys extends AbstractMapFunction {
     if (keys == null) {
       throw new IllegalArgumentException("map.removeKeys() second argument must be a list of keys");
     }
+    final Set<String> names = keySet(keys);
     final boolean recursive = recursive(getName(), args.length > 2 ? args[2] : null);
 
     if (map == null)
       return new LinkedHashMap<>();
 
-    final Set<String> names = new HashSet<>(keys.size());
-    for (final Object key : keys)
-      if (key != null)
-        names.add(key.toString());
     return removeKeys(map, names, recursive);
   }
 

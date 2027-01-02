@@ -72,16 +72,20 @@ public class MapSubmap extends AbstractMapFunction {
       throw CypherFunctionHelper.typeMismatch(getName(), "a BOOLEAN fail flag", failArgument);
     final boolean fail = failArgument == null || (Boolean) failArgument;
 
+    // A key that is not a STRING is a type error whatever the map is, as in APOC (issue #14101)
+    if (keys != null)
+      for (final Object key : keys)
+        requireKey(key);
+
     // A null map or null keys answer null, as in APOC (issue #12105)
     if (map == null || keys == null)
       return null;
 
     final Map<String, Object> result = new LinkedHashMap<>();
     for (int i = 0; i < keys.size(); i++) {
-      final Object key = keys.get(i);
-      if (key == null)
+      final String keyStr = (String) keys.get(i);
+      if (keyStr == null)
         continue;
-      final String keyStr = key.toString();
       if (map.containsKey(keyStr))
         result.put(keyStr, map.get(keyStr));
       else if (i < values.size() && values.get(i) != null)

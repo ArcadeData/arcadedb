@@ -54,12 +54,12 @@ public class MapSortedProperties extends AbstractMapFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
-    final Map<String, Object> map = asMap(args[0]);
+    final Map<String, Object> map = requireMap(args[0]);
     final Object ignoreCase = args.length > 1 ? args[1] : null;
     if (ignoreCase != null && !(ignoreCase instanceof Boolean))
       throw new IllegalArgumentException("map.sortedProperties() second argument must be a boolean");
 
-    if (map == null || map.isEmpty())
+    if (map.isEmpty())
       return new ArrayList<>();
 
     final List<String> keys = new ArrayList<>(map.keySet());

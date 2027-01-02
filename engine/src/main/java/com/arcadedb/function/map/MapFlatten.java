@@ -53,11 +53,8 @@ public class MapFlatten extends AbstractMapFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
-    final Map<String, Object> map = asMap(args[0]);
+    final Map<String, Object> map = requireMap(args[0]);
     final String delimiter = args.length > 1 && args[1] != null ? args[1].toString() : ".";
-
-    if (map == null)
-      return new LinkedHashMap<>();
 
     final Map<String, Object> result = new LinkedHashMap<>();
     flatten("", map, delimiter, result, context, WorkGuard.forCommandDeadline(context), new int[1], new long[1],

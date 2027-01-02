@@ -55,7 +55,7 @@ public class MapRemoveKey extends AbstractMapFunction {
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
     final Map<String, Object> map = asMap(args[0]);
-    final String key = args[1] != null ? args[1].toString() : null;
+    final String key = requireKey(args[1]);
     final boolean recursive = MapRemoveKeys.recursive(getName(), args.length > 2 ? args[2] : null);
 
     if (map == null)

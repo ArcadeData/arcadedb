@@ -315,6 +315,8 @@ public final class CypherFunctionRegistry {
 
   private static void registerCollFunctions() {
     register(new CollAvg());
+    // issues #13815, #14101: these apoc. names answer a null and values of different types as APOC does, the coll. names as ArcadeDB does
+    register(new ApocCollAvg());
     register(new CollDistinct());
     register(new CollFlatten());
     register(new CollIndexOf());
@@ -323,16 +325,21 @@ public final class CypherFunctionRegistry {
     register(new CollInsert());
     register(new ApocCollInsert());
     register(new CollMax());
+    register(new ApocCollMax());
     register(new CollMin());
+    register(new ApocCollMin());
     register(new CollPairsMin());
     register(new CollRemove());
     register(new ApocCollRemove());
     register(new CollSort());
+    register(new ApocCollSort());
     register(new CollSum());
     register(new ApocCollSum());
     register(new CollToSet());
     register(new CollUnion());
+    register(new ApocCollUnion());
     register(new CollUnionAll());
+    register(new ApocCollUnionAll());
     register(new CypherRunFirstColumnSingle());
     register(new CypherRunFirstColumnMany());
     register(new CollContains());

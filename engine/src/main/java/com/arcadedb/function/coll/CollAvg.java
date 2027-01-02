@@ -65,12 +65,17 @@ public class CollAvg extends AbstractCollFunction {
     double sum = 0.0;
     int count = 0;
     for (final Object item : list) {
-      final Number number = CypherFunctionHelper.requireNumberArgument(item, getName());
+      final Number number = numberOf(item);
       if (number != null) {
         sum += number.doubleValue();
         count++;
       }
     }
     return count == 0 ? null : sum / count;
+  }
+
+  /** The number an element adds, null to skip it: a null element counts for nothing here. */
+  protected Number numberOf(final Object item) {
+    return CypherFunctionHelper.requireNumberArgument(item, getName());
   }
 }
