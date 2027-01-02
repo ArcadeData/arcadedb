@@ -188,25 +188,26 @@ class GrpcStringPropertyBytesRefusalTest extends BaseGraphServerTest {
   }
 
   @Test
-  void aListOrAMapWithoutBytesForAStringPropertyKeepsItsText() {
+  void aListWithoutBytesForAStringPropertyKeepsItsTextAndAMapIsRefused() {
     assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", list(text("a"), text("b")))))).isEqualTo("[a, b]");
-    assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", map("a", text("b")))))).isEqualTo("{a=b}");
+    // issue #14485: the text of a map is no format anything reads back
+    assertRefused(create(GrpcRecord.newBuilder().putProperties("s", map("a", text("b")))));
+    assertRefused(create(GrpcRecord.newBuilder().putProperties("s", embedded("a", text("b")))));
+    assertRefused(create(GrpcRecord.newBuilder().putProperties("s", list(map("a", text("b"))))));
   }
 
   /**
-   * A float_array_value or double_array_value nested in a list_value or map_value is the text of its content, as the top-level one
+   * A float_array_value or double_array_value nested in a list_value is the text of its content, as the top-level one
    * is: the gRPC STRING rule does not depend on the array's element width or on its depth.
    */
   @Test
-  void aPackedFloatOrDoubleArrayNestedInAListOrAMapForAStringPropertyIsTheTextOfItsContent() {
+  void aPackedFloatOrDoubleArrayNestedInAListForAStringPropertyIsTheTextOfItsContent() {
     final GrpcValue floats = GrpcPackedArrays.encode(new float[] { 1.1f, 2.0f });
     final GrpcValue doubles = GrpcPackedArrays.encode(new double[] { 1.5, 2.0 });
 
     assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", floats)))).isEqualTo("[1.1, 2.0]");
     assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", list(floats))))).isEqualTo("[[1.1, 2.0]]");
     assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", list(list(floats)))))).isEqualTo("[[[1.1, 2.0]]]");
-    assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", map("a", floats))))).isEqualTo("{a=[1.1, 2.0]}");
-    assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", embedded("a", floats))))).isEqualTo("{a=[1.1, 2.0]}");
     assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", list(doubles))))).isEqualTo("[[1.5, 2.0]]");
   }
 

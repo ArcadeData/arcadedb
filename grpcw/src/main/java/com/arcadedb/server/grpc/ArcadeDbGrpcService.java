@@ -6844,7 +6844,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   /**
    * The collection {@link #fromGrpcValue} built, with every nested float_array_value (a {@code float[]}) replaced by the list of its
    * elements: a STRING property then writes it as its content, as it writes the top-level one and a nested double_array_value,
-   * where the engine refuses a nested {@code float[]} (issue #14919). The list and maps are the mutable ones fromGrpcValue made.
+   * where the engine refuses a nested {@code float[]} (issue #14919). The lists are the mutable ones fromGrpcValue made. A map is left
+   * as it is: the engine refuses it for a STRING property whatever it holds (issue #14485).
    */
   @SuppressWarnings("unchecked")
   private static Object nestedFloatArraysAsLists(final Object value) {
@@ -6858,8 +6859,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       final ListIterator<Object> it = ((List<Object>) list).listIterator();
       while (it.hasNext())
         it.set(nestedFloatArraysAsLists(it.next()));
-    } else if (value instanceof Map<?, ?> map)
-      ((Map<Object, Object>) map).replaceAll((k, e) -> nestedFloatArraysAsLists(e));
+    }
     return value;
   }
 

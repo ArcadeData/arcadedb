@@ -23,7 +23,6 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -260,9 +259,8 @@ public class UpdateItem extends SimpleNode {
           newValue = null;
         } else if (collection.size() == 1) {
           newValue = collection.iterator().next();
-        } else {
-          throw new CommandExecutionException("Cannot assign a collection to a LINK property");
         }
+        // more than one element is refused by the conversion to the declared type, as any other value a LINK cannot hold
       }
     }
     return newValue;

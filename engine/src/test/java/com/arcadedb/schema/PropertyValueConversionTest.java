@@ -1323,27 +1323,37 @@ class PropertyValueConversionTest {
 
     /**
      * Issue #14919: the two arrays a STRING property takes at the top level (a long[] / double[] an HTTP request leaves for a nested
-     * list, issue #12896) are written as their content inside a collection or a map too, and a collection or a map without an array
-     * keeps the text it always had.
+     * list, issue #12896) are written as their content inside a list too, and a list without an array keeps the text it always had.
      */
     @Test
-    void aCollectionOrAMapIsStoredInAStringPropertyAsTheTextOfItsContent() {
+    void aListIsStoredInAStringPropertyAsTheTextOfItsContent() {
       database.getSchema().createDocumentType("Text14919").createProperty("s", Type.STRING);
 
       assertThat(roundTrip("Text14919", "s", new ArrayList<>(List.of(new long[] { 1, 2 }, new double[] { 1.5 })))).isEqualTo(
           "[[1, 2], [1.5]]");
-      final Map<String, Object> map = new LinkedHashMap<>();
-      map.put("a", new long[] { 1, 2 });
-      map.put("b", new ArrayList<>(List.of(new double[] { 2.5 })));
-      assertThat(roundTrip("Text14919", "s", map)).isEqualTo("{a=[1, 2], b=[[2.5]]}");
-
       final List<Object> plain = new ArrayList<>(List.of("a", 1, 1.0));
       assertThat(roundTrip("Text14919", "s", plain)).isEqualTo(plain.toString());
-      final Map<String, Object> plainMap = new LinkedHashMap<>();
-      plainMap.put("a", 1);
-      plainMap.put("b", new ArrayList<>(List.of("x", 2.0)));
-      plainMap.put("c", null);
-      assertThat(roundTrip("Text14919", "s", plainMap)).isEqualTo(plainMap.toString());
+    }
+
+    /**
+     * Issue #14485: a map was stored in a STRING property as its Java toString() ("{a=x, b=[1, 2]}"), which is no format anything
+     * reads back. It is refused as an INTEGER property refuses it, also inside a list and as an embedded document.
+     */
+    @Test
+    void aMapIsRefusedByAStringProperty() {
+      database.getSchema().createDocumentType("Map14485").createProperty("s", Type.STRING);
+      database.getSchema().createDocumentType("Emb14485");
+
+      assertRefused("Map14485", "s", new LinkedHashMap<>(Map.of("a", "x")));
+      assertRefused("Map14485", "s", new LinkedHashMap<>());
+      assertRefused("Map14485", "s", new LinkedHashMap<>(Map.of("a", new long[] { 1, 2 })));
+      assertRefused("Map14485", "s", new ArrayList<>(List.of(new LinkedHashMap<>(Map.of("a", 1)))));
+      assertRefused("Map14485", "s", new ArrayList<>(List.of(new ArrayList<>(List.of(new LinkedHashMap<>(Map.of("a", 1)))))));
+      assertRefused("Map14485", "s", new LinkedHashMap<>(Map.of("@type", "Emb14485", "x", 1)));
+
+      assertThat(database.countType("Map14485", false)).as("nothing was stored").isZero();
+      // without a declared property the conversion stays lenient
+      assertThat(Type.convert(database, new LinkedHashMap<>(Map.of("a", 1)), String.class)).isEqualTo("{a=1}");
     }
 
     /**

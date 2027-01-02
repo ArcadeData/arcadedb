@@ -502,12 +502,12 @@ public class MathExpression extends SimpleNode {
     LSHIFT(30) {
       @Override
       public Number apply(final Integer left, final Integer right) {
-        return left << right;
+        return narrowed(shiftLeft(left, right));
       }
 
       @Override
       public Number apply(final Long left, final Long right) {
-        return left << right;
+        return shiftLeft(left, right);
       }
 
       @Override
@@ -537,12 +537,12 @@ public class MathExpression extends SimpleNode {
     RSHIFT(30) {
       @Override
       public Number apply(final Integer left, final Integer right) {
-        return left >> right;
+        return narrowed(shiftRight(left, right));
       }
 
       @Override
       public Number apply(final Long left, final Long right) {
-        return left >> right;
+        return shiftRight(left, right);
       }
 
       @Override
@@ -573,12 +573,12 @@ public class MathExpression extends SimpleNode {
     RUNSIGNEDSHIFT(30) {
       @Override
       public Number apply(final Integer left, final Integer right) {
-        return left >>> right;
+        return narrowed(shiftRightUnsigned(left, right));
       }
 
       @Override
       public Number apply(final Long left, final Long right) {
-        return left >>> right;
+        return shiftRightUnsigned(left, right);
       }
 
       @Override
@@ -963,6 +963,46 @@ public class MathExpression extends SimpleNode {
       } catch (final ArithmeticException e) {
         throw new ArithmeticErrorException("long overflow", e);
       }
+    }
+
+    /**
+     * The shifts work on the 64-bit value whatever integer class holds it (issue #14701), so one value has one answer: an INTEGER
+     * property, a LONG one, a literal and a parameter agree, and {@code x << n} is {@code x * 2^n}. The plain Java operators shift an
+     * {@code int} in 32 bits and use only the low 5 (or 6) bits of the distance, so {@code 1 << 32} was 1.
+     * <p>
+     * A left shift whose answer does not fit 64 bits is refused, as {@code *} refuses it: the sign bit is part of the value.
+     */
+    private static long shiftLeft(final long value, final long distance) {
+      checkShiftDistance(distance);
+      if (value == 0L)
+        return 0L;
+      final long result = value << distance;
+      if (distance >= Long.SIZE || result >> distance != value)
+        throw new ArithmeticErrorException("long overflow");
+      return result;
+    }
+
+    /** Past the last bit only the sign is left: 0, or -1 for a negative value. */
+    private static long shiftRight(final long value, final long distance) {
+      checkShiftDistance(distance);
+      return value >> Math.min(distance, Long.SIZE - 1);
+    }
+
+    private static long shiftRightUnsigned(final long value, final long distance) {
+      checkShiftDistance(distance);
+      return distance >= Long.SIZE ? 0L : value >>> distance;
+    }
+
+    private static void checkShiftDistance(final long distance) {
+      if (distance < 0)
+        throw new ArithmeticErrorException("negative shift distance: " + distance);
+    }
+
+    /** An INTEGER when the value fits one, as {@code +}, {@code -} and {@code *} of two INTEGER operands answer. */
+    private static Number narrowed(final long value) {
+      if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE)
+        return (int) value;
+      return value;
     }
 
     public int getPriority() {
