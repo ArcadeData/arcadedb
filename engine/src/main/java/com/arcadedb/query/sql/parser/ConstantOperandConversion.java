@@ -20,8 +20,10 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
 
+import java.util.Date;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -63,6 +65,8 @@ public final class ConstantOperandConversion {
 
   private volatile Converted last;
   private volatile Converted previous;
+  /** The last answer of {@link #isDateProperty}. */
+  private volatile DeclaredDate declaredDate;
   /**
    * How many conversions this memo made. Surfaced for tests only: a plain counter, not thread-safe, so a memo reached from two
    * threads may under-count.
@@ -84,6 +88,39 @@ public final class ConstantOperandConversion {
     return memo.convertOrNull(database, string, targetClass);
   }
 
+  /**
+   * {@link Type#dateDayOfTextOrNull(Database, String)}, through {@code memo} when there is one (issue #16391). The day is kept
+   * apart from the conversion of the same text to a {@code java.util.Date}, which is the instant a DATETIME reads: one memo can be
+   * asked for both, by a property that is a DATE on some records and a DATETIME on others.
+   *
+   * @param memo the memo of the operand {@code text} stands for, or null to convert as it is
+   */
+  static Date dateDayOrNull(final ConstantOperandConversion memo, final Database database, final String text) {
+    if (memo == null)
+      return Type.dateDayOfTextOrNull(database, text);
+    return (Date) memo.convertOrNull(database, text, DayOfDate.class);
+  }
+
+  /**
+   * Whether the schema declares the property {@code name} of {@code type} a DATE (issue #16391), kept for the last type asked: the
+   * records of a scan are of one type, or of few, so a row costs a comparison of two references and not a lookup in the schema.
+   */
+  boolean isDateProperty(final DocumentType type, final String name) {
+    final DeclaredDate known = declaredDate;
+    if (known != null && known.type == type && known.name.equals(name))
+      return known.date;
+    final boolean date = DateDayOperand.isDateProperty(type, name);
+    declaredDate = new DeclaredDate(type, name, date);
+    return date;
+  }
+
+  private record DeclaredDate(DocumentType type, String name, boolean date) {
+  }
+
+  /** The target class a memo keeps the day of a DATE under: no conversion is ever asked for it. */
+  private static final class DayOfDate {
+  }
+
   private Object convertOrNull(final Database database, final String value, final Class<?> targetClass) {
     final Converted entry = last;
     if (entry != null && entry.matches(value, targetClass, database))
@@ -92,7 +129,9 @@ public final class ConstantOperandConversion {
     if (older != null && older.matches(value, targetClass, database))
       return older.converted();
 
-    final Object converted = Type.convertOrNull(database, value, targetClass);
+    final Object converted = targetClass == DayOfDate.class ?
+        Type.dateDayOfTextOrNull(database, value) :
+        Type.convertOrNull(database, value, targetClass);
     previous = entry;
     last = new Converted(value, targetClass, database, converted);
     ++conversions;

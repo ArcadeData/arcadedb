@@ -50,7 +50,7 @@ import java.util.concurrent.locks.Lock;
  * <p>
  * {@link #forCommand(CommandContext, String)} additionally consumes a pending thread interrupt so that a
  * cancelled query stops rather than running to the end. The flag is CLEARED rather than restored, matching
- * {@code ShortestPathStep} and {@code SQLFunctionShortestPath}: the exception aborts the whole call, and
+ * {@code ShortestPathSearch} and {@code SQLFunctionShortestPath}: the exception aborts the whole call, and
  * leaving the flag set would poison the next task to run on a pooled query thread.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)

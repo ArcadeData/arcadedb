@@ -239,6 +239,11 @@ public class ServerDatabase implements DatabaseInternal {
   }
 
   @Override
+  public boolean canKeepSubMillisKeys() {
+    return current().canKeepSubMillisKeys();
+  }
+
+  @Override
   public boolean isReplicated() {
     return current().isReplicated();
   }
@@ -289,6 +294,11 @@ public class ServerDatabase implements DatabaseInternal {
   @Override
   public boolean keepLockedUntilCompactionIsPublished(final int fileId) {
     return current().keepLockedUntilCompactionIsPublished(fileId);
+  }
+
+  @Override
+  public void compactionRollsBackPagesOf(final int fileId, final int pages) {
+    current().compactionRollsBackPagesOf(fileId, pages);
   }
 
   @Override

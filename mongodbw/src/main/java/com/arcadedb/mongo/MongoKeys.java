@@ -372,6 +372,17 @@ final class MongoKeys {
    * a concurrent DDL can run next to: an index that is being dropped is none.
    */
   private static String keyIndexPropertyOf(final TypeIndex index) {
+    final String property = uniquePropertyOf(index);
+    // a list key property is only ever indexed by item: a plain index on one is not the plugin's
+    return property != null && isKeyProperty(property) && (!isMultikeyProperty(property) || property.endsWith(BY_ITEM)) ? property : null;
+  }
+
+  /**
+   * The property of a unique index on one property, {@code null} for any other index. The indexes of a type are walked outside the lock
+   * of the schema, next to a concurrent DDL of any protocol: an index that is being dropped is none, and not the failure of the write
+   * that looks at it (issue #16071).
+   */
+  static String uniquePropertyOf(final TypeIndex index) {
     if (!index.isUniqueIfPresent())
       return null;
     final List<String> properties;
@@ -380,11 +391,7 @@ final class MongoKeys {
     } catch (final IndexException e) {
       return null;
     }
-    if (properties.size() != 1)
-      return null;
-    final String property = properties.getFirst();
-    // a list key property is only ever indexed by item: a plain index on one is not the plugin's
-    return isKeyProperty(property) && (!isMultikeyProperty(property) || property.endsWith(BY_ITEM)) ? property : null;
+    return properties.size() == 1 ? properties.getFirst() : null;
   }
 
   /** The properties of the indexes on derived keys that are on the records of a type, its own and the ones it inherits. */

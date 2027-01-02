@@ -680,6 +680,24 @@ public class ResultInternal implements Result {
   }
 
   /**
+   * Whether a value this row holds itself may still have something to read: a record whose content was not loaded, or a multi-value that
+   * produces its elements as it is walked. Answered from the values, without the set of names {@link #getPropertyNames()} builds, so
+   * a consumer that loads what a row refers to before it holds it spares that set for every row of plain values. The record a row
+   * wraps is not looked at, and a subclass, which may answer its properties its own way, always answers true.
+   */
+  public boolean mayHoldUnloadedValues() {
+    if (getClass() != ResultInternal.class)
+      return true;
+    if (content != null)
+      for (final Object value : content.values())
+        if (value instanceof ImmutableDocument document ?
+            document.getBuffer() == null :
+            (value instanceof Iterator || (value instanceof Iterable && !(value instanceof Collection))))
+          return true;
+    return false;
+  }
+
+  /**
    * {@link #getPropertyNames()}'s answer for one name, without the set it builds (issue #12340). A row with content lists
    * exactly its content keys - the element is not consulted once there is content, and {@link #removeProperty(String)} takes
    * the key out of the content - so the answer is one map look-up. A row that only wraps an element, and a subclass, which may

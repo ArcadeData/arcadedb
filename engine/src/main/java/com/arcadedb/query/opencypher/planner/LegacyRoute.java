@@ -36,10 +36,12 @@ public enum LegacyRoute {
   NAME_BOUND_BY_LATER_CLAUSE,
   /** Disconnected patterns of one clause with an inline relationship predicate. */
   DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE,
-  /** shortestPath or allShortestPaths. */
-  SHORTEST_PATH,
-  /** A quantified path pattern (#4531). */
-  QUANTIFIED_PATH,
+  /**
+   * A name of a quantified group names something else of the run too, or a column of its input rows: {@code MATCH (a)((m)-[r]->(n))+(b)
+   * MATCH (b)((m)-[r]->(n))+(c)}. The second binds it anew, so a WHERE and a RETURN read the one of the clause before them, and a plan walks
+   * the groups in an order of its own (#15593).
+   */
+  GROUP_NAME_BOUND_TWICE,
   /** The property map or the WHERE of a relationship reads a name another part of the pattern binds (#15593). */
   RELATIONSHIP_FILTER_READS_THE_PATTERN,
   /**
@@ -83,7 +85,10 @@ public enum LegacyRoute {
    * of a procedure the engine does not know. A name of the pattern may be one of them.
    */
   UNKNOWN_COLUMNS_OF_A_CALL,
-  /** A run of MATCH clauses whose pattern names a path or a variable-length relationship an earlier clause bound (#15769). */
+  /**
+   * A run of MATCH clauses whose pattern names a path or a variable-length relationship an earlier clause bound (#15769), or a shortest
+   * path with the name of anything else, or its relationship.
+   */
   RELATIONSHIP_BOUND_BEFORE,
   /**
    * A run of MATCH clauses with a part of its pattern that holds no node of the input rows, bounded by a range or a
@@ -91,5 +96,10 @@ public enum LegacyRoute {
    * {@code UNWIND $rows AS lo MATCH (n:T) WHERE n.id > lo}. The steps read the range in the index for each input row (#15778). It
    * is the only route of a part that holds no node of the input rows: every other such part is joined onto them by the optimizer.
    */
-  RANGE_FROM_THE_INPUT_ROW
+  RANGE_FROM_THE_INPUT_ROW,
+  /**
+   * A run of MATCH clauses that calls {@code linenumber()} or {@code file()} (#15593). They answer for the row of the LOAD CSV and name no
+   * variable of it, so a plan takes a filter with one for a filter that reads no row, and tests it where the row is not at hand.
+   */
+  LINE_OF_A_CSV
 }

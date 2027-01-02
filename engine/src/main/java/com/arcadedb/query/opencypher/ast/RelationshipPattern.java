@@ -76,6 +76,11 @@ public class RelationshipPattern implements PatternElement {
     return variable;
   }
 
+  /** The names it binds on a row, in the order they are written: its own variable, or the variables inside a quantified group. */
+  public List<String> getBoundNames() {
+    return variable == null || variable.isEmpty() ? List.of() : List.of(variable);
+  }
+
   /**
    * Returns the list of relationship types.
    *
@@ -270,8 +275,10 @@ public class RelationshipPattern implements PatternElement {
         sb.append(maxHops);
     }
     if (!properties.isEmpty()) {
-      sb.append(" ").append(properties);
+      sb.append(" ").append(NodePattern.textOf(properties));
     }
+    if (whereExpression != null)
+      sb.append(" WHERE ").append(whereExpression.getText());
     sb.append("]-");
     sb.append(direction == Direction.OUT ? ">" : "");
     return sb.toString();

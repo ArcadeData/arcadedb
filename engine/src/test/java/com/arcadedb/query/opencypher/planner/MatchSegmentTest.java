@@ -112,6 +112,12 @@ class MatchSegmentTest extends TestHelper {
             List.of(segment(1, 1, 1, Set.of(), LegacyRoute.RANGE_FROM_THE_INPUT_ROW))),//
         Arguments.of("UNWIND ['a'] AS p MATCH (n:A) WHERE n.id STARTS WITH p RETURN n",
             List.of(segment(1, 1, 1, Set.of(), LegacyRoute.RANGE_FROM_THE_INPUT_ROW))),//
+        // the line of a LOAD CSV belongs to the input row, though no variable names it; a later clause may read it
+        Arguments.of("LOAD CSV FROM 'f' AS x MATCH (n:A {id: linenumber()}) RETURN n",
+            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.LINE_OF_A_CSV))),//
+        Arguments.of("LOAD CSV FROM 'f' AS x MATCH (n:A) WHERE FILE() = 'f' RETURN n",
+            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.LINE_OF_A_CSV))),//
+        Arguments.of("LOAD CSV FROM 'f' AS x MATCH (n:A {id: x[0]}) RETURN linenumber()", List.of(segment(1, 1, 1, Set.of(), null))),//
         Arguments.of("UNWIND [1] AS x MATCH (n:A) WHERE n.id > 3 RETURN n", List.of(segment(1, 1, 1, Set.of(), null))),//
         Arguments.of("UNWIND [1] AS x MATCH (n:B) WHERE n.id > x RETURN n", List.of(segment(1, 1, 1, Set.of(), null))),//
         // nor one on a node a relationship of the input row binds
@@ -386,10 +392,10 @@ class MatchSegmentTest extends TestHelper {
 
   @Test
   void aSegmentOnTheStepsHasNoPlan() {
-    final String query = "MATCH (a:A) WITH a MATCH p = shortestPath((a)-[:R*]->(b:B)) RETURN b";
+    final String query = "MATCH (a:A) WITH a MATCH (a)-[:R {w: 1}]->(b:B), (c:A)-[:R]->(d:B) RETURN b, d";
     final CypherStatement statement = parse(query);
     final CypherExecutionPlanner planner = planner(statement, query);
-    assertThat(planner.segmentRoute(MatchSegment.of(statement).get(1))).isEqualTo(LegacyRoute.SHORTEST_PATH);
+    assertThat(planner.segmentRoute(MatchSegment.of(statement).get(1))).isEqualTo(LegacyRoute.DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE);
     // and the statement, refused for the shape of that clause, keeps the steps of its every run
     assertThat(planner.createExecutionPlan(database.getConfiguration()).getPhysicalPlan()).isNull();
   }

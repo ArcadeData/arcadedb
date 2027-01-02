@@ -589,8 +589,12 @@ final class CountStarShapeDetector {
 
     final Object bound = boundElement(correlation.boundValue(seededName));
     final RID anchorRid = boundVertexRid(db, bound);
-    if (anchorRid == null)
+    if (anchorRid == null) {
+      // The shape is one this operator can seed: the next outer row may hold a vertex here. Every test that does not read the value
+      // has to come before this one, or a body with no push-down is planned again for every row (issue #16004)
+      correlation.denyPushDownByValue();
       return null;
+    }
     // The bound vertex itself when the row holds one that reads its own edge lists, so the seeded walk does not load
     // it again. A GAVVertex is left out on purpose: it is not a VertexInternal, and it answers adjacency from
     // whichever provider produced it, which may hold only part of the graph (issue #5757).
@@ -610,7 +614,7 @@ final class CountStarShapeDetector {
    * Rather than teach the operator to answer 0 for those, they are left to the ordinary pipeline, which is the only
    * thing here that knows what each of them means - and which is what answered them before this existed.
    */
-  static RID boundVertexRid(final Database db, final Object bound) {
+  private static RID boundVertexRid(final Database db, final Object bound) {
     if (!(bound instanceof Identifiable identifiable))
       return null;
 
@@ -621,7 +625,7 @@ final class CountStarShapeDetector {
   }
 
   /** What a bound name holds: a row carries its element inside a {@link Result}. */
-  static Object boundElement(final Object value) {
+  private static Object boundElement(final Object value) {
     return value instanceof Result result ? result.getElement().orElse(null) : value;
   }
 

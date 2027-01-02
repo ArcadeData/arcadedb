@@ -87,6 +87,7 @@ import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactory;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.SubMillisKeys;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.columnar.ColumnarIndexFactoryHandler;
@@ -605,10 +606,17 @@ public class LocalSchema implements Schema {
    * one-off conversion ({@code CALL db.migrateLegacyTemporals()}), once the text is rewritten in the native types.
    */
   private volatile    boolean                                legacyTemporalText            = false;
-  private             boolean                                readingFromFile               = false;
+  /**
+   * The thread reading the schema from file, null when none does (issue #16274). A thread and not a flag: a follower reads the schema
+   * again for the entries it applies while other threads use the database, and what they do is no step of that load. With a flag, a
+   * schema change of theirs skipped the write lock and the database that replicates it, so a node that did not lead changed its own
+   * schema. Only the loading thread writes it, so any other one reads a value that is not itself, however stale.
+   */
+  private volatile    Thread                                 readingThread;
   private final       AtomicLong                             dirtyGeneration               = new AtomicLong(0);
   private volatile    long                                   savedGeneration               = 0;
-  private             boolean                                loadInRamCompleted            = false;
+  /** Whether the schema was created or read once. A later load does not reset it: see {@link #isSchemaLoaded()} */
+  private volatile    boolean                                loadInRamCompleted            = false;
   // True when the last readConfiguration() built the schema from schema.prev.json instead of schema.json (issue #11224)
   private volatile    boolean                                loadedFromPreviousSchema      = false;
   // Why the last readConfiguration() could not read the schema, null when it could
@@ -2677,7 +2685,7 @@ public class LocalSchema implements Schema {
       namesLeftToTheReplay = true;
       return id;
     }
-    if (readingFromFile && isReplicatedNode())
+    if (isReadingFromFile() && isReplicatedNode())
       return id;
     return getDictionary().getIdByName(name, true);
   }
@@ -4206,6 +4214,8 @@ public class LocalSchema implements Schema {
     // HASH index predating #5713 can hold a page size that path refuses - which must not make copyType() fail.
     builder.withPageSize(index.getPageSizeForNewFile());
     builder.withNullStrategy(index.getNullStrategy());
+    // a property the source type indexes without declaring it is not declared on the copy either (issue #16374)
+    builder.withDefaultKeyTypesForUndeclaredProperties(index.getKeyTypes());
 
     final IndexMetadata sourceMetadata = index.getMetadataForNewFile();
     if (sourceMetadata != null) {
@@ -6011,10 +6021,11 @@ public class LocalSchema implements Schema {
    * @throws DatabaseIsReadOnlyException when the database is open in read-only mode
    */
   void requireReadWriteMode(final String statement) {
-    if (database.getMode() == ComponentFile.MODE.READ_ONLY && !readingFromFile && loadInRamCompleted)
+    if (!isSchemaLoaded())
+      return;
+    if (database.getMode() == ComponentFile.MODE.READ_ONLY)
       throw new DatabaseIsReadOnlyException("Cannot " + statement + ": the database is open in read-only mode");
-    if (!readingFromFile && loadInRamCompleted)
-      ReadOnlyScope.checkWrite(statement);
+    ReadOnlyScope.checkWrite(statement);
   }
 
   /**
@@ -7011,8 +7022,7 @@ public class LocalSchema implements Schema {
     if (isStagingPublication())
       stagedBucketOwners.clear();
 
-    loadInRamCompleted = false;
-    readingFromFile = true;
+    readingThread = Thread.currentThread();
     loadedFromPreviousSchema = false;
 
     boolean saveConfiguration = false;
@@ -7024,6 +7034,8 @@ public class LocalSchema implements Schema {
     // What the schema holds was accepted when it was defined, whatever the maximum length of a statement is now
     final long outerLength = StatementLengthLimit.allow(Long.MAX_VALUE);
     try {
+      FailPoints.hit(FailPoints.SCHEMA_READING_CONFIGURATION);
+
       File file = new File(databasePath + File.separator + SCHEMA_FILE_NAME);
       final File prevFile = new File(databasePath + File.separator + SCHEMA_PREV_FILE_NAME);
       if (!file.exists() || file.length() == 0) {
@@ -7632,7 +7644,7 @@ public class LocalSchema implements Schema {
         shutdownTimeSeriesMaintenance();
     } finally {
       StatementLengthLimit.restore(outerLength);
-      readingFromFile = false;
+      readingThread = null;
       loadInRamCompleted = true;
 
       // Never over a schema file that could not be read: what is in memory is the fragment that got as far as the
@@ -8512,7 +8524,7 @@ public class LocalSchema implements Schema {
    */
   public synchronized void saveBeforeClose() throws IOException {
     // A schema still loading would be written half-restored over the complete file it is being read from
-    if (database.getMode() != ComponentFile.MODE.READ_WRITE || readingFromFile || !loadInRamCompleted)
+    if (database.getMode() != ComponentFile.MODE.READ_WRITE || !isSchemaLoaded())
       return;
 
     final boolean dirty = isDirty();
@@ -8583,7 +8595,7 @@ public class LocalSchema implements Schema {
     if (leftToTheFrame)
       saveOwedByTheFrame = true;
 
-    if (leftToTheFrame || readingFromFile || !loadInRamCompleted || multipleUpdate
+    if (leftToTheFrame || !isSchemaLoaded() || multipleUpdate
         || (!ignoreOpenTransaction && database.isTransactionActive())) {
       // POSTPONE THE SAVING - ensure at least one generation is marked dirty
       dirtyGeneration.updateAndGet(cur -> Math.max(cur, savedGeneration + 1));
@@ -9942,7 +9954,9 @@ public class LocalSchema implements Schema {
    */
   private <RET> RET recordFileChanges(final Callable<Object> callback, final boolean deferIntermediateSchemaSaves,
       final boolean severalChanges, final LongSupplier documentGrowth) {
-    if (readingFromFile || !loadInRamCompleted) {
+    // A STEP OF THE LOAD THIS THREAD RUNS. THE CHANGE OF ANY OTHER THREAD MEANWHILE TAKES THE LOCK AND ASKS THE REPLICATED DATABASE BELOW,
+    // WHICH REFUSES IT ON A NODE THAT DOES NOT LEAD (issue #16274)
+    if (!isSchemaLoaded()) {
       try {
         return (RET) callback.call();
       } catch (final Exception e) {
@@ -10725,6 +10739,8 @@ public class LocalSchema implements Schema {
         .withMetadata(metadata);
 
     final IndexInternal index = indexFactory.createIndex(builder);
+    // The type's own index only: it is the one the new bucket index joins, not the one of a super type
+    SubMillisKeys.choose(index, propIndex != null ? propIndex : type.getIndexByProperties(Arrays.asList(propertyNames), indexType), database);
 
     // Copy collation settings from builder metadata to the index
     if (metadata != null && metadata.collations != null)
@@ -10829,18 +10845,19 @@ public class LocalSchema implements Schema {
     return loadedFromPreviousSchema;
   }
 
+  /** Whether the schema is there for THIS thread: false before the first load, and for the thread reading it from file (issue #16274). */
   protected boolean isSchemaLoaded() {
-    return loadInRamCompleted;
+    return loadInRamCompleted && !isReadingFromFile();
   }
 
   /**
-   * True while the schema is hydrating types from {@code schema.json}. Same-package callers
+   * True while THIS thread is hydrating types from {@code schema.json}. Same-package callers
    * (notably {@link LocalDocumentType#setBucketSelectionStrategy}) consult this to skip work
    * the load path will redo immediately - e.g. the partition-shape-change flag-flip, where the
    * persisted {@code needsRepartition} value is reapplied right after the strategy assignment.
    */
   boolean isReadingFromFile() {
-    return readingFromFile;
+    return readingThread == Thread.currentThread();
   }
 
   protected void updateSecurity() {

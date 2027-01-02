@@ -35,6 +35,7 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.LoadCSVRowContext;
 import com.arcadedb.query.opencypher.executor.DistinctKeySeek;
 import com.arcadedb.query.opencypher.executor.PartitionPruning;
 import com.arcadedb.query.opencypher.executor.RidTextKeys;
@@ -56,6 +57,7 @@ import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.RowIdLookup;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
+import com.arcadedb.query.opencypher.executor.operators.IndexEntryEstimate;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
@@ -88,6 +90,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.BiPredicate;
 import java.util.function.LongSupplier;
 
 /**
@@ -133,12 +136,13 @@ public class MatchNodeStep extends AbstractExecutionStep {
   /** Consecutive rows whose own bounds the range seek may leave to the walk of the label before it stops trying for the statement. */
   private static final int          MAX_ROW_RANGE_SEEKS_GIVEN_WAY = 8;
   // Display-only diagnostic fields surfaced through {@link #prettyPrint}. Mirrors the
-  // {@code usedIndexName} pattern: written once during the first iterator setup and read by the
+  // {@code usedPartitionBucket} pattern: written once during the first iterator setup and read by the
   // pretty printer at plan-print time. Not safe to share a step instance across concurrent MATCH
   // branches - if a future change drives parallel sub-plans through the same step, all three fields
   // (including cachedFullScanCandidates below, and the per-execution range seek state above: openRangeFetcher, rangeSeekDeclined
   // and rangeSeeksGivenWay) need to move to a per-execution scope or be guarded.
-  private       String              usedIndexName; // Track which index was used (if any)
+  // The indexes read (if any), in the order they were first read: the values of a row can choose another one than the row before
+  private final Set<String>         usedIndexNames = new LinkedHashSet<>(2);
   // Whether the step looked for its candidates: until it did, a plan names the index it is going to read (see #plannedIndexNames)
   private       boolean             candidatesSought;
   // The input row binds the variable already: the step only checks that vertex, and reads neither an index nor the type
@@ -152,7 +156,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
   private       String              readableLabel;
   // The index seeks and the walks the step reads its candidates from: what it has open is closed with the step
   private final MultiTypeNodeLookup lookup;
-  private       String              usedPartitionBucket; // Track partition bucket pruning (if any) - same write-once-per-execution contract as usedIndexName
+  private       String              usedPartitionBucket; // Track partition bucket pruning (if any)
   // Full snapshot of a row-independent full-type-scan's candidates, populated (via recordingIterator) only
   // once the first getVertexIterator() call of a CHAINED match (prev != null) has been fully drained by the
   // caller, and replayed from then on for every later re-open instead of re-opening a live
@@ -905,7 +909,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         if (type != null && pattern.hasProperties() && !pattern.getProperties().isEmpty()) {
           // Try to find an index that matches the property constraints
           // Support composite indexes with partial keys (leftmost prefix matching)
-          final Iterator<Identifiable> indexedIter = tryFindAndUseIndex(type, label, rowProperties, false);
+          final Iterator<Identifiable> indexedIter = tryFindAndUseIndex(type, label, currentInputResult, rowProperties, false);
           if (indexedIter != null)
             return indexedIter;
         }
@@ -927,7 +931,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         // OPTIMIZATION: no whole-key index answers the pattern or the WHERE clause, so a leading prefix of a composite index
         // may (issue #11576). Tried only after every whole-key choice: an exact lookup beats a range, a UNIQUE one included.
         if (type != null && pattern.hasProperties() && !pattern.getProperties().isEmpty()) {
-          final Iterator<Identifiable> prefixIter = tryFindAndUseIndex(type, label, rowProperties, true);
+          final Iterator<Identifiable> prefixIter = tryFindAndUseIndex(type, label, currentInputResult, rowProperties, true);
           if (prefixIter != null)
             return prefixIter;
         }
@@ -974,7 +978,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         // OPTIMIZATION: no equality reaches an index, so a range or a STARTS WITH of the WHERE clause on an indexed property may
         // (issue #12664). Behind the permission asked above, like every other seek: whereFilter is not null when it has a range
         if (type != null && !rangeBounds.isEmpty()) {
-          final Iterator<Identifiable> rangeIter = tryRangeIndexSeek(type, label, currentInputResult);
+          final Iterator<Identifiable> rangeIter = tryRangeIndexSeek(type, label, currentInputResult, null);
           if (rangeIter != null)
             return rangeIter;
         }
@@ -1118,7 +1122,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     return lookup.trackScan(iter);
   }
 
-  private Iterator<Identifiable> tryFindAndUseIndex(final DocumentType type, final String label,
+  private Iterator<Identifiable> tryFindAndUseIndex(final DocumentType type, final String label, final Result currentInputResult,
       final Map<String, Object> rowProperties, final boolean prefixOnly) {
     // Property names in the order of the pattern, with the values resolved for this row
     final Map<String, Object> properties = new LinkedHashMap<>();
@@ -1144,7 +1148,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     final Object[] propertyValues = new Object[propertyNames.length];
     for (int i = 0; i < propertyNames.length; i++)
       propertyValues[i] = TemporalUtil.toIndexKey(properties.get(propertyNames[i]));
-    return seekChosenIndex(best, label, propertyNames, propertyValues);
+    return seekChosenIndex(best, type, label, propertyNames, propertyValues, currentInputResult);
   }
 
   /**
@@ -1198,14 +1202,20 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * profile, named after the type that DECLARES it: an inherited index reported under the queried type would name an index that
    * does not exist (issue #7021).
    */
-  private Iterator<Identifiable> seekChosenIndex(final IndexChoice choice, final String label, final String[] propertyNames,
-      final Object[] propertyValues) {
+  private Iterator<Identifiable> seekChosenIndex(final IndexChoice choice, final DocumentType type, final String label,
+      final String[] propertyNames, final Object[] propertyValues, final Result currentInputResult) {
     final TypeIndex index = choice.index();
+    // One row of a unique key is not to be improved on
+    if (!choice.wholeKey() || !index.isUnique()) {
+      final Iterator<Identifiable> range = tryNarrowerRange(type, label, currentInputResult, index, List.<Object[]>of(propertyValues));
+      if (range != null)
+        return range;
+    }
     if (choice.wholeKey()) {
       final Iterator<Identifiable> found = lookup.lookupByKey(index, label, propertyNames, propertyValues);
       // Only a lookup that answered is reported: a null leaves the scan in charge
       if (found != null)
-        usedIndexName = keySeekName(choice);
+        usedIndexNames.add(keySeekName(choice));
       return found;
     }
     // the keys around a DOUBLE or FLOAT value are read as the prefix is: up to MAX_ENTRIES whole, the rest streamed unless the
@@ -1216,7 +1226,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
             FloatingKeyBound.widenedKey(index.getKeyTypes(), propertyValues, true), readWhole) :
         lookup.prefixSeek(index, label, propertyValues, readWhole);
     if (seek != null)
-      usedIndexName = keySeekName(choice);
+      usedIndexNames.add(keySeekName(choice));
     return seek;
   }
 
@@ -1406,7 +1416,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       final Type[] keyTypes = best.index().getKeyTypes();
       for (int i = 0; i < propertyNames.length; i++)
         propertyValues[i] = RidTextKeys.keyFor(TemporalUtil.toIndexKey(equalityPredicates.get(propertyNames[i])), keyTypes, i);
-      return seekChosenIndex(best, label, propertyNames, propertyValues);
+      return seekChosenIndex(best, type, label, propertyNames, propertyValues, currentInputResult);
     }
 
     return prefixOnly ? null : tryInListIndexSeek(type, label, currentInputResult);
@@ -1443,7 +1453,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         final CypherReferencedVariables referenced = CypherReferencedVariables.of(element);
         if (referenced.referencesAny(List.of(variable)))
           return;
-        rowIndependent &= referenced.getNames().isEmpty();
+        rowIndependent &= referenced.getNames().isEmpty() && !LoadCSVRowContext.isReadBy(element);
       }
       seeks.add(new InListSeek(in, property.getPropertyName(), rowIndependent));
     } else if (expr instanceof LogicalExpression logical && logical.getOperator() == LogicalExpression.Operator.AND) {
@@ -1472,11 +1482,15 @@ public class MatchNodeStep extends AbstractExecutionStep {
     if (best == null)
       return null;
 
+    final Iterator<Identifiable> range = tryNarrowerRange(type, label, currentInputResult, best.index(), best.keys());
+    if (range != null)
+      return range;
+
     // No element can equal anything (an empty list, or only nulls): the predicate is never true
     final Iterator<Identifiable> seek = best.keys().isEmpty() ? Collections.emptyIterator() : lookup.seekKeys(best.index(), label, best.keys());
     // Only a seek that answered is reported: a null leaves the scan in charge
     if (seek != null)
-      usedIndexName = best.name();
+      usedIndexNames.add(best.name());
     return seek;
   }
 
@@ -1632,8 +1646,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * first vertex is returned, so a key the statement moves is not met again (issue #10251), and its candidates are cached like those
    * of the walk it replaces, so a vertex the statement creates for one row is not a candidate of the next (issue #6602). Between
    * bounds the row decides, each row would read the index as the rows before it left it: the walk, which is cached, answers.
+   *
+   * @param worthReading asked about the range found before it is read, null to read it whatever it holds
    */
-  private Iterator<Identifiable> tryRangeIndexSeek(final DocumentType type, final String label, final Result currentInputResult) {
+  private Iterator<Identifiable> tryRangeIndexSeek(final DocumentType type, final String label, final Result currentInputResult,
+      final BiPredicate<TypeIndex, NodeIndexRangeScan.KeyBounds> worthReading) {
     // The large range of the row before is done with, whatever answers this row: a small range, the walk or no bound at all.
     // Without this the addresses it holds stayed until the next large range or the end of the statement
     closeRangeFetcher();
@@ -1737,7 +1754,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       if (bounds == null) {
         // No key lies between the bounds (11.5 < n.i < 11.9 on an integer key): the predicates are true for no vertex
         candidatesDependOnTheRow |= dependsOnTheRow;
-        usedIndexName = rangeSeekName(index, property);
+        usedIndexNames.add(rangeSeekName(index, property));
         return Collections.emptyIterator();
       }
       if (bounds.lower() == null && bounds.upper() == null) {
@@ -1771,18 +1788,36 @@ public class MatchNodeStep extends AbstractExecutionStep {
     if (bestBounds == null) {
       // The walk answers this row. A statement whose rows the index never answers (a bound the key cannot be compared with, a
       // Cypher temporal value) must get the cached walk back, not read the whole label once per row
-      if (leftRowBoundToTheWalk && ++rangeSeeksGivenWay >= MAX_ROW_RANGE_SEEKS_GIVEN_WAY)
+      if (worthReading == null && leftRowBoundToTheWalk && ++rangeSeeksGivenWay >= MAX_ROW_RANGE_SEEKS_GIVEN_WAY)
         rangeSeekDeclined = true;
       return null;
     }
+
+    if (worthReading != null && !worthReading.test(bestIndex, bestBounds))
+      return null;
 
     final Iterator<Identifiable> seek = seekRange(type, bestIndex, label, bestBounds, readOnly, bestDependsOnTheRow);
     // Only a seek that answered is reported: a null leaves the scan in charge
     if (seek != null) {
       candidatesDependOnTheRow |= bestDependsOnTheRow;
-      usedIndexName = rangeSeekName(bestIndex, bestProperty);
+      usedIndexNames.add(rangeSeekName(bestIndex, bestProperty));
     }
     return seek;
+  }
+
+  /**
+   * The seek of a range of the WHERE filter that holds fewer entries than {@code keys} find, or null when none does: the keys are read
+   * then (issue #16308). Few keys are read without asking.
+   */
+  private Iterator<Identifiable> tryNarrowerRange(final DocumentType type, final String label, final Result currentInputResult,
+      final TypeIndex keyIndex, final List<Object[]> keys) {
+    if (rangeBounds.isEmpty() || rangeSeekDeclined
+        || IndexEntryEstimate.ofKeys(context, keyIndex, keys, IndexEntryEstimate.FEW) <= IndexEntryEstimate.FEW)
+      return null;
+    return tryRangeIndexSeek(type, label, currentInputResult, (index, bounds) -> {
+      final long entries = IndexEntryEstimate.ofRange(context, index, bounds);
+      return entries >= 0 && IndexEntryEstimate.ofKeys(context, keyIndex, keys, entries) > entries;
+    });
   }
 
   /** A range of one index that holds every vertex the WHERE can keep for the input row. */
@@ -2227,7 +2262,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     else if (dynamicIdExpression != null)
       builder.append(" [id: per-row]");
     // a node with no single type can seek several indexes, which the lookup names
-    String indexes = usedIndexName != null ? usedIndexName : lookup.getUsedIndexNames();
+    String indexes = !usedIndexNames.isEmpty() ? String.join(", ", usedIndexNames) : lookup.getUsedIndexNames();
     // A profile reports what ran, so a step no row reached names nothing there
     if (indexes == null && !candidatesSought && !context.isProfiling())
       indexes = plannedIndexNames();
@@ -2314,23 +2349,41 @@ public class MatchNodeStep extends AbstractExecutionStep {
 
     IndexChoice choice = bestKeyIndex(type, inline.keySet(), false);
     if (choice != null)
-      return plannedKeySeekName(choice, inline);
+      return withNarrowerRanges(type, choice, plannedKeySeekName(choice, inline));
     choice = bestKeyIndex(type, where.keySet(), false);
     if (choice != null)
-      return plannedKeySeekName(choice, where);
+      return withNarrowerRanges(type, choice, plannedKeySeekName(choice, where));
 
     for (final InListSeek seek : inListSeeks)
       if (!seek.rowIndependent() && singlePropertyIndex(type, seek.propertyName()) != null)
         return null; // the list of each row decides whether it is sought, and in which index
     final InListChoice inList = bestInListIndex(type, null);
     if (inList != null)
-      return inList.name();
+      return withNarrowerRanges(type, null, inList.name());
 
     choice = bestKeyIndex(type, inline.keySet(), true);
     if (choice != null)
-      return plannedKeySeekName(choice, inline);
+      return withNarrowerRanges(type, choice, plannedKeySeekName(choice, inline));
     choice = bestKeyIndex(type, where.keySet(), true);
-    return choice != null ? plannedKeySeekName(choice, where) : null;
+    return choice != null ? withNarrowerRanges(type, choice, plannedKeySeekName(choice, where)) : null;
+  }
+
+  /**
+   * The name of a seek with the ranges that are read in its place when they hold fewer entries ({@link #tryNarrowerRange}), which is
+   * known once the statement runs.
+   *
+   * @param choice the index of the key, null for an IN-list
+   */
+  private String withNarrowerRanges(final DocumentType type, final IndexChoice choice, final String seekName) {
+    if (seekName == null || choice != null && choice.wholeKey() && choice.index().isUnique())
+      return seekName;
+    final Set<String> ranges = new LinkedHashSet<>();
+    for (final RangeBound bound : rangeBounds) {
+      final TypeIndex index = rangeIndexOf(type, bound.propertyName());
+      if (index != null)
+        ranges.add(rangeSeekName(index, bound.propertyName()));
+    }
+    return ranges.isEmpty() ? seekName : seekName + ", or a narrower range of: " + String.join(", ", ranges);
   }
 
   /**

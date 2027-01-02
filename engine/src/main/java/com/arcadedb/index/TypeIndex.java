@@ -50,6 +50,7 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -220,8 +221,67 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   }
 
   /** The keys {@code keys} is to be looked up under, or null when it is the only one: see {@link EqualNumberKeys#of}. */
-  List<Object[]> equalNumberKeys(final Object[] keys) {
+  public List<Object[]> equalNumberKeys(final Object[] keys) {
     return EqualNumberKeys.of((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, keys);
+  }
+
+  /** Whether a lookup of {@code keys} can find, under one text, records of other numbers, see {@link #numbersOf}. */
+  public boolean mayFindOtherNumbers(final Object[] keys) {
+    return keys != null && EqualNumberKeys.mayFindOtherNumbers((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, keys);
+  }
+
+  /**
+   * Whether the record a lookup of {@code keys} found holds the large numbers of it, compared by {@code equality} (the value of the record
+   * first), or others with the same text (issue #16338).
+   */
+  public EqualNumberKeys.SoughtNumbers numbersOf(final RID rid, final Object[] keys, final BiPredicate<Object, Object> equality) {
+    return EqualNumberKeys.numbersOf((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, rid, keys, equality);
+  }
+
+  /**
+   * Whether two equal numbers can be under two keys of this index, an integer past 2^53 and the FLOAT holding the same number: only when
+   * it keys a property nothing declares (issue #16337).
+   */
+  public boolean mayHoldEqualNumbersApart() {
+    return EqualNumberKeys.hasUndeclaredKeys((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this);
+  }
+
+  /**
+   * The keys a number equal to one of {@code storedKey}, a key as this index stores it, can be under besides that one, or null when there
+   * is none (issue #16337): what a uniqueness check reads next to the key itself. A holder found under one of them holds the same value
+   * only when {@link #holdEqualNumbers} says so.
+   */
+  public List<Object[]> equalNumberStoredKeys(final Object[] storedKey) {
+    return EqualNumberKeys.ofStored((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, storedKey);
+  }
+
+  /** Whether the records hold equal numbers under the two stored keys, the second one of {@link #equalNumberStoredKeys} of the first. */
+  public boolean holdEqualNumbers(final RID rid1, final Object[] storedKey1, final RID rid2, final Object[] storedKey2) {
+    return EqualNumberKeys.holdEqualNumbers((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, rid1, storedKey1, rid2,
+        storedKey2);
+  }
+
+  /**
+   * The first record, other than {@code rid}, that holds in this index a number equal to one {@code rid} holds under {@code storedKey},
+   * under another key than that one; null when there is none. {@code storedKey} may still hold the numbers of the record.
+   */
+  public RID findHolderOfEqualNumber(final RID rid, final Object[] storedKey) {
+    final Object[] stored = EqualNumberKeys.storedKeyOf(storedKey);
+    final List<Object[]> otherKeys = equalNumberStoredKeys(stored);
+    if (otherKeys == null)
+      return null;
+    for (int i = 0; i < otherKeys.size(); i++) {
+      final Object[] otherKey = otherKeys.get(i);
+      try (final IndexCursor found = get(otherKey, -1)) {
+        while (found.hasNext()) {
+          final Identifiable next = found.next();
+          if (next != null && !next.getIdentity().equals(rid) && EqualNumberKeys.holdEqualNumbersInOneCommit(
+              (DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, rid, stored, next.getIdentity(), otherKey))
+            return next.getIdentity();
+        }
+      }
+    }
+    return null;
   }
 
   /** The entries of every key, each record once: a list indexed {@code BY ITEM} can hold both spellings of one number. */
@@ -1063,6 +1123,12 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   public Object[] convertLookupKeys(final Object[] keys) {
     checkIsValid();
     return getFirstUnderlyingIndex().convertLookupKeys(keys);
+  }
+
+  @Override
+  public Object[] convertWrittenKeys(final Object[] keys) {
+    checkIsValid();
+    return getFirstUnderlyingIndex().convertWrittenKeys(keys);
   }
 
   @Override

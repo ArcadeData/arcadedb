@@ -63,7 +63,12 @@ import com.arcadedb.query.opencypher.executor.steps.UnsatisfiableMatchStep;
 import com.arcadedb.query.opencypher.executor.steps.ZeroLengthPathStep;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
+import com.arcadedb.query.opencypher.planner.CypherExecutionPlanner;
+import com.arcadedb.query.opencypher.planner.ShortestPathOrder;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
+import com.arcadedb.query.opencypher.traversal.QuantifiedPathConditions;
+import com.arcadedb.query.opencypher.traversal.QuantifiedPathWalk;
+import com.arcadedb.query.opencypher.traversal.ShortestPathSearch;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.TypeIndex;
@@ -210,6 +215,7 @@ final class MatchStepBuilder {
     List<PathPattern> pathPatterns = matchClause.getPathPatterns().size() > 1
         ? reorderIndependentComponents(matchClause.getPathPatterns(), stepBeforeMatch == null && !isOptional ? null : boundVariables)
         : matchClause.getPathPatterns();
+    pathPatterns = ShortestPathOrder.ordered(whatAGroupReadsFirst(pathPatterns, boundVariables), matchClause, boundVariables);
     // Issue #15819: the checks taken out of the patterns that are not walked in the order written, and the prefixes of the split ones
     final List<DeferredPatternChecks> deferredChecks = new ArrayList<>(0);
     final Set<PathPattern> reversedPrefixes = Collections.newSetFromMap(new IdentityHashMap<>(0));
@@ -218,6 +224,7 @@ final class MatchStepBuilder {
       pathPatterns = splitWhereBothEndsAreLinked(pathPatterns, matchClause.hasWhereClause() ? matchClause.getWhereClause() : statement.getWhereClause(),
           boundVariables, reversedPrefixes);
     }
+    final List<BooleanExpression> postponedConditions = new ArrayList<>(0);
     // Never written back to the parsed clause: the patterns this clause walks back to front go in a copy
     boolean pathPatternsCopied = false;
 
@@ -323,77 +330,11 @@ final class MatchStepBuilder {
           currentStep = zeroPathStep;
         }
       } else if (pathPattern instanceof ShortestPathPattern) {
-        // Handle shortestPath or allShortestPaths patterns
-        final ShortestPathPattern shortestPathPattern = (ShortestPathPattern) pathPattern;
-        final NodePattern sourceNode = pathPattern.getFirstNode();
-        final NodePattern targetNode = pathPattern.getLastNode();
-        final String sourceVar = sourceNode.getVariable() != null ? sourceNode.getVariable() :
-            ("  src" + nextAnonymousId());
-        final String targetVar = targetNode.getVariable() != null ? targetNode.getVariable() :
-            ("  tgt" + nextAnonymousId());
-        final String pathVariable = pathPattern.hasPathVariable() ? pathPattern.getPathVariable() : null;
-
-        // The path variable is tracked once the ShortestPathStep that binds it is planned: the endpoints' node steps run before
-        // it, so a predicate on the path pushed into one of them read an unbound path and dropped every row (issue #11102)
-
-        // For shortestPath, both endpoints must be matched first
-        // Check both boundVariables (from previous MATCH clauses) and matchVariables (from earlier
-        // patterns in this same MATCH clause) to avoid re-matching already-bound variables
-
-        // Source node matching (if not already bound)
-        if (!boundVariables.contains(sourceVar) && !matchVariables.contains(sourceVar)) {
-          final InListValues sourceIdFilter = CypherExecutionPlan.extractIdFilter(whereClause, sourceVar);
-          final BooleanExpression sourcePushdown = filterPushdown.extractPushdownFilter(whereClause, sourceVar,
-              boundVariables, matchVariables, pushedConjuncts);
-          final MatchNodeStep sourceStep = FilterPushdown.takePushdown(new MatchNodeStep(sourceVar, sourceNode, context, sourceIdFilter,
-              sourcePushdown), pushedConjuncts);
-          if (currentStep != null) {
-            sourceStep.setPrevious(currentStep);
-          }
-          currentStep = sourceStep;
-          if (isOptional && matchChainStart == null)
-            matchChainStart = sourceStep;
-          matchVariables.add(sourceVar); // Track as bound for subsequent patterns
-        }
-
-        // Target node matching (if not already bound)
-        if (!boundVariables.contains(targetVar) && !matchVariables.contains(targetVar)) {
-          final InListValues targetIdFilter = CypherExecutionPlan.extractIdFilter(whereClause, targetVar);
-          final BooleanExpression targetPushdown = filterPushdown.extractPushdownFilter(whereClause, targetVar,
-              boundVariables, matchVariables, pushedConjuncts);
-          final MatchNodeStep targetStep = FilterPushdown.takePushdown(new MatchNodeStep(targetVar, targetNode, context, targetIdFilter,
-              targetPushdown), pushedConjuncts);
-          if (currentStep != null) {
-            targetStep.setPrevious(currentStep);
-          }
-          currentStep = targetStep;
-          if (isOptional && matchChainStart == null)
-            matchChainStart = targetStep;
-          matchVariables.add(targetVar); // Track as bound for subsequent patterns
-        }
-
-        // Now add the ShortestPathStep to compute the path. A WHERE conjunct on the path variable restricts the paths the search
-        // may answer, not only the one it found first (issue #13574)
-        final String relationshipVariable = ShortestPathStep.newRelationshipVariableOf(shortestPathPattern, boundVariables, matchVariables);
-        final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable, shortestPathPattern,
-            FilterPushdown.extractShortestPathPredicate(whereClause, pathVariable, relationshipVariable, boundVariables, matchVariables,
-                matchClause, statement), context);
-        if (currentStep != null) {
-          shortestStep.setPrevious(currentStep);
-        }
-        currentStep = shortestStep;
-        if (pathVariable != null) {
-          matchVariables.add(pathVariable);
-          shortestPathVariables.add(pathVariable);
-        }
-        if (relationshipVariable != null) {
-          matchVariables.add(relationshipVariable);
-          shortestPathVariables.add(relationshipVariable);
-        }
-
-        if (isOptional && matchChainStart == null) {
-          matchChainStart = shortestStep;
-        }
+        final ShortestPathSteps steps = planShortestPath((ShortestPathPattern) pathPattern, matchClause, whereClause, boundVariables,
+            matchVariables, shortestPathVariables, pushedConjuncts, currentStep, context);
+        currentStep = steps.last();
+        if (isOptional && matchChainStart == null)
+          matchChainStart = steps.first();
       } else {
         // Issue #740: drive a single-hop pattern from the edge type's own index when the endpoints are
         // unselective and the edge carries a full-key equality filter, mirroring the SQL FETCH FROM INDEX
@@ -619,7 +560,7 @@ final class MatchStepBuilder {
           final String relVar;
           if (relPattern instanceof QuantifiedPathPattern)
             // A quantified group binds no relationship of its own: its inner relationship variables are
-            // group variables bound to lists by QuantifiedPathStep, and it does its own isomorphism
+            // group variables bound to lists by QuantifiedPathWalk, and it does its own isomorphism
             // bookkeeping. Handing it a synthetic edge-tracking variable would register a name in
             // matchVariables that nothing ever binds.
             relVar = null;
@@ -686,19 +627,9 @@ final class MatchStepBuilder {
           if (relPattern instanceof QuantifiedPathPattern quantified) {
             // GQL Quantified Path Pattern, Phase B (issue #4531): a repeated inner sub-pattern that no
             // variable-length hop can express. Its inner variables surface here as group variables.
-            for (final String groupVariable : quantified.getGroupVariables())
-              if (!boundVariables.contains(groupVariable))
-                matchVariables.add(groupVariable);
-            // the edges of an anonymous inner relationship go on the row when another hop could walk them again (issue #14097)
-            final String[] anonymousRelationships = QuantifiedPathStep.anonymousRelationshipVariables(quantified,
-                hopNeedsEdgeTracking[i], this::nextAnonymousId);
-            if (anonymousRelationships != null)
-              for (final String hidden : anonymousRelationships)
-                if (hidden != null)
-                  matchVariables.add(hidden);
-            nextStep = new QuantifiedPathStep(effectiveSourceVar, effectiveTargetVar, pathVariable,
-                quantified, effectiveTargetNode, uniquenessScope,
-                clauseRelVariables, anonymousRelationships, pathPattern.getEffectivePathMode(), context);
+            nextStep = quantifiedPathStep(effectiveSourceVar, effectiveTargetVar, effectiveTargetNode, pathPattern, quantified,
+                pathPatterns, hopNeedsEdgeTracking[i], boundVariables, matchVariables, uniquenessScope, clauseRelVariables,
+                postponedConditions, context);
           } else if (relPattern.isVariableLength()) {
             // DFS, not BFS: DFS's active stack is bounded by maxHops regardless of branching
             // factor, while BFS's frontier queue must hold an entire level's children before it
@@ -754,6 +685,7 @@ final class MatchStepBuilder {
       }
     }
 
+    currentStep = appendFilters(postponedConditions, currentStep, context);
     for (final DeferredPatternChecks deferred : deferredChecks) {
       final FilterPropertiesStep deferredStep = new FilterPropertiesStep(new WhereClause(deferred.predicate()), context);
       deferredStep.setPrevious(currentStep);
@@ -794,6 +726,120 @@ final class MatchStepBuilder {
     publishUniquenessScope(uniquenessScope, matchVariables, shortestPathVariables);
 
     return currentStep;
+  }
+
+  /**
+   * The step of a quantified group, whose variables are added to {@code matchVariables}, for either builder.
+   *
+   * @param hopNeedsEdgeTracking whether another hop of the clause could walk a relationship of the group again: the ones without a
+   *                             variable go on the row then (issue #14097)
+   * @param postponedConditions  receives the conditions of the group that read a name the clause binds after it (#15593): they are to
+   *                             be tested once the patterns of the clause are matched, see {@link #appendFilters}
+   */
+  QuantifiedPathStep quantifiedPathStep(final String sourceVariable, final String targetVariable, final NodePattern targetNode,
+      final PathPattern path, final QuantifiedPathPattern group, final List<PathPattern> pathPatterns, final boolean hopNeedsEdgeTracking,
+      final Set<String> boundVariables, final Set<String> matchVariables, final Set<String> uniquenessScope,
+      final Set<String> clauseRelVariables, final List<BooleanExpression> postponedConditions, final CommandContext context) {
+    final Set<String> boundLater = new HashSet<>();
+    for (final PathPattern other : pathPatterns)
+      CypherExecutionPlanner.addNamesOf(other, boundLater);
+    boundLater.removeAll(matchVariables);
+    final String pathVariable = path.hasPathVariable() ? path.getPathVariable() : null;
+    if (pathVariable != null)
+      // On the row from the first hop on, but not whole
+      boundLater.add(pathVariable);
+    boundLater.removeAll(boundVariables);
+    group.getGroupVariables().forEach(boundLater::remove);
+
+    final QuantifiedPathConditions conditions = QuantifiedPathConditions.of(group, false, sourceVariable, targetVariable, boundLater);
+    QuantifiedPathWalk.Lists lists = QuantifiedPathWalk.Lists.of(group,
+        QuantifiedPathWalk.anonymousRelationshipVariables(group, hopNeedsEdgeTracking, this::nextAnonymousId));
+    if (conditions.hasPostponed()) {
+      lists = lists.allNamed(() -> "  grp" + nextAnonymousId());
+      postponedConditions.add(conditions.postponed(false, lists.nodes(), lists.relationships()));
+    }
+    for (final String[] names : List.of(lists.nodes(), lists.relationships()))
+      for (final String name : names)
+        if (name != null && !boundVariables.contains(name))
+          matchVariables.add(name);
+    return new QuantifiedPathStep(sourceVariable, targetVariable, pathVariable, group, lists, conditions, targetNode, uniquenessScope,
+        clauseRelVariables, path.getEffectivePathMode(), context);
+  }
+
+  /** {@code lastStep} followed by a filter for each of {@code conditions}. */
+  static AbstractExecutionStep appendFilters(final List<BooleanExpression> conditions, final AbstractExecutionStep lastStep,
+      final CommandContext context) {
+    AbstractExecutionStep current = lastStep;
+    for (final BooleanExpression condition : conditions) {
+      final FilterPropertiesStep filter = new FilterPropertiesStep(new WhereClause(condition), context);
+      filter.setPrevious(current);
+      current = filter;
+    }
+    return current;
+  }
+
+  /** The steps of a shortest path: the first one of them, which is the only one when nothing is asked of its ends, and the last. */
+  record ShortestPathSteps(AbstractExecutionStep first, AbstractExecutionStep last) {
+  }
+
+  /**
+   * Plans a {@code shortestPath()} or {@code allShortestPaths()} pattern: its two ends are matched first, then the path between them
+   * is searched. The names it binds are added to {@code matchVariables}, and the ones the search binds to {@code shortestPathVariables}.
+   *
+   * @param where the WHERE its conditions are pushed down from
+   */
+  ShortestPathSteps planShortestPath(final ShortestPathPattern pattern, final MatchClause matchClause, final WhereClause where,
+      final Set<String> boundVariables, final Set<String> matchVariables, final List<String> shortestPathVariables,
+      final Set<BooleanExpression> pushedConjuncts, final AbstractExecutionStep currentStep, final CommandContext context) {
+    final NodePattern sourceNode = pattern.getFirstNode();
+    final NodePattern targetNode = pattern.getLastNode();
+    final String sourceVar = sourceNode.getVariable() != null ? sourceNode.getVariable() : "  src" + nextAnonymousId();
+    final String targetVar = targetNode.getVariable() != null ? targetNode.getVariable() : "  tgt" + nextAnonymousId();
+    final String pathVariable = pattern.hasPathVariable() ? pattern.getPathVariable() : null;
+
+    // The path variable is tracked once the ShortestPathStep that binds it is planned: the endpoints' node steps run before
+    // it, so a predicate on the path pushed into one of them read an unbound path and dropped every row (issue #11102)
+    final AbstractExecutionStep source = planShortestPathEnd(sourceVar, sourceNode, where, boundVariables, matchVariables, pushedConjuncts,
+        currentStep, context);
+    final AbstractExecutionStep target = planShortestPathEnd(targetVar, targetNode, where, boundVariables, matchVariables, pushedConjuncts,
+        source != null ? source : currentStep, context);
+
+    // A WHERE conjunct on the path variable restricts the paths the search may answer, not only the one it found first (issue #13574)
+    final String relationshipVariable = ShortestPathSearch.newRelationshipVariableOf(pattern, boundVariables, matchVariables);
+    final ShortestPathStep search = new ShortestPathStep(sourceVar, targetVar, pathVariable, pattern,
+        FilterPushdown.extractShortestPathPredicate(where, pathVariable, relationshipVariable, boundVariables, matchVariables, matchClause,
+            statement), context);
+    final AbstractExecutionStep before = target != null ? target : source != null ? source : currentStep;
+    if (before != null)
+      search.setPrevious(before);
+    for (final String variable : new String[] { pathVariable, relationshipVariable })
+      if (variable != null) {
+        matchVariables.add(variable);
+        shortestPathVariables.add(variable);
+      }
+    return new ShortestPathSteps(source != null ? source : target != null ? target : search, search);
+  }
+
+  /**
+   * The step that finds an end of a shortest path, or checks what the pattern asks of one that is bound already (#15593); null when
+   * there is nothing to check.
+   */
+  private AbstractExecutionStep planShortestPathEnd(final String variable, final NodePattern node, final WhereClause where,
+      final Set<String> boundVariables, final Set<String> matchVariables, final Set<BooleanExpression> pushedConjuncts,
+      final AbstractExecutionStep currentStep, final CommandContext context) {
+    final boolean bound = boundVariables.contains(variable) || matchVariables.contains(variable);
+    if (bound && !node.hasLabels() && !node.hasDynamicLabels() && !node.hasProperties())
+      return null;
+    final MatchNodeStep step = FilterPushdown.takePushdown(new MatchNodeStep(variable, node, context,
+        CypherExecutionPlan.extractIdFilter(where, variable),
+        filterPushdown.extractPushdownFilter(where, variable, boundVariables, matchVariables, pushedConjuncts)), pushedConjuncts);
+    step.setVariableAlreadyBound(bound);
+    if (currentStep != null)
+      step.setPrevious(currentStep);
+    // OPTIONAL MATCH nulls what its clause binds, and is not to null what the row had before it
+    if (!bound)
+      matchVariables.add(variable);
+    return step;
   }
 
   /** Whether a pattern of {@code matchClause} is a shortestPath() / allShortestPaths() pattern. */
@@ -844,7 +890,7 @@ final class MatchStepBuilder {
       // No pattern is built for this clause, so the refusal shortestPath() gives a relationship variable bound before it, a
       // query error that no empty answer may hide, is asked here (issue #13944)
       if (pathPattern instanceof ShortestPathPattern shortestPathPattern)
-        ShortestPathStep.newRelationshipVariableOf(shortestPathPattern, boundVariables, matchVariables);
+        ShortestPathSearch.newRelationshipVariableOf(shortestPathPattern, boundVariables, matchVariables);
       if (pathPattern.hasPathVariable())
         matchVariables.add(pathPattern.getPathVariable());
       for (final NodePattern node : pathPattern.getNodes())
@@ -995,7 +1041,7 @@ final class MatchStepBuilder {
       return null;
 
     final List<EdgeIndexSeedPlanner.TypeSeek> seeks = EdgeIndexSeedPlanner.planSeeks(context.getDatabase().getSchema(),
-        rel.getTypes(), predicates, rangePredicates);
+        rel.getTypes(), predicates, rangePredicates, new StatisticsProvider(database));
     if (seeks == null)
       return null;
 
@@ -2076,6 +2122,54 @@ final class MatchStepBuilder {
     return rebuild(pathPatterns, ordered);
   }
 
+  /**
+   * Puts the parts a quantified group reads before the part of the group (#16375): its conditions prune the walk then, which may have no
+   * upper bound, and are judged on every trail of the graph otherwise. Only parts no node joins to the group are moved, together with
+   * the ones they are joined to, and only when they read nothing that is not bound there yet.
+   */
+  private static List<PathPattern> whatAGroupReadsFirst(final List<PathPattern> pathPatterns, final Set<String> boundVariables) {
+    if (pathPatterns.size() < 2)
+      return pathPatterns;
+    List<PathPattern> ordered = pathPatterns;
+    // From the last, so that what a part needs stands before it when the part is moved itself
+    for (int i = pathPatterns.size() - 2; i >= 0; i--) {
+      final PathPattern reader = pathPatterns.get(i);
+      if (reader.getRelationships().stream().noneMatch(QuantifiedPathPattern.class::isInstance))
+        continue;
+      final CypherReferencedVariables read = CypherReferencedVariables.of(reader);
+      if (!read.isComplete())
+        continue;
+      for (final PathPattern other : CypherExecutionPlanner.patternsApartFrom(reader, ordered, boundVariables)) {
+        final int position = ordered.indexOf(reader);
+        final Set<String> names = new HashSet<>();
+        CypherExecutionPlanner.addNamesOf(other, names);
+        names.removeAll(boundVariables);
+        if (ordered.indexOf(other) < position || !read.referencesAny(names))
+          continue;
+
+        final List<PathPattern> moved = new ArrayList<>(ordered.subList(position, ordered.size()));
+        moved.removeAll(CypherExecutionPlanner.patternsApartFrom(other, ordered, boundVariables));
+        final Set<String> known = new HashSet<>(boundVariables);
+        for (final PathPattern before : ordered.subList(0, position))
+          CypherExecutionPlanner.addNamesOf(before, known);
+        for (final PathPattern part : moved)
+          CypherExecutionPlanner.addNamesOf(part, known);
+        boolean readsOnlyKnown = true;
+        for (final PathPattern part : moved) {
+          final CypherReferencedVariables ofPart = CypherReferencedVariables.of(part);
+          readsOnlyKnown &= ofPart.isComplete() && known.containsAll(ofPart.getNames());
+        }
+        if (!readsOnlyKnown)
+          continue;
+        final List<PathPattern> reordered = new ArrayList<>(ordered);
+        reordered.removeAll(moved);
+        reordered.addAll(position, moved);
+        ordered = reordered;
+      }
+    }
+    return ordered;
+  }
+
   private static List<PathPattern> rebuild(final List<PathPattern> pathPatterns,
       final Iterable<List<Integer>> ordered) {
     final List<PathPattern> result = new ArrayList<>(pathPatterns.size());
@@ -2168,8 +2262,22 @@ final class MatchStepBuilder {
       final RelationshipPattern rel = part.getRelationship(i);
       if (rel.hasWhereExpression() || !readsOnlyEarlierClauses(rel.getProperties(), outerBound))
         return true;
+      if (rel instanceof QuantifiedPathPattern group && readsVariables(group, outerBound))
+        return true;
     }
     return false;
+  }
+
+  /** {@link #readsVariables(PathPattern, Set)} of what a quantified group repeats, whose conditions may read its own names as well. */
+  private static boolean readsVariables(final QuantifiedPathPattern group, final Set<String> outerBound) {
+    final Set<String> known = new HashSet<>(outerBound);
+    known.addAll(group.getGroupVariables());
+    if (readsVariables(group.getInnerPattern(), known))
+      return true;
+    if (group.getInnerWhere() == null)
+      return false;
+    final CypherReferencedVariables read = CypherReferencedVariables.freeOf(group.getInnerWhere());
+    return !read.isComplete() || !known.containsAll(read.getNames());
   }
 
   /**
@@ -2212,8 +2320,8 @@ final class MatchStepBuilder {
 
   /**
    * A pattern part is <i>structurally pure</i> when it carries no inline node/relationship properties,
-   * no dynamic labels, and no inline relationship WHERE. Only these constructs can embed an expression
-   * that references another part's variable, so a pure part can never depend on a sibling part and is
+   * no dynamic labels, no inline relationship WHERE, and no such thing inside a quantified group. Only these
+   * constructs can embed an expression that references another part's variable, so a pure part can never depend on a sibling part and is
    * always safe to reorder. Static labels, relationship types, direction and variable-length bounds do
    * not reference row variables and are ignored.
    */
@@ -2226,6 +2334,8 @@ final class MatchStepBuilder {
     for (int i = 0; i < part.getRelationshipCount(); i++) {
       final RelationshipPattern rel = part.getRelationship(i);
       if (rel.hasProperties() || rel.getPropertiesParameterName() != null || rel.hasWhereExpression())
+        return false;
+      if (rel instanceof QuantifiedPathPattern group && (group.getInnerWhere() != null || !isStructurallyPure(group.getInnerPattern())))
         return false;
     }
     return true;

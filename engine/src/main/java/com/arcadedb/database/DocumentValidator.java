@@ -40,6 +40,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.Collection;
 import java.util.Date;
 import java.util.Iterator;
@@ -1850,6 +1851,10 @@ public class DocumentValidator {
    * under that implementation; {@link LocalDate}: DATE by default) is compared with the bound read as the write path reads the
    * same text into it, a wall clock, to the nanosecond (issue #15352).
    * <p>
+   * A DATE held as a {@link Date} or a {@link Calendar} is compared by the day it stores with the day the write path stores for
+   * the text of the bound ({@link #boundAsDay}): read in the zone of the JVM, a bound that names a day was the evening before
+   * east of UTC, and the day itself was above its own MAX (issue #16381).
+   * <p>
    * Any other value is compared as a {@link Date}: by milliseconds and, for a type that stores finer digits (DATETIME_MICROS,
    * DATETIME_NANOS), by those digits when both fall in the same millisecond (issue #14249). A zone offset is a whole number of
    * seconds, so the part of an instant below the millisecond is the same in every frame either side may be read in.
@@ -1860,12 +1865,35 @@ public class DocumentValidator {
       return time.compareTo(boundAsWallClock(document, p, bound, side, false));
     if (fieldValue instanceof LocalDate date)
       return date.atStartOfDay().compareTo(boundAsWallClock(document, p, bound, side, true));
+    if (p.getType() == Type.DATE && (fieldValue instanceof Date || fieldValue instanceof Calendar))
+      // the day the record stores against the day the bound names: a time of day either of them carries is not stored
+      return Long.compare(DateUtils.dateToEpochDays(fieldValue), boundAsDay(document, p, bound, side));
 
     final int byMillis = boundAsDate(document, p, fieldValue, "value").compareTo(boundAsDate(document, p, bound, side));
     final Type type = p.getType();
     if (byMillis != 0 || (type != Type.DATETIME_MICROS && type != Type.DATETIME_NANOS))
       return byMillis;
     return Integer.compare(nanosBelowTheMillisecond(document, fieldValue), nanosBelowTheMillisecond(document, bound));
+  }
+
+  /**
+   * The day a MIN or MAX bound of a DATE held as a {@link Date} or a {@link Calendar} names: the one the write path stores when it
+   * is given the same text, so a value written as the text of its own bound is never outside it (issue #16381). An all-digits bound
+   * stays the instant it has always been read as, epoch milliseconds, and is the UTC day of it.
+   * <p>
+   * The bound was accepted by {@link #unreadableBound}, which reads it as an instant. A text only that reading takes is the UTC
+   * day of that instant, so a bound accepted then never fails a write now.
+   */
+  private static long boundAsDay(final Document document, final Property p, final String bound, final String side) {
+    if (FileUtils.isLong(bound))
+      return Math.floorDiv(Long.parseLong(bound), DateUtils.MS_IN_A_DAY);
+    try {
+      return DateUtils.dateToEpochDays(Type.convert(document.getDatabase(), bound, Date.class, p));
+    } catch (final IllegalArgumentException e) {
+      // a bound the declaration accepted, read without the property, whose day is before the first one the write path takes
+      // (within a day of the first instant a Date holds): the day of the instant it was accepted as, so it never fails a write
+      return Math.floorDiv(boundAsDate(document, p, bound, side).getTime(), DateUtils.MS_IN_A_DAY);
+    }
   }
 
   /**

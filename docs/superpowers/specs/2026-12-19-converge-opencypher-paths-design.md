@@ -254,13 +254,33 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - A label the row tells, `(n:$(row.label))`, is resolved for each left row by `MultiTypeIndexNestedLoopJoin`, which seeks or walks the types of that label only. Where the rows do not hold what the label reads before the node is reached, the label is a filter.
    - A node whose label another node tells is not what a pattern starts from when it can start elsewhere: finding it first reads, and asks the user for, every type.
    - A value that is no label, `(n:$(5))`, keeps the statement on the steps (`VALUE_THAT_IS_NO_LABEL`), which say so to the first row that reaches it, before they look for a vertex.
-   - A label read from the clock or a random value, `(n:$(toString(date())))`, keeps the statement on the steps too (`LABEL_KNOWN_ONLY_AS_IT_RUNS`): the clock of a statement starts when it runs, not when it is planned.
+   - A label read from the clock, a random value or the line of a `LOAD CSV` (`linenumber()`, `file()`), `(n:$(toString(date())))`, keeps the statement on the steps too (`LABEL_KNOWN_ONLY_AS_IT_RUNS`): the clock of a statement starts when it runs, not when it is planned. The line belongs to the row, though no variable names it. A run of `MATCH` clauses that calls `linenumber()` or `file()` anywhere stays on the steps for the same reason (new route `LINE_OF_A_CSV`, found by the review of #16346): the plan of a run tested such a filter before the row was at hand and lost the rows.
    - Nodes that tell each other's labels are entered by any of them, as no order serves them all.
    - The types of a resolved label are refused as written ones are, whether a row reaches the pattern or not: time-series types, and types the user may not read. The steps refused them only once a row did.
    - `NODE_WHERE_OR_DYNAMIC_LABELS` and `ANONYMOUS_NODE_PROPERTIES` are gone, and so are `NODE_PROPERTIES_PARAMETER` and `RELATIONSHIP_PROPERTIES_PARAMETER`, which nothing could reach: the parser refuses `(n $props)` and `[r $props]` in a `MATCH`.
-9. Quantified path patterns (line 303). Deletes `QuantifiedPathStep`.
+9. Quantified path patterns (line 303).
+
+   **Done in step 5e:** a group, `(a)((m)-[r:R]->(n) WHERE r.w > 1){1,3}(b)`, is planned as a `QuantifiedExpand`. `QUANTIFIED_PATH` is gone.
+
+   - The search is one class, `QuantifiedPathWalk`, for the operator and the step. It walks from either end, so a group is found from its right end by an index.
+   - The conditions of a group are sorted by when the names they read are known (`QuantifiedPathConditions`): while a repetition is matched, at the far end of the walk, or on the finished row, one repetition at a time. The step does the same, which fixes wrong answers: a property map or a `WHERE` inside the group that read the other end, a later part of the pattern, or a later name of its own repetition was judged before that name had a value, and lost rows. A name written twice in the group, `((m)-[r]->(n)-[s]->(m))`, did not have to be one node. A condition that can fail, `10 / n.x > 1`, is not judged before the ones written before it.
+   - A name of a group that names something else in the same run too keeps the run on the steps (`GROUP_NAME_BOUND_TWICE`): each group binds it anew, so what reads it depends on the order of the walks.
+   - `(()-[:R {w: b.x}]->())+` is a group now. The parser read it as `-[:R*]->`, whose filter still finds no value for a name bound later.
+   - A condition judged late does not prune the walk. So a group with no upper bound is not walked from an end that costs it a condition the other end would judge: that other end is found on its own, crossed with the rows, and walked from. With an upper bound, plans from the other nodes are compared by cost.
+   - `QuantifiedPathStep` stays, as a thin step over the same search: a statement on the steps for another reason can hold a group too. It goes with the last step.
 10. `shortestPath`/`allShortestPaths` (line 279). Deletes `ShortestPathStep`.
-11. The routes the items above left (step 5g): `DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE`, `RELATIONSHIP_FILTER_READS_THE_PATTERN`, `NAME_BOUND_BY_LATER_CLAUSE`, `FILTER_JOINS_ON_A_PATH`, `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `FUNCTION_THAT_MAY_WRITE`, `MATCH_AFTER_COMMITTED_BATCHES`, `UNKNOWN_COLUMNS_OF_A_CALL`.
+
+   **Done in step 5f:** the search is planned as a `ShortestPathJoin`. `SHORTEST_PATH` is gone.
+
+   - The search is one class, `ShortestPathSearch`, for the operator, the step and the expression `shortestPath(...)`.
+   - It joins no pattern to another. Its two ends are nodes like any other, found by the plan, and the search runs on the rows that hold both, always from the left end. So a statement with one is always planned by its runs, whose parts are joined one after the other.
+   - A `WHERE` on the path limits the search. What else it reads is bound first, wherever the clause writes it (`ShortestPathOrder`, which the steps ask too). Before, `p = shortestPath(...), (c) WHERE length(p) > c.min` only filtered the one path found, and gave another answer than with `(c)` written first. A `WHERE` of a later clause filters the path that was found.
+   - Each search runs as soon as the rows hold its ends and what it waits for, so none is repeated for the ends of a later one. The parts that limit an end come before it. A hop no condition is on, and that leads to no end, comes after the searches, which it would only repeat, and so does a group that reads the path.
+   - Two searches that wait for each other run in the order they are written, the first one after the ends of the other that it reads, on both paths.
+   - A search whose path or relationship name is bound twice in the run keeps the steps, which refuse it (`RELATIONSHIP_BOUND_BEFORE`).
+   - Fixed on both paths: labels, properties and `WHERE` on an end that was bound already were not checked, the variable of a fixed relationship was a list, and a pattern of more than one relationship is refused as in Neo4j.
+   - `ShortestPathStep` stays, as a thin step over the same search, as `QuantifiedPathStep` does. It goes with the last step.
+11. The routes the items above left (step 5g): `DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE`, `RELATIONSHIP_FILTER_READS_THE_PATTERN`, `NAME_BOUND_BY_LATER_CLAUSE`, `FILTER_JOINS_ON_A_PATH`, `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `FUNCTION_THAT_MAY_WRITE`, `MATCH_AFTER_COMMITTED_BATCHES`, `UNKNOWN_COLUMNS_OF_A_CALL`, `LINE_OF_A_CSV`, `GROUP_NAME_BOUND_TWICE`.
 
 **Last step: delete the gate and the legacy `MATCH` machinery.** This removes `MatchNodeStep`, `MatchRelationshipStep` and `MatchStepBuilder`, and the optimizer-failure fallback to the legacy path goes with them. See "Open" below.
 

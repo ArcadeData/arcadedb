@@ -1067,7 +1067,9 @@ public class CypherExecutionPlan {
 
     if (subqueryPlans != null) {
       subqueryPlans.chainBuilt();
-      if (canRunAgain(rootStep, seedStep) && seedValuesCannotChangeThePlan(correlation))
+      // Apart from the names of the seed, the build reads its values only to seed a count push-down from a vertex. Where that is the
+      // one thing missing the next row may get the push-down, so the chain is not kept (issue #16004)
+      if (canRunAgain(rootStep, seedStep) && !correlation.isPushDownDeniedByValue())
         seededChain = new SeededChain(Set.copyOf(seedNames), outerContext, context, seedStep, rootStep);
     }
 
@@ -1105,21 +1107,6 @@ public class CypherExecutionPlan {
         return false;
       step = previous;
     }
-    return true;
-  }
-
-  /**
-   * Whether the chain built for this seed row is the chain every other row with the same names would get. Apart from the
-   * names, the build reads the seed only in the correlated count push-downs, and only to ask whether a read name holds a
-   * vertex ({@link CountStarShapeDetector#boundVertexRid}): a chain built where one holds null or a scalar may have been denied
-   * a push-down the next row would get, so it is not kept.
-   */
-  private boolean seedValuesCannotChangeThePlan(final SeedCorrelation correlation) {
-    if (!correlation.isSeedable() || !correlation.isCorrelated())
-      return true;
-    for (final String name : correlation.readNames())
-      if (CountStarShapeDetector.boundVertexRid(database, CountStarShapeDetector.boundElement(correlation.boundValue(name))) == null)
-        return false;
     return true;
   }
 
@@ -1226,7 +1213,7 @@ public class CypherExecutionPlan {
     if (statement.getSkip() != null || statement.getLimit() != null)
       return null;
 
-    // Declined for an earlier outer row with the same names, and the values cannot change that (issue #12136)
+    // Declined for an earlier outer row with the same names, and not for the value it held (issues #12136, #16004)
     final SubqueryPlans plans = SubqueryPlans.of(outerContext);
     final SubqueryPlans subqueryPlans = plans != null && plans.runsChainsAgain() ? plans : null;
     if (subqueryPlans != null && seedRow != null && seedRow.getPropertyNames().equals(countRowsPushDownDeclinedFor))
@@ -1250,7 +1237,7 @@ public class CypherExecutionPlan {
 
     final AbstractExecutionStep countStep = tryCountPushDown(context, true, correlation);
     if (countStep == null) {
-      if (subqueryPlans != null && seedRow != null && seedValuesCannotChangeThePlan(correlation))
+      if (subqueryPlans != null && seedRow != null && !correlation.isPushDownDeniedByValue())
         countRowsPushDownDeclinedFor = Set.copyOf(seedRow.getPropertyNames());
       return null;
     }
@@ -1334,6 +1321,7 @@ public class CypherExecutionPlan {
 
     private final Result      seedRow;
     private final Set<String> readNames;
+    private       boolean     pushDownDeniedByValue;
 
     private SeedCorrelation(final Result seedRow, final Set<String> readNames) {
       this.seedRow = seedRow;
@@ -1358,6 +1346,19 @@ public class CypherExecutionPlan {
     /** The value the outer row bound {@code name} to. */
     Object boundValue(final String name) {
       return seedRow.getProperty(name);
+    }
+
+    /** Records that a count push-down could start from the seeded name the body reads, if the row had bound it to a vertex. */
+    void denyPushDownByValue() {
+      pushDownDeniedByValue = true;
+    }
+
+    /**
+     * Whether only the value of this row, a null or a scalar, kept the body from a count push-down: a row with the same names and a
+     * vertex gets it. False when the body has no such push-down, whatever the row holds (issue #16004).
+     */
+    boolean isPushDownDeniedByValue() {
+      return pushDownDeniedByValue;
     }
   }
 

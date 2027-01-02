@@ -25,6 +25,7 @@ import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.engine.PaginatedComponentFile;
+import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.PageCorruptionException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.index.IndexCursor;
@@ -33,24 +34,30 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import java.io.File;
 import java.io.RandomAccessFile;
+import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.logging.Level;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -957,6 +964,239 @@ class LSMTreeCompactionAtomicityTest {
         if (typeIndex().get(new Object[] { i }).hasNext())
           ++found;
       return found;
+    }
+  }
+
+  /**
+   * A process killed in the middle of an incremental round leaves the pages of that round in the compacted file, past the ones the
+   * header publishes. The rollback of a failed round (#4946) lives in RAM, so the reopened database took the page count from the size of
+   * the file, and the next round started after those pages and published them: a series with no root page, which every later lookup of
+   * the index failed on ("invalid content position 0 is &lt; of 21"), while CHECK DATABASE reported nothing.
+   */
+  // Regression: #16394
+  @Nested
+  class KilledCompactionRound extends TestHelper {
+    private static final String TYPE_NAME = "Killed";
+    private static final int    PAGE_SIZE = 4_096;
+    private static final int    ROUND     = 3_000;
+
+    @BeforeEach
+    void configure() {
+      // the compactions of the test are the explicit ones, and incremental
+      GlobalConfiguration.INDEX_COMPACTION_MIN_PAGES_SCHEDULE.setValue(0);
+      database.getConfiguration().setValue(GlobalConfiguration.INDEX_COMPACTION_MIN_PAGES_SCHEDULE, 0);
+    }
+
+    @Override
+    protected boolean isCheckingDatabaseIntegrity() {
+      // one test damages the index on purpose, the others check it themselves
+      return false;
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "true,true", "true,false", "false,true", "false,false" })
+    void theNextRoundsWriteOverThePagesOfTheKilledOne(final boolean unique, final boolean killedHalfWay) throws Exception {
+      createType(unique);
+      insert(0, ROUND);
+      compact();
+      insert(ROUND, ROUND);
+      compactAndKill(killedHalfWay);
+
+      LSMTreeIndexCompacted compacted = bucketIndex().getMutableIndex().getSubIndex();
+      final int publishedPages = compacted.getPublishedTotalPages();
+      assertThat(compacted.getTotalPages()).as("the killed round left pages behind").isGreaterThan(publishedPages + 1);
+      assertEveryKeyFound(0, 2 * ROUND);
+
+      // a key the unpublished series holds, and the published one does not
+      delete(ROUND + 7);
+      insert(2 * ROUND, ROUND);
+      compact();
+      compacted = bucketIndex().getMutableIndex().getSubIndex();
+      assertThat(compacted.getSeriesCount()).as("the published series and the one of the round after the kill").isEqualTo(2);
+      assertHealthy(3 * ROUND, unique);
+
+      insert(3 * ROUND, ROUND);
+      compact();
+      assertThat(bucketIndex().getMutableIndex().getSubIndex().getSeriesCount()).isEqualTo(3);
+      assertHealthy(4 * ROUND, unique);
+
+      reopenDatabase();
+      assertHealthy(4 * ROUND, unique);
+    }
+
+    @Test
+    void aSecondKillLeavesNothingBehindEither() throws Exception {
+      createType(true);
+      insert(0, ROUND);
+      compact();
+      insert(ROUND, ROUND);
+      compactAndKill(true);
+      delete(ROUND + 7);
+      compactAndKill(true);
+
+      compact();
+      assertThat(bucketIndex().getMutableIndex().getSubIndex().getSeriesCount()).isEqualTo(2);
+      assertHealthy(2 * ROUND, true);
+    }
+
+    /** An index rebuilt with no entries has a compacted file that publishes 0 pages and holds only its header page. */
+    @Test
+    void theFirstRoundAfterARebuildWithNoEntriesIsKilled() throws Exception {
+      createType(true);
+      database.command("sql", "REBUILD INDEX `" + typeIndex().getName() + "`");
+      final LSMTreeIndexCompacted empty = bucketIndex().getMutableIndex().getSubIndex();
+      assertThat(empty).as("the rebuild attaches a compacted file").isNotNull();
+      assertThat(empty.getPublishedTotalPages()).isLessThan(2);
+
+      insert(0, 2 * ROUND);
+      compactAndKill(true);
+      delete(ROUND + 7);
+      compact();
+      assertHealthy(2 * ROUND, true);
+    }
+
+    /** What a header page the storage returned as zeros published is unknown: nothing may be written over it. */
+    @Test
+    void aBlankHeaderPageFailsTheRound() throws Exception {
+      createType(true);
+      insert(0, ROUND);
+      compact();
+      insert(ROUND, ROUND);
+
+      final File file = compactedFile();
+      database.close();
+      final byte[] before;
+      try (final RandomAccessFile raw = new RandomAccessFile(file, "rw")) {
+        raw.write(new byte[PAGE_SIZE]);
+      }
+      before = Files.readAllBytes(file.toPath());
+      database = factory.open();
+
+      final LSMTreeIndex index = bucketIndex();
+      assertThat(index.scheduleCompaction()).isTrue();
+      assertThatThrownBy(index::compact).isInstanceOf(PageCorruptionException.class).hasMessageContaining("page 0");
+      assertThat(Files.readAllBytes(file.toPath())).as("the compacted file").isEqualTo(before);
+    }
+
+    /** The state an index is left in by a version that published the pages of a killed round. */
+    @Test
+    void checkDatabaseReportsASeriesWithNoRootPageAndFixRebuildsIt() throws Exception {
+      createType(true);
+      insert(0, ROUND);
+      compact();
+      final int rootOfSecondSeries = bucketIndex().getMutableIndex().getSubIndex().getTotalPages();
+      insert(ROUND, ROUND);
+      compact();
+
+      final File file = compactedFile();
+      database.close();
+      try (final RandomAccessFile raw = new RandomAccessFile(file, "rw")) {
+        raw.seek((long) rootOfSecondSeries * PAGE_SIZE);
+        raw.write(new byte[PAGE_SIZE]);
+      }
+      database = factory.open();
+
+      assertThat(bucketIndex().checkIntegrity()).anySatisfy(
+          problem -> assertThat(problem).contains("page " + rootOfSecondSeries).contains("never written"));
+      final Result check = database.command("sql", "CHECK DATABASE").next();
+      assertThat(check.<Collection<String>>getProperty("corruptedIndexes")).contains(bucketIndex().getName());
+
+      database.command("sql", "CHECK DATABASE FIX");
+      assertThat(bucketIndex().checkIntegrity()).isEmpty();
+      assertEveryKeyFound(0, 2 * ROUND);
+    }
+
+    /**
+     * Runs a round and kills the process once it wrote a complete series, before the swap. {@code halfWay} takes the file to where a
+     * kill in the middle of the series finds it: the root page, written last, reads as zeros, and the last data page is torn.
+     */
+    private void compactAndKill(final boolean halfWay) throws Exception {
+      final DatabaseInternal db = (DatabaseInternal) database;
+      final File file = compactedFile();
+      final int publishedPages = Math.max(1, bucketIndex().getMutableIndex().getSubIndex().getPublishedTotalPages());
+      final AtomicBoolean killed = new AtomicBoolean();
+      LSMTreeIndexCompactor.setCompactionTestHook(compacted -> {
+        db.kill();
+        killed.set(true);
+        throw new IOException("killed");
+      });
+      try {
+        new LSMTreeIndexCompactor().compact(bucketIndex());
+      } catch (final Exception e) {
+        // what the killed instance does from here on reaches no file
+        if (!killed.get())
+          throw e;
+      } finally {
+        LSMTreeIndexCompactor.setCompactionTestHook(null);
+      }
+      assertThat(killed).as("the round reached the kill").isTrue();
+      database.close();
+
+      if (halfWay)
+        try (final RandomAccessFile raw = new RandomAccessFile(file, "rw")) {
+          raw.seek((long) publishedPages * PAGE_SIZE);
+          raw.write(new byte[PAGE_SIZE]);
+          raw.setLength(raw.length() - PAGE_SIZE / 2);
+        }
+      database = factory.open();
+    }
+
+    private void assertHealthy(final int keys, final boolean unique) {
+      assertThat(bucketIndex().checkIntegrity()).isEmpty();
+      assertEveryKeyFound(0, ROUND + 7);
+      assertThat(typeIndex().get(new Object[] { ROUND + 7 }).hasNext()).as("the deleted key").isFalse();
+      assertEveryKeyFound(ROUND + 8, keys);
+      assertThat(typeIndex().countEntries()).isEqualTo(keys - 1L);
+      if (unique)
+        assertThatThrownBy(() -> insert(ROUND + 8, 1)).isInstanceOf(DuplicatedKeyException.class);
+      final Result check = database.command("sql", "CHECK DATABASE").next();
+      assertThat(check.<Number>getProperty("totalErrors").longValue()).isZero();
+      assertThat(check.<Collection<String>>getProperty("corruptedIndexes")).isNullOrEmpty();
+    }
+
+    private void assertEveryKeyFound(final int from, final int to) {
+      for (int i = from; i < to; i++) {
+        final IndexCursor cursor = typeIndex().get(new Object[] { i });
+        assertThat(cursor.hasNext()).as("key %d", i).isTrue();
+        cursor.next();
+        assertThat(cursor.hasNext()).as("a second entry of key %d", i).isFalse();
+      }
+    }
+
+    private File compactedFile() {
+      return new File(((DatabaseInternal) database).getFileManager()
+          .getFile(bucketIndex().getMutableIndex().getSubIndex().getFileId()).getFilePath());
+    }
+
+    private void compact() throws Exception {
+      final LSMTreeIndex index = bucketIndex();
+      assertThat(index.scheduleCompaction()).isTrue();
+      assertThat(index.compact()).isTrue();
+    }
+
+    private void createType(final boolean unique) {
+      database.getSchema().buildDocumentType().withName(TYPE_NAME).withTotalBuckets(1).create().createProperty("eid", Type.INTEGER);
+      database.getSchema().buildTypeIndex(TYPE_NAME, new String[] { "eid" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(unique)
+          .withPageSize(PAGE_SIZE).create();
+    }
+
+    private void delete(final int key) {
+      database.transaction(() -> database.command("sql", "DELETE FROM " + TYPE_NAME + " WHERE eid = ?", key));
+    }
+
+    private void insert(final int from, final int count) {
+      database.transaction(() -> {
+        for (int i = from; i < from + count; i++)
+          database.newDocument(TYPE_NAME).set("eid", i).save();
+      });
+    }
+
+    private TypeIndex typeIndex() {
+      return database.getSchema().getType(TYPE_NAME).getIndexesByProperties("eid").getFirst();
+    }
+
+    private LSMTreeIndex bucketIndex() {
+      return (LSMTreeIndex) typeIndex().getIndexesOnBuckets()[0];
     }
   }
 }

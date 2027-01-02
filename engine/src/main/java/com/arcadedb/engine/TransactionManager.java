@@ -2425,6 +2425,22 @@ public class TransactionManager {
     }
   }
 
+  /** Whether the only segment of a page covers its whole content region, so applying it leaves no byte of what the page held. */
+  private static boolean isFullPageImage(final WALFile.WALPage txPage, final int segments, final PaginatedComponentFile file) {
+    return segments == 1 && txPage.changesFrom == BasePage.PAGE_HEADER_SIZE
+        && txPage.changesTo - txPage.changesFrom + 1 == file.getPageSize() - BasePage.PAGE_HEADER_SIZE;
+  }
+
+  /**
+   * Issue #16394: a leader killed in the middle of an index compaction keeps the pages it wrote past the published ones. Back as a
+   * replica it receives the pages the next leader wrote in the same place, and its own can have the higher version: skipped as older,
+   * the replicated image was lost and the leftover was published in its place.
+   */
+  private boolean isNeverRewrittenOncePublished(final WALFile.WALPage txPage) {
+    return database.getSchema().getFileByIdIfExists(txPage.fileId) instanceof PaginatedComponent component
+        && component.isNeverRewrittenOncePublished(txPage.pageNumber);
+  }
+
   /**
    * @param reached receives every page the loop reaches, null when nothing is marked: applied, re-applied at an equal version, and
    *                skipped as strictly older too (the mark goes before the skip, spec 6.2: a replay of an entry a crash interrupted
@@ -2520,7 +2536,10 @@ public class TransactionManager {
             .log(this, Level.FINE, "-- checking page %s versionInLog=%d versionInDB=%d", null, pageId, txPage.currentPageVersion,
                 page.getVersion());
 
-        if (txPage.currentPageVersion < page.getVersion()) {
+        final boolean replacesLeftover = txPage.currentPageVersion < page.getVersion() && tx.forceApply
+            && isFullPageImage(txPage, lastSegment - firstSegment, file) && isNeverRewrittenOncePublished(txPage);
+
+        if (txPage.currentPageVersion < page.getVersion() && !replacesLeftover) {
           // Always skip OLDER pages instead of aborting the entire transaction. During Raft state machine
           // replay or crash recovery, a partial apply may have written some pages but not others. Skipping
           // only the superseded pages (instead of throwing ConcurrentModificationException and aborting the
@@ -2586,8 +2605,7 @@ public class TransactionManager {
           // #4510 reasoning below). It is how a writer that committed a page WITHOUT the WAL, and could not wait for that
           // page to reach the disk, makes it durable: LSMVectorIndex.build() writes such pages again through the WAL as
           // full images (issue #11238). Any other entry over a gap still stops the replay.
-          final boolean fullPageImage = lastSegment - firstSegment == 1 && txPage.changesFrom == BasePage.PAGE_HEADER_SIZE
-              && txPage.changesTo - txPage.changesFrom + 1 == file.getPageSize() - BasePage.PAGE_HEADER_SIZE;
+          final boolean fullPageImage = isFullPageImage(txPage, lastSegment - firstSegment, file);
           if (!tx.forceApply && !fullPageImage) {
             LogManager.instance().log(this, Level.WARNING,
                 "Cannot apply changes to the database because modified page %s version in WAL (%d) does not match with existent version (%d) fileId=%d",
@@ -2668,6 +2686,9 @@ public class TransactionManager {
           // entry on the page failed with a false WAL version gap. The image is final from here on (the listeners below only read
           // it, and the next entry on the page starts from a copy), so the cache shares its array, as a commit does (#8492).
           modifiedPage.markPublished();
+          if (replacesLeftover)
+            // the cache keeps the newer of two versions, and the leftover has the newer one
+            applyPageManager.removePageFromCache(modifiedPage.getPageId());
           applyPageManager.putPageInReadCache(new CachedPage(modifiedPage, true));
         } finally {
           applyPageManager.endVersionPublication(applyStripe);

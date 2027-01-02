@@ -22,6 +22,7 @@ import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
@@ -31,8 +32,10 @@ import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
+import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 
@@ -45,6 +48,7 @@ import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.planner.KnownLabels;
 
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -76,6 +80,7 @@ public class LogicalPlan {
    */
   private final Map<String, LogicalNode> patternNodes;
   private final List<LogicalRelationship> relationships;
+  private final List<LogicalShortestPath> shortestPaths = new ArrayList<>(0);
   // By identity: see isAPathOfItsOwn()
   private final Set<LogicalRelationship> pathsOfOneHop = Collections.newSetFromMap(new IdentityHashMap<>());
   private final List<WhereClause> whereFilters;
@@ -262,7 +267,7 @@ public class LogicalPlan {
       patternNodes.put(nodeVars[i], merged);
       addLabelGroups(nodeVars[i], np);
       // A nameless node that no relationship reaches is found by its properties, which are predicates on the name the plan makes up
-      if (variable != null || relPatterns.isEmpty() && np.hasProperties())
+      if (variable != null || (relPatterns.isEmpty() || pathPattern instanceof ShortestPathPattern) && np.hasProperties())
         nodes.put(nodeVars[i], merged);
 
       // Every occurrence's own property map is lowered, not just the merged one: two occurrences
@@ -275,6 +280,10 @@ public class LogicalPlan {
     // Each hop of a path the plan assembles binds what the path is made of, under a name the plan makes up when it has none
     final String path = pathPattern.hasPathVariable() && !unreadPaths.contains(pathPattern.getPathVariable()) ?
         pathPattern.getPathVariable() : null;
+    if (pathPattern instanceof ShortestPathPattern search) {
+      shortestPaths.add(new LogicalShortestPath(search, nodeVars[0], nodeVars[1], path, clauseIndex));
+      return;
+    }
     final boolean assembled = path != null && isAssembled(pathPattern);
     final List<LogicalRelationship> hops = assembled ? new ArrayList<>(relPatterns.size()) : null;
     final List<String> ownNames = assembled ? new ArrayList<>(relPatterns.size()) : null;
@@ -299,8 +308,8 @@ public class LogicalPlan {
           variable,
           nodeVars[i],
           nodeVars[i + 1],
-          relPattern.getTypes(),
-          relPattern.getDirection(),
+          relPattern instanceof QuantifiedPathPattern group ? typesOf(group) : relPattern.getTypes(),
+          relPattern instanceof QuantifiedPathPattern group ? directionOf(group) : relPattern.getDirection(),
           relPattern.getProperties(),
           relPattern.getMinHops(),
           relPattern.getMaxHops(),
@@ -318,6 +327,26 @@ public class LogicalPlan {
     if (assembled)
       namedPaths.add(new NamedPath(path, List.of(nodeVars), List.copyOf(hops),
           pathPattern.needsAcyclicPathCheck(), List.copyOf(ownNames)));
+  }
+
+  /** Every type a relationship of the group can have, none when one of its hops takes any. */
+  private static List<String> typesOf(final QuantifiedPathPattern group) {
+    final Set<String> types = new LinkedHashSet<>();
+    for (final RelationshipPattern relationship : group.getInnerPattern().getRelationships()) {
+      if (!relationship.hasTypes())
+        return List.of();
+      types.addAll(relationship.getTypes());
+    }
+    return List.copyOf(types);
+  }
+
+  /** The direction the hops of the group share, or both. */
+  private static Direction directionOf(final QuantifiedPathPattern group) {
+    final Direction direction = group.getInnerPattern().getRelationship(0).getDirection();
+    for (final RelationshipPattern relationship : group.getInnerPattern().getRelationships())
+      if (relationship.getDirection() != direction)
+        return Direction.BOTH;
+    return direction;
   }
 
   /**
@@ -612,6 +641,11 @@ public class LogicalPlan {
    */
   public List<LogicalRelationship> getRelationships() {
     return relationships;
+  }
+
+  /** The shortest paths of the pattern, in the order they are written: {@link #getRelationships()} leaves them out. */
+  public List<LogicalShortestPath> getShortestPaths() {
+    return shortestPaths;
   }
 
   /** Whether the relationship is a path pattern by itself, and no path before it names one of its nodes. */

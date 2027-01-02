@@ -25,6 +25,8 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.serializer.BinaryComparator;
+import com.arcadedb.index.IndexException;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -43,6 +45,7 @@ import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
+import com.arcadedb.query.opencypher.ast.ListExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.executor.ReadFirstIndexCursor;
@@ -53,6 +56,7 @@ import com.arcadedb.utility.RidHashSet;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
@@ -91,6 +95,15 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
    * {@link #explain}, so that a PROFILE does not report a seek where the label was scanned (issue #11890).
    */
   private volatile String labelScanReason;
+  /**
+   * The ranges the same WHERE puts on other indexes, each of which holds every row of the answer: an execution reads the one with fewer
+   * entries than the seek finds (issue #16308). How many either holds depends on the values the statement runs with.
+   */
+  private List<NodeIndexRangeScan> rangeAlternatives = List.of();
+  /** See {@link #membershipFilter(InListValues)}: made by the first run that needs it, a plan is shared by the statements that run it. */
+  private volatile BooleanExpression membershipFilter;
+  /** The range the calling thread's last execution read in place of the seek, null when it read the seek; for the PROFILE after it. */
+  private final ThreadLocal<String> servedByRange = new ThreadLocal<>();
   /** Whether the statement can write a key of the index, see {@link #setStatementWritesKey}. */
   private boolean statementWritesKey;
 
@@ -128,6 +141,170 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
 
   public BooleanExpression getWhereFilter() {
     return whereFilter;
+  }
+
+  /** Gives the seek the ranges of other indexes it can be served from. */
+  public void setRangeAlternatives(final List<NodeIndexRangeScan> rangeAlternatives) {
+    this.rangeAlternatives = rangeAlternatives;
+  }
+
+  public List<NodeIndexRangeScan> getRangeAlternatives() {
+    return rangeAlternatives;
+  }
+
+  /**
+   * The range to read in place of {@code seek}, null for the seek itself: few entries are read without asking.
+   */
+  private NodeIndexRangeScan narrowerRange(final CommandContext context, final Seek seek) {
+    if (rangeAlternatives.isEmpty() || !seek.scan() && !seek.readable())
+      return null;
+    if (seek.scan()) {
+      // It reads the whole label: any range is less
+      final long vertices = context.getDatabase().countType(label, true);
+      return NodeIndexRangeScan.narrowerThan(context, rangeAlternatives, cap -> vertices);
+    }
+    final long few = IndexEntryEstimate.ofKeys(context, seek.index(), seek.keys(), IndexEntryEstimate.FEW);
+    if (few <= IndexEntryEstimate.FEW)
+      return null;
+    return NodeIndexRangeScan.narrowerThan(context, rangeAlternatives,
+        cap -> IndexEntryEstimate.ofKeys(context, seek.index(), seek.keys(), cap));
+  }
+
+  /**
+   * What a range scan reads in place of its range: the entries of the keys of this seek, when they are fewer than {@code entries}
+   * (issue #16308); null when they are not, or the index cannot tell.
+   */
+  NodeIndexRangeScan.Range narrowerThan(final CommandContext context, final long entries) {
+    final Seek seek;
+    try {
+      seek = resolveSeek(context);
+    } catch (final IndexException e) {
+      // A concurrent DDL took this index away: the scan answers without it
+      return null;
+    }
+    if (seek == null || seek.scan())
+      return null;
+    if (seek.readable()) {
+      final long found = IndexEntryEstimate.ofKeys(context, seek.index(), seek.keys(), entries);
+      if (found < 0 || found >= entries)
+        return null;
+    } else if (!seek.keys().isEmpty())
+      return null;
+    return NodeIndexRangeScan.Range.ofKeys(seek.index(), seek.inherited(), () -> new KeyEntries(context, seek));
+  }
+
+  /** The entries of every key of a seek, each record once, a cursor open at a time. */
+  private static final class KeyEntries implements IndexCursor {
+    private final CommandContext context;
+    private final Seek           seek;
+    private final WorkGuard      guard;
+    private       int            nextKey;
+    private       IndexCursor    current;
+    private       Identifiable   next;
+    private       Object[]       nextKeys;
+    private       Identifiable   record;
+    private       Object[]       recordKeys;
+    // Two keys can find one record: the keys around a value, the two texts of a number, a value the list repeats
+    private       RidHashSet         seen;
+    private       OperationHeapLimit seenHeapLimit;
+
+    private KeyEntries(final CommandContext context, final Seek seek) {
+      this.context = context;
+      this.seek = seek;
+      this.guard = WorkGuard.forCommandDeadline(context);
+      if (seek.keys().size() > 1) {
+        seenHeapLimit = OperationHeapLimit.of(context, "record addresses", "NodeIndexRangeScan");
+        seen = new RidHashSet();
+      }
+    }
+
+    @Override
+    public boolean hasNext() {
+      while (next == null) {
+        if (current == null) {
+          if (nextKey == seek.keys().size())
+            return false;
+          guard.check();
+          // Whole keys are read with their records against one committed state, as the seek reads them (#9397)
+          if (nextKey == 0 && seek.wholeKey() && !seek.widened()) {
+            current = ConsistentKeyLookup.lookupCursorForQuery(context.getDatabase(), seek.index(), seek.keys());
+            if (current != null)
+              nextKey = seek.keys().size();
+          }
+          if (current == null)
+            current = openCursor(seek.index(), seek.wholeKey(), seek.widened(), seek.keys().get(nextKey++));
+        }
+        while (next == null && current.hasNext()) {
+          final Identifiable entry = current.next();
+          if (entry == null || seen != null && !seen.add(entry.getIdentity()))
+            continue;
+          if (seen != null)
+            seenHeapLimit.charge(RidHashSet.BYTES_PER_ENTRY);
+          next = entry;
+          nextKeys = current.getKeys();
+        }
+        if (next == null) {
+          current.close();
+          current = null;
+        }
+      }
+      return true;
+    }
+
+    @Override
+    public Identifiable next() {
+      if (!hasNext())
+        throw new NoSuchElementException();
+      record = next;
+      recordKeys = nextKeys;
+      next = null;
+      return record;
+    }
+
+    @Override
+    public Object[] getKeys() {
+      return recordKeys;
+    }
+
+    @Override
+    public long estimateSize() {
+      return -1L;
+    }
+
+    @Override
+    public Iterator<Identifiable> iterator() {
+      return this;
+    }
+
+    @Override
+    public Identifiable getRecord() {
+      return record;
+    }
+
+    @Override
+    public BinaryComparator getComparator() {
+      return current != null ? current.getComparator() : null;
+    }
+
+    @Override
+    public byte[] getBinaryKeyTypes() {
+      return seek.index().getBinaryKeyTypes();
+    }
+
+    @Override
+    public void close() {
+      nextKey = seek.keys().size();
+      next = null;
+      if (current != null) {
+        current.close();
+        current = null;
+      }
+      if (seenHeapLimit != null) {
+        seenHeapLimit.release();
+        seenHeapLimit = null;
+        seen = null;
+      }
+    }
   }
 
   /**
@@ -195,8 +372,18 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
 
         final Seek seek = resolveSeek(context);
         labelScanReason = seek != null ? seek.scanReason() : null;
+        servedByRange.remove();
         if (seek == null) {
           finished = true;
+          return;
+        }
+        final NodeIndexRangeScan range = narrowerRange(context, seek);
+        if (range != null) {
+          labelScanReason = null;
+          servedByRange.set(range.getIndexName());
+          // The keys narrow what the filters above the seek decide on: the range is held to what they stand for
+          scan = range.executeFiltered(context, nRecords,
+              scanFilter(seek.scan() ? seek.scanTrailing() : seek.keys().getFirst().length - 1, context));
           return;
         }
         if (seek.scan()) {
@@ -495,20 +682,39 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
    * the prefix seek whatever filter runs above it.
    */
   private BooleanExpression scanFilter(final int trailing, final CommandContext context) {
-    BooleanExpression filter = null;
-    if (propertyValue instanceof InListValues inList) {
-      final PropertyAccessExpression property = new PropertyAccessExpression(variable, propertyName);
-      for (final Expression element : inList.getValues()) {
+    BooleanExpression filter = propertyValue instanceof InListValues inList ?
+        membershipFilter(inList) :
+        equalityOf(propertyName, propertyValue, context);
+    for (int i = 1; i <= trailing; i++)
+      filter = new LogicalExpression(LogicalExpression.Operator.AND, filter, equalityOf(indexProperties.get(i), keyValues.get(i), context));
+    return whereFilter == null ? filter : new LogicalExpression(LogicalExpression.Operator.AND, filter, whereFilter);
+  }
+
+  /**
+   * The membership of an IN-list. One for every run of the operator, as it depends on nothing of the run: a context keeps the values of an
+   * IN by its expression until the statement ends, so an expression per run would keep a list for each row of a cartesian product.
+   */
+  private BooleanExpression membershipFilter(final InListValues inList) {
+    BooleanExpression filter = membershipFilter;
+    if (filter != null)
+      return filter;
+    final PropertyAccessExpression property = new PropertyAccessExpression(variable, propertyName);
+    final List<Expression> values = inList.getValues();
+    boolean oneKeyEach = values.size() > 1;
+    for (int i = 0; i < values.size() && oneKeyEach; i++)
+      oneKeyEach = !inList.isWholeList(values.get(i));
+    // One membership, looked up in a hash: a list of thousands of keys as a chain of OR is as many comparisons for each vertex
+    if (oneKeyEach)
+      filter = new InExpression(property, List.of(new ListExpression(values, inList.toString())));
+    else
+      for (final Expression element : values) {
         final BooleanExpression match = inList.isWholeList(element) ?
             new InExpression(property, List.of(element)) :
             new ComparisonExpression(property, ComparisonExpression.Operator.EQUALS, element);
         filter = filter == null ? match : new LogicalExpression(LogicalExpression.Operator.OR, filter, match);
       }
-    } else
-      filter = equalityOf(propertyName, propertyValue, context);
-    for (int i = 1; i <= trailing; i++)
-      filter = new LogicalExpression(LogicalExpression.Operator.AND, filter, equalityOf(indexProperties.get(i), keyValues.get(i), context));
-    return whereFilter == null ? filter : new LogicalExpression(LogicalExpression.Operator.AND, filter, whereFilter);
+    membershipFilter = filter;
+    return filter;
   }
 
   /** The equality of a property with a value of the seek, a parameter reference of an inline map read as the value it is bound to. */
@@ -573,9 +779,21 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
    * refuses with the same exception. It reads through the raw readers on purpose: what it answers only chooses how the statement is
    * run, never what the statement answers, so a count a concurrent DDL left short costs a plan, not a row (issue #14062).
    *
-   * @return the entries the seek finds, or {@code cap} when it reads that many or more
+   * @return the entries the seek finds, those of the narrowest {@link #setRangeAlternatives range} when they are fewer, or {@code cap} when
+   * it reads that many or more
    */
   public long countEntries(final CommandContext context, final long cap) {
+    long fewest = countOwnEntries(context, cap);
+    for (final NodeIndexRangeScan alternative : rangeAlternatives)
+      try {
+        fewest = alternative.countEntries(context, fewest);
+      } catch (final IndexException e) {
+        // Taken away by a concurrent DDL: the seek does without it too
+      }
+    return fewest;
+  }
+
+  long countOwnEntries(final CommandContext context, final long cap) {
     // a cap below one leaves nothing to read, and a lookup limit below zero would mean no limit at all
     if (cap < 1L)
       return cap;
@@ -636,7 +854,19 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
       sb.append(", read by NodeByLabelScan: ").append(scanReason);
     sb.append(", cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
-    sb.append("]\n");
+    sb.append("]");
+    if (!rangeAlternatives.isEmpty()) {
+      final String served = servedByRange.get();
+      if (served != null)
+        sb.append(" [served by the narrower range: ").append(served).append("]");
+      else {
+        sb.append(" [or a narrower range of:");
+        for (final NodeIndexRangeScan alternative : rangeAlternatives)
+          sb.append(" ").append(alternative.getIndexName());
+        sb.append("]");
+      }
+    }
+    sb.append("\n");
 
     return sb.toString();
   }

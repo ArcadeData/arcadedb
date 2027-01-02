@@ -80,7 +80,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
@@ -188,9 +187,10 @@ public final class CypherEagernessAnalyzer {
   // pattern that is not a reference to a bound variable, and the relationship types. A MERGE after them looks the entities of its
   // pattern up once per row, so it finds only what the rows before it created (issue #14569). The CREATE clauses and the
   // CALL { ... } bodies that run once per row add to it as well, and a MATCH after any of them is weighed against it (issue #14496)
-  private final List<MergedNode>     mergedNodes;
-  private final Set<String>          mergedRelationshipTypes;
-  private       boolean              mergesAnyRelationshipType = false;
+  private final CreatedEntities      created = new CreatedEntities();
+  // The same for the bodies of the CALL { ... } IN TRANSACTIONS clauses, null when there is none. Such a call hands its rows on batch by
+  // batch, as they commit, and a body after it reads what the batches so far committed: the MATCH of a body is not weighed against them
+  private       CreatedEntities      batchCreated;
   // The types among them that belong to a MERGE, which looks its relationships up besides creating them (issue #16291)
   private final Set<String>          lookedUpRelationshipTypes;
   // The property reads of the clauses planned since the last barrier that evaluate an expression per row (a WITH, an UNWIND,
@@ -251,8 +251,6 @@ public final class CypherEagernessAnalyzer {
       nonRecordVariables = new HashSet<>();
       projectedProperties = new HashMap<>();
       mergeKeyPairs = new HashSet<>();
-      mergedNodes = new ArrayList<>();
-      mergedRelationshipTypes = new HashSet<>();
       lookedUpRelationshipTypes = new HashSet<>();
     } else {
       pendingPropertyReads = Collections.emptySet();
@@ -262,8 +260,6 @@ public final class CypherEagernessAnalyzer {
       nonRecordVariables = Collections.emptySet();
       projectedProperties = Collections.emptyMap();
       mergeKeyPairs = Collections.emptySet();
-      mergedNodes = Collections.emptyList();
-      mergedRelationshipTypes = Collections.emptySet();
       lookedUpRelationshipTypes = Collections.emptySet();
     }
   }
@@ -300,6 +296,35 @@ public final class CypherEagernessAnalyzer {
    * statement, which every row looks up by its labels, from one that is only created or that is found through a relationship.
    */
   private record MergedNode(Set<String> labels, Set<String> upsertKeys, boolean lookedUp) {
+  }
+
+  /** What clauses planned since the last barrier create. The collections are allocated by the first creation. */
+  private static final class CreatedEntities {
+    private List<MergedNode> nodes             = List.of();
+    private Set<String>      relationshipTypes = Set.of();
+    private boolean          anyRelationshipType;
+
+    private void addNode(final MergedNode node) {
+      if (nodes.isEmpty())
+        nodes = new ArrayList<>();
+      nodes.add(node);
+    }
+
+    private void addRelationshipTypes(final Collection<String> types) {
+      if (relationshipTypes.isEmpty())
+        relationshipTypes = new HashSet<>();
+      relationshipTypes.addAll(types);
+    }
+
+    private boolean isEmpty() {
+      return nodes.isEmpty() && relationshipTypes.isEmpty() && !anyRelationshipType;
+    }
+
+    private void clear() {
+      nodes = List.of();
+      relationshipTypes = Set.of();
+      anyRelationshipType = false;
+    }
   }
 
   /**
@@ -549,10 +574,9 @@ public final class CypherEagernessAnalyzer {
     mergeKeyPairs.clear();
     mergePending = false;
     deletePending = false;
-    mergedNodes.clear();
-    mergedRelationshipTypes.clear();
+    created.clear();
+    batchCreated = null;
     lookedUpRelationshipTypes.clear();
-    mergesAnyRelationshipType = false;
     pendingPropertyReads.clear();
     pendingMatchReads.clear();
     pendingLabelReads.clear();
@@ -1015,7 +1039,7 @@ public final class CypherEagernessAnalyzer {
         || mergeClause.hasOnMatchSet())
       return;
     final PathPattern pathPattern = mergeClause.getPathPattern();
-    observeCreatedPatterns(List.of(pathPattern), boundVariables, pathPattern.isSingleNode(), true);
+    observeCreatedPatterns(created, List.of(pathPattern), boundVariables, pathPattern.isSingleNode(), true);
   }
 
   /**
@@ -1043,8 +1067,9 @@ public final class CypherEagernessAnalyzer {
     if (mergeClause == null || mergeClause.getPathPattern() == null || !createsAnything())
       return false;
     final PathPattern pathPattern = mergeClause.getPathPattern();
-    return readsCreated(pathPattern, boundVariables,
-        pathPattern.isSingleNode() && !mergeClause.hasOnCreateSet() && !mergeClause.hasOnMatchSet())
+    final boolean upsert = pathPattern.isSingleNode() && !mergeClause.hasOnCreateSet() && !mergeClause.hasOnMatchSet();
+    return readsCreated(created, pathPattern, boundVariables, upsert, false)
+        || batchCreated != null && readsCreated(batchCreated, pathPattern, boundVariables, upsert, false)
         || createsSubtypeOfLookedUp(pathPattern, boundVariables);
   }
 
@@ -1061,28 +1086,255 @@ public final class CypherEagernessAnalyzer {
    * @param boundVariables the names already bound when this clause runs
    */
   public boolean needsBarrierForCreatedReads(final MatchClause matchClause, final Set<String> boundVariables) {
-    if (matchClause == null || !createsAnything())
-      return false;
-    final List<PathPattern> patterns = new ArrayList<>();
-    final CypherExpressionWalker.Visitor collector = new CypherExpressionWalker.Visitor() {
-      @Override
-      public void visit(final Expression expression) {
-        // only the patterns matter
-      }
+    return readsCreated(created, matchClause, boundVariables)
+        || batchCreated != null && readsCreated(batchCreated, matchClause, boundVariables);
+  }
 
-      @Override
-      public void visitPattern(final PathPattern pattern) {
-        patterns.add(pattern);
+  private boolean readsCreated(final CreatedEntities entities, final MatchClause matchClause, final Set<String> boundVariables) {
+    if (matchClause == null || entities.isEmpty())
+      return false;
+    final CreatedReadDetector detector = new CreatedReadDetector(entities);
+    detector.weighMatch(matchClause, boundVariables != null ? boundVariables : Set.of());
+    return detector.found[0];
+  }
+
+  /**
+   * True when a clause other than a MATCH needs the barrier in FRONT of it because an expression it evaluates per row, or a MATCH of a
+   * {@code CALL { ... }} body, reads what a clause before it creates for the rows it has handed over, with no barrier since: the
+   * {@code EXISTS} / {@code COUNT} / {@code COLLECT} subqueries, the pattern predicates and the pattern comprehensions of a WITH, an
+   * UNWIND, a SET, the values a CREATE or a MERGE writes, the clauses of a FOREACH and of a {@code CALL} body, at any depth, and the
+   * RETURN of that body. {@code UNWIND range(1, 250) AS i MERGE (p:P {id: i}) WITH COUNT { MATCH (b:P) } AS n RETURN sum(n)} answered
+   * 42500 where Neo4j answers 62500 (issues #16350, #16379). It is what {@link #needsBarrierForDeletedReads(ClauseEntry, Set)} is for
+   * the deletions.
+   * <p>
+   * The pattern a CREATE or a MERGE writes is no read here: the lookup of a MERGE, which has an exemption of its own, is weighed by the
+   * overloads for a MERGE, a FOREACH and a subquery. What a {@code CALL { ... } IN TRANSACTIONS} creates is not weighed either: its rows
+   * come batch by batch, as the batches commit, and an expression after it reads what was committed so far.
+   *
+   * @param boundVariables the names already bound when this clause runs
+   */
+  public boolean needsBarrierForCreatedReads(final ClauseEntry entry, final Set<String> boundVariables) {
+    if (entry == null || created.isEmpty() || entry.getType() == ClauseEntry.ClauseType.MATCH)
+      return false;
+    final CreatedReadDetector detector = new CreatedReadDetector(created);
+    final Set<String> bound = boundVariables != null ? new HashSet<>(boundVariables) : new HashSet<>();
+    if (entry.getType() == ClauseEntry.ClauseType.WITH) {
+      // an aggregation has read every row when its WHERE, ORDER BY, SKIP and LIMIT run
+      final WithClause withClause = entry.getTypedClause();
+      detector.weighWith(withClause, bound, !withClause.hasAggregations());
+    } else
+      walkBodyClause(entry, bound, new HashSet<>(), Set.of(), detector);
+    return detector.found[0];
+  }
+
+  /**
+   * {@link #needsBarrierForCreatedReads(ClauseEntry, Set)} for what a statement evaluates per row after its last clause: the items of its
+   * RETURN, its statement-level WHERE and, as a top-k sort evaluates its key when a row arrives, its ORDER BY. It is what
+   * {@link #needsBarrierForDeletedReadsInReturn} is for the deletions.
+   *
+   * @param boundVariables the names bound when the RETURN runs
+   */
+  public boolean needsBarrierForCreatedReadsInReturn(final CypherStatement statement, final Set<String> boundVariables) {
+    if (statement == null || created.isEmpty())
+      return false;
+    final CreatedReadDetector detector = new CreatedReadDetector(created);
+    final ReturnClause returnClause = statement.getReturnClause();
+    detector.weighResult(statement, boundVariables != null ? boundVariables : Set.of(),
+        returnClause == null || !returnClause.hasAggregations());
+    return detector.found[0];
+  }
+
+  /**
+   * Finds a pattern that reads one of the {@code entities} created since the last barrier, in the expressions of a clause, in the body of
+   * a subquery expression and in the clauses of a {@code CALL { ... }} body. The bodies are walked by {@link #walkBody}, which knows the
+   * names bound at each clause. A pattern binds its names for what comes after it, until the end of the comprehension or of the clause
+   * that holds it. The one-element array is shared by every detector of one walk.
+   */
+  private final class CreatedReadDetector implements CypherExpressionWalker.Visitor, BodyVisitor {
+    private final CreatedEntities   entities;
+    private final boolean[]         found;
+    private final List<PathPattern> writePatterns;
+    // Not this detector's own, and so not to be changed, until it binds a name
+    private       Set<String>       bound;
+    private       boolean           ownsBound;
+    // The patterns a quantified path pattern repeats: their nodes are reached by walking relationships, not by a scan
+    private       Set<PathPattern>  repeated;
+
+    private CreatedReadDetector(final CreatedEntities entities) {
+      this(entities, new boolean[1], Set.of(), List.of());
+    }
+
+    private CreatedReadDetector(final CreatedEntities entities, final boolean[] found, final Set<String> bound,
+        final List<PathPattern> writePatterns) {
+      this.entities = entities;
+      this.found = found;
+      this.bound = bound;
+      this.writePatterns = writePatterns;
+    }
+
+    private CreatedReadDetector with(final Set<String> names) {
+      return new CreatedReadDetector(entities, found, names, List.of());
+    }
+
+    private void weighMatch(final MatchClause matchClause, final Set<String> names) {
+      // each on its own: the planner picks the order they run in, so none can count on the names of another
+      for (final PathPattern pathPattern : matchClause.getPathPatterns())
+        CypherExpressionWalker.walk(pathPattern, with(names));
+      if (matchClause.hasWhereClause() && !found[0]) {
+        final CreatedReadDetector matched = with(names);
+        for (final PathPattern pathPattern : matchClause.getPathPatterns())
+          matched.leavePattern(pathPattern);
+        CypherExpressionWalker.walk(matchClause.getWhereClause().getConditionExpression(), matched);
       }
-    };
-    for (final PathPattern pathPattern : matchClause.getPathPatterns())
-      CypherExpressionWalker.walk(pathPattern, collector);
-    if (matchClause.hasWhereClause() && matchClause.getWhereClause().getConditionExpression() != null)
-      CypherExpressionWalker.walk(matchClause.getWhereClause().getConditionExpression(), collector);
-    for (final PathPattern pathPattern : patterns)
-      if (readsCreated(pathPattern, boundVariables, false))
-        return true;
-    return false;
+    }
+
+    /** @param pastItems whether what runs once the items are projected is evaluated while the clauses ahead still create */
+    private void weighWith(final WithClause withClause, final Set<String> names, final boolean pastItems) {
+      weighItems(withClause.getItems(), names);
+      if (pastItems) {
+        final CreatedReadDetector projected = with(withColumns(withClause.getItems(), names));
+        if (withClause.getWhereClause() != null)
+          CypherExpressionWalker.walk(withClause.getWhereClause().getConditionExpression(), projected);
+        weighOrderBy(withClause.getOrderByClause(), projected);
+        weighPaging(withClause.getSkip(), withClause.getLimit());
+      }
+    }
+
+    /** @param pastItems as for {@link #weighWith} */
+    private void weighResult(final CypherStatement statement, final Set<String> names, final boolean pastItems) {
+      final ReturnClause returnClause = statement.getReturnClause();
+      if (returnClause != null)
+        weighItems(returnClause.getReturnItems(), names);
+      if (statement.getWhereClause() != null)
+        CypherExpressionWalker.walk(statement.getWhereClause().getConditionExpression(), with(names));
+      if (pastItems) {
+        weighOrderBy(statement.getOrderByClause(), with(returnClause == null ? names : withColumns(returnClause.getReturnItems(), names)));
+        weighPaging(statement.getSkip(), statement.getLimit());
+      }
+    }
+
+    private void weighItems(final List<ReturnClause.ReturnItem> items, final Set<String> names) {
+      for (final ReturnClause.ReturnItem item : items)
+        CypherExpressionWalker.walk(item.getExpression(), with(names));
+    }
+
+    private void weighOrderBy(final OrderByClause orderBy, final CreatedReadDetector detector) {
+      if (orderBy != null && orderBy.getItems() != null)
+        for (final OrderByClause.OrderByItem item : orderBy.getItems())
+          CypherExpressionWalker.walk(item.getExpressionAST(), detector);
+    }
+
+    /** SKIP and LIMIT are evaluated against an empty row. */
+    private void weighPaging(final Expression skip, final Expression limit) {
+      CypherExpressionWalker.walk(skip, with(Set.of()));
+      CypherExpressionWalker.walk(limit, with(Set.of()));
+    }
+
+    /** What is evaluated past a projection sees the names bound before it as well as the ones it projects. */
+    private static Set<String> withColumns(final List<ReturnClause.ReturnItem> items, final Set<String> names) {
+      final Set<String> visible = new HashSet<>(names);
+      for (final ReturnClause.ReturnItem item : items)
+        if (!item.isStar())
+          visible.add(item.getOutputName());
+      return visible;
+    }
+
+    @Override
+    public void visitClause(final ClauseEntry clause, final Set<String> names) {
+      // a body that kept no clause order is weighed by needsBarrierAfterMerge(CypherStatement)
+      if (clause == null || found[0])
+        return;
+      switch (clause.getType()) {
+      case MATCH -> weighMatch(clause.getTypedClause(), names);
+      // a body runs for each row, whatever it aggregates
+      case WITH -> weighWith(clause.getTypedClause(), names, true);
+      // the walk that hands the clauses over enters these two
+      case FOREACH -> CypherExpressionWalker.walk(((ForeachClause) clause.getClause()).getListExpression(), with(names));
+      case SUBQUERY -> {
+      }
+      case CALL -> {
+        final Set<String> yielded = new HashSet<>(names);
+        MatchSegment.addColumnsOf(clause, yielded);
+        CypherExpressionWalker.walk(clause, with(yielded));
+      }
+      default -> CypherExpressionWalker.walk(clause, new CreatedReadDetector(entities, found, names, ownWritePatterns(clause)));
+      }
+    }
+
+    @Override
+    public void visitResult(final CypherStatement body, final Set<String> names) {
+      if (!found[0])
+        weighResult(body, names, true);
+    }
+
+    @Override
+    public void visit(final Expression expression) {
+      // only the patterns matter
+    }
+
+    @Override
+    public void visitPattern(final PathPattern pattern) {
+      if (found[0])
+        return;
+      if (!isWritten(pattern) && readsCreated(entities, pattern, bound, false, repeated != null && repeated.contains(pattern))) {
+        found[0] = true;
+        return;
+      }
+      for (final RelationshipPattern relationship : pattern.getRelationships())
+        if (relationship instanceof QuantifiedPathPattern group && group.getInnerPattern() != null) {
+          if (repeated == null)
+            repeated = Collections.newSetFromMap(new IdentityHashMap<>());
+          repeated.add(group.getInnerPattern());
+        }
+    }
+
+    /** Not before: the values a CREATE or a MERGE writes are evaluated first, so a name of its pattern a subquery in them uses is a new one. */
+    @Override
+    public void leavePattern(final PathPattern pattern) {
+      for (final NodePattern node : pattern.getNodes())
+        bind(node.getVariable());
+      for (final RelationshipPattern relationship : pattern.getRelationships())
+        bind(relationship.getVariable());
+    }
+
+    private boolean isWritten(final PathPattern pattern) {
+      // by identity: the walker hands over the clause's own pattern instances
+      for (final PathPattern written : writePatterns)
+        if (written == pattern)
+          return true;
+      return false;
+    }
+
+    private void bind(final String name) {
+      if (name == null || bound.contains(name))
+        return;
+      if (!ownsBound) {
+        bound = new HashSet<>(bound);
+        ownsBound = true;
+      }
+      bound.add(name);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
+      // the names of the row are global to the body of a subquery expression: a WITH of it that does not list them leaves them in scope
+      if (!found[0])
+        walkBody(statement, bound, bound, this);
+      return null;
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forPatternComprehension() {
+      return with(bound);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forLocalBindings(final String... variables) {
+      final CreatedReadDetector local = with(bound);
+      for (final String variable : variables)
+        local.bind(variable);
+      return local;
+    }
   }
 
   /**
@@ -1105,17 +1357,18 @@ public final class CypherEagernessAnalyzer {
   }
 
   /**
-   * The counterpart of {@link #needsBarrierForCreatedReads(ForeachClause, Set)} for the MERGE clauses of a {@code CALL { ... }} body,
-   * in every UNION branch. A write procedure of the body, and a body with no clause order, are weighed by
+   * The counterpart of {@link #needsBarrierForCreatedReads(ForeachClause, Set)} for the MERGE clauses of a {@code CALL { ... }} body, in
+   * every UNION branch and in the bodies nested in it. Its MATCH clauses and its expressions are weighed by
+   * {@link #needsBarrierForCreatedReads(ClauseEntry, Set)}, a write procedure of the body, and a body with no clause order, by
    * {@link #needsBarrierAfterMerge(CypherStatement)}.
    *
    * @param boundVariables the names bound in the outer statement when the subquery runs
    */
   public boolean needsBarrierForCreatedReads(final SubqueryClause subqueryClause, final Set<String> boundVariables) {
-    if (subqueryClause == null || !createsAnything() || subqueryClause.getInnerStatement().isReadOnly())
+    if (subqueryClause == null || !createsAnything())
       return false;
     final boolean[] conflicts = new boolean[1];
-    walkBody(subqueryClause.getInnerStatement(), importedNames(subqueryClause, boundVariables),
+    walkSubquery(subqueryClause, boundVariables,
         (clause, bound) -> conflicts[0] = conflicts[0] || bodyMergeConflicts(clause, bound));
     return conflicts[0];
   }
@@ -1133,7 +1386,7 @@ public final class CypherEagernessAnalyzer {
   public void observeCreation(final CreateClause createClause, final Set<String> boundVariables) {
     if (!tracksPropertyReads || createClause == null || createClause.isEmpty())
       return;
-    observeCreatedPatterns(createClause.getPathPatterns(), boundVariables, false, false);
+    observeCreatedPatterns(created, createClause.getPathPatterns(), boundVariables, false, false);
   }
 
   /**
@@ -1141,7 +1394,7 @@ public final class CypherEagernessAnalyzer {
    * creates when it runs once per row: the nodes and relationships of its CREATE and MERGE clauses, at any depth, in every UNION
    * branch and in the bodies of its FOREACH clauses. A node that names a variable bound when its clause runs (imported, matched or
    * created by an earlier clause of the body) is a reference and creates nothing; a name an explicit {@code WITH} of the body drops
-   * is a new variable when a later clause names it again. A DELETE of the body counts as a DELETE of the outer statement
+   * is a new variable when a later clause names it again, but for one a scope clause imports. A DELETE of the body counts as a DELETE of the outer statement
    * ({@link #needsBarrierForDeletedReads}). A body with no clause order, or one that calls a write procedure, is taken to create
    * any label and any relationship type.
    *
@@ -1150,42 +1403,33 @@ public final class CypherEagernessAnalyzer {
   public void observeSubqueryCreation(final SubqueryClause subqueryClause, final Set<String> boundVariables) {
     if (!tracksPropertyReads || subqueryClause == null)
       return;
-    observeBodyCreation(subqueryClause.getInnerStatement(), importedNames(subqueryClause, boundVariables));
-  }
-
-  private static Set<String> importedNames(final SubqueryClause subqueryClause, final Set<String> boundVariables) {
-    final List<String> scope = subqueryClause.getScopeVariables();
-    if (scope == null)
-      return new HashSet<>();
-    if (scope.size() == 1 && "*".equals(scope.getFirst()))
-      return boundVariables != null ? new HashSet<>(boundVariables) : new HashSet<>();
-    return new HashSet<>(scope);
-  }
-
-  private void observeBodyCreation(final CypherStatement body, final Set<String> imported) {
-    if (body == null || body.isReadOnly())
+    if (subqueryClause.getInnerStatement().isReadOnly())
       return;
-    walkBody(body, imported, (clause, bound) -> {
+    if (subqueryClause.isInTransactions() && batchCreated == null)
+      batchCreated = new CreatedEntities();
+    final CreatedEntities entities = subqueryClause.isInTransactions() ? batchCreated : created;
+    walkSubquery(subqueryClause, boundVariables, (clause, bound) -> {
       if (clause == null) {
-        observeCreatesAnything();
+        observeCreatesAnything(entities);
         return;
       }
       switch (clause.getType()) {
       case CREATE -> {
         final CreateClause create = clause.getTypedClause();
         if (!create.isEmpty())
-          observeCreatedPatterns(create.getPathPatterns(), bound, false, false);
+          observeCreatedPatterns(entities, create.getPathPatterns(), bound, false, false);
       }
       case MERGE -> {
         final MergeClause merge = clause.getTypedClause();
         final PathPattern merged = merge.getPathPattern();
         // a single-node MERGE with no action keeps the upsert exemption, as one of the outer statement does
         if (merged != null)
-          observeCreatedPatterns(List.of(merged), bound, merged.isSingleNode() && !merge.hasOnCreateSet() && !merge.hasOnMatchSet(), false);
+          observeCreatedPatterns(entities, List.of(merged), bound,
+              merged.isSingleNode() && !merge.hasOnCreateSet() && !merge.hasOnMatchSet(), false);
       }
       case CALL -> {
         if (SimpleCypherStatement.isWriteProcedureCall(clause.getTypedClause()))
-          observeCreatesAnything();
+          observeCreatesAnything(entities);
       }
       case DELETE -> observeDeletion(clause.getTypedClause());
       default -> {
@@ -1195,33 +1439,79 @@ public final class CypherEagernessAnalyzer {
   }
 
   /**
+   * {@link #walkBody} for the body of {@code subqueryClause}, with the names it imports bound: those of its scope clause, or, with none,
+   * those each branch imports by the {@code WITH} that opens it. The walk binds the names that {@code WITH} lists, but not what a
+   * {@code WITH *} imports, which is every outer name.
+   */
+  private static void walkSubquery(final SubqueryClause subqueryClause, final Set<String> boundVariables,
+      final BodyVisitor visitor) {
+    final CypherStatement body = subqueryClause.getInnerStatement();
+    final Set<String> outer = boundVariables != null ? boundVariables : Set.of();
+    final List<String> scope = subqueryClause.getScopeVariables();
+    if (scope != null) {
+      final Set<String> imported = scope.size() == 1 && "*".equals(scope.getFirst()) ? outer : new HashSet<>(scope);
+      walkBody(body, imported, imported, visitor);
+    } else if (body instanceof UnionStatement union)
+      for (final CypherStatement branch : union.getLeafQueries())
+        walkBody(branch, namesImportedByStar(branch, outer), Set.of(), visitor);
+    else if (body != null)
+      walkBody(body, namesImportedByStar(body, outer), Set.of(), visitor);
+  }
+
+  private static Set<String> namesImportedByStar(final CypherStatement body, final Set<String> outer) {
+    return SubqueryStep.collectImportingWithVariables(body) == null ? outer : Set.of();
+  }
+
+  /** Receives what a walk of a body meets. The names it is handed are the ones the walk goes on with: a visitor must not change them. */
+  @FunctionalInterface
+  private interface BodyVisitor {
+    /**
+     * @param clause the clause, null for a body that writes and kept no clause order
+     * @param bound  the names bound when the clause runs
+     */
+    void visitClause(ClauseEntry clause, Set<String> bound);
+
+    /**
+     * Called once the clauses of a body, or of a branch of its UNION, were handed over: for its RETURN and the expressions that belong
+     * to the statement and not to a clause of it.
+     */
+    default void visitResult(final CypherStatement body, final Set<String> bound) {
+      // most visitors are about the clauses
+    }
+  }
+
+  /**
    * Hands every clause of a {@code CALL { ... }} body to {@code visitor}, at any depth, in every UNION branch and in the bodies of its
    * FOREACH clauses, with the names bound when the clause runs. A branch that writes and kept no clause order is handed over as null.
+   *
+   * @param global the names a scope clause imports, which a WITH of the body that does not list them leaves in scope (issue #14315)
    */
-  private static void walkBody(final CypherStatement body, final Set<String> imported,
-      final BiConsumer<ClauseEntry, Set<String>> visitor) {
+  private static void walkBody(final CypherStatement body, final Set<String> imported, final Set<String> global,
+      final BodyVisitor visitor) {
     if (body == null)
       return;
     if (body instanceof UnionStatement union) {
       for (final CypherStatement branch : union.getQueries())
-        walkBody(branch, imported, visitor);
+        walkBody(branch, imported, global, visitor);
       return;
     }
     final List<ClauseEntry> clauses = body.getClausesInOrder();
     if (clauses == null || clauses.isEmpty()) {
       if (!body.isReadOnly())
-        visitor.accept(null, imported);
+        visitor.visitClause(null, imported);
+      visitor.visitResult(body, imported);
       return;
     }
     final Set<String> bound = new HashSet<>(imported);
     final Set<String> own = new HashSet<>();
     for (final ClauseEntry clause : clauses)
-      walkBodyClause(clause, bound, own, visitor);
+      walkBodyClause(clause, bound, own, global, visitor);
+    visitor.visitResult(body, bound);
   }
 
-  private static void walkBodyClause(final ClauseEntry clause, final Set<String> bound, final Set<String> own,
-      final BiConsumer<ClauseEntry, Set<String>> visitor) {
-    visitor.accept(clause, bound);
+  private static void walkBodyClause(final ClauseEntry clause, final Set<String> bound, final Set<String> own, final Set<String> global,
+      final BodyVisitor visitor) {
+    visitor.visitClause(clause, bound);
     switch (clause.getType()) {
     case MATCH -> bindNames(((MatchClause) clause.getClause()).getPathPatterns(), bound, own);
     case CREATE -> {
@@ -1237,39 +1527,42 @@ public final class CypherEagernessAnalyzer {
     case FOREACH -> walkForeach(clause.getTypedClause(), bound, own, visitor);
     case SUBQUERY -> {
       final SubqueryClause nested = clause.getTypedClause();
-      walkBody(nested.getInnerStatement(), importedNames(nested, bound), visitor);
-      final ReturnClause returned = nested.getInnerStatement() != null ? nested.getInnerStatement().getReturnClause() : null;
-      if (returned != null)
-        for (final ReturnClause.ReturnItem item : returned.getReturnItems())
-          if (!item.isStar())
-            bindName(item.getOutputName(), bound, own);
+      walkSubquery(nested, bound, visitor);
+      final Set<String> returned = new HashSet<>();
+      MatchSegment.addColumnsOf(clause, returned);
+      for (final String name : returned)
+        bindName(name, bound, own);
     }
     case CALL -> bindYielded(clause.getTypedClause(), bound, own);
     case UNWIND -> bindName(((UnwindClause) clause.getClause()).getVariable(), bound, own);
     case LOAD_CSV -> bindName(((LoadCSVClause) clause.getClause()).getVariable(), bound, own);
-    case WITH -> projectBodyScope(((WithClause) clause.getClause()).getItems(), bound, own);
+    case WITH -> {
+      projectBodyScope(((WithClause) clause.getClause()).getItems(), bound, own);
+      bound.addAll(global);
+    }
     default -> {
     }
     }
   }
 
   private static void walkForeach(final ForeachClause foreach, final Set<String> bound, final Set<String> own,
-      final BiConsumer<ClauseEntry, Set<String>> visitor) {
+      final BodyVisitor visitor) {
     final Set<String> inner = new HashSet<>(bound);
     if (foreach.getVariable() != null)
       inner.add(foreach.getVariable());
     final Set<String> innerOwn = new HashSet<>(own);
     for (final ClauseEntry innerClause : foreach.getInnerClauses())
-      walkBodyClause(innerClause, inner, innerOwn, visitor);
+      walkBodyClause(innerClause, inner, innerOwn, Set.of(), visitor);
   }
 
   /**
-   * @param upsert true when a single-node MERGE with no action merges the node by the keys of its map, false when the nodes
-   *               always create (a CREATE, or a MERGE of a longer pattern)
-   * @param lookup true for the pattern of a MERGE of the statement, which every row looks up before it creates
+   * @param entities what the created entities are added to
+   * @param upsert   true when a single-node MERGE with no action merges the node by the keys of its map, false when the nodes
+   *                 always create (a CREATE, or a MERGE of a longer pattern)
+   * @param lookup   true for the pattern of a MERGE of the statement, which every row looks up before it creates
    */
-  private void observeCreatedPatterns(final List<PathPattern> pathPatterns, final Set<String> boundVariables, final boolean upsert,
-      final boolean lookup) {
+  private void observeCreatedPatterns(final CreatedEntities entities, final List<PathPattern> pathPatterns,
+      final Set<String> boundVariables, final boolean upsert, final boolean lookup) {
     if (pathPatterns == null)
       return;
     for (final PathPattern pathPattern : pathPatterns) {
@@ -1277,55 +1570,57 @@ public final class CypherEagernessAnalyzer {
         if (isBound(node.getVariable(), boundVariables))
           continue;
         final boolean labelled = node.hasLabels() && !node.hasDynamicLabels();
-        mergedNodes.add(new MergedNode(labelled ? new HashSet<>(node.getLabels()) : null, upsert ? upsertKeysOf(node) : null,
+        entities.addNode(new MergedNode(labelled ? new HashSet<>(node.getLabels()) : null, upsert ? upsertKeysOf(node) : null,
             lookup && pathPattern.isSingleNode()));
       }
       for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
         if (isBound(relationship.getVariable(), boundVariables))
           continue;
         if (relationship.hasTypes()) {
-          mergedRelationshipTypes.addAll(relationship.getTypes());
+          entities.addRelationshipTypes(relationship.getTypes());
           if (lookup)
             lookedUpRelationshipTypes.addAll(relationship.getTypes());
         } else
-          mergesAnyRelationshipType = true;
+          entities.anyRelationshipType = true;
       }
     }
   }
 
   /** What a clause the planner cannot see into adds: any label, any relationship type. */
-  private void observeCreatesAnything() {
-    mergedNodes.add(new MergedNode(null, null, false));
-    mergesAnyRelationshipType = true;
+  private static void observeCreatesAnything(final CreatedEntities entities) {
+    entities.addNode(new MergedNode(null, null, false));
+    entities.anyRelationshipType = true;
   }
 
   private boolean createsAnything() {
-    return !mergedNodes.isEmpty() || !mergedRelationshipTypes.isEmpty() || mergesAnyRelationshipType;
+    return !created.isEmpty() || batchCreated != null && !batchCreated.isEmpty();
   }
 
   /**
-   * True when a pattern a clause looks up per row reads what the footprint of the creations since the last barrier holds: an entity
+   * True when a pattern a clause looks up per row reads one of the {@code entities} created since the last barrier: an entity
    * of a label or a type the pattern names, or of a subtype of one.
    *
    * @param upsert whether the pattern is the single node of a MERGE with no action, the one shape the same-key exemption applies to
+   * @param walked whether the pattern is repeated inside another one, so its first node is reached by walking relationships
    */
-  private boolean readsCreated(final PathPattern pathPattern, final Set<String> boundVariables, final boolean upsert) {
-    boolean startsPattern = true;
+  private boolean readsCreated(final CreatedEntities entities, final PathPattern pathPattern, final Set<String> boundVariables,
+      final boolean upsert, final boolean walked) {
+    boolean startsPattern = !walked;
     for (final NodePattern node : pathPattern.getNodes()) {
       final boolean starts = startsPattern;
       startsPattern = false;
       if (isBound(node.getVariable(), boundVariables))
         continue;
       if (node.hasDynamicLabels() || !node.hasLabels()) {
-        if (starts && !mergedNodes.isEmpty())
+        if (starts && !entities.nodes.isEmpty())
           return true;
         continue;
       }
-      if (mergedNodes.isEmpty())
+      if (entities.nodes.isEmpty())
         continue;
       final Set<String> labels = new HashSet<>(node.getLabels());
       final Set<String> upsertKeys = upsert ? upsertKeysOf(node) : null;
-      for (final MergedNode merged : mergedNodes) {
+      for (final MergedNode merged : entities.nodes) {
         if (merged.labels() == null)
           return true;
         if (!isAnyOf(merged.labels(), labels))
@@ -1336,16 +1631,17 @@ public final class CypherEagernessAnalyzer {
       }
     }
     for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
-      if (isBound(relationship.getVariable(), boundVariables))
+      // a quantified path pattern is one untyped placeholder hop here: what it reads is the pattern it repeats, weighed on its own
+      if (relationship instanceof QuantifiedPathPattern || isBound(relationship.getVariable(), boundVariables))
         continue;
-      if (mergesAnyRelationshipType)
+      if (entities.anyRelationshipType)
         return true;
       if (!relationship.hasTypes()) {
-        if (!mergedRelationshipTypes.isEmpty())
+        if (!entities.relationshipTypes.isEmpty())
           return true;
         continue;
       }
-      if (isAnyOf(mergedRelationshipTypes, relationship.getTypes()))
+      if (isAnyOf(entities.relationshipTypes, relationship.getTypes()))
         return true;
     }
     return false;
@@ -1356,18 +1652,19 @@ public final class CypherEagernessAnalyzer {
    * since. Two MERGE of the same label or type conflict by {@link #readsCreated} already, which weighs the upsert exemption too. A
    * node with no label, or with one computed per row, is weighed here when it does not start the pattern: it is no lookup by label
    * then, but it is created, and an earlier MERGE that names no label finds it (one with a computed label, any earlier MERGE may).
+   * Only a MERGE of the statement is taken as a lookup, so what a CALL IN TRANSACTIONS creates has no part in it.
    */
   private boolean createsSubtypeOfLookedUp(final PathPattern pathPattern, final Set<String> boundVariables) {
     for (final NodePattern node : pathPattern.getNodes()) {
       if (isBound(node.getVariable(), boundVariables))
         continue;
       if (node.hasDynamicLabels() || !node.hasLabels()) {
-        for (final MergedNode merged : mergedNodes)
+        for (final MergedNode merged : created.nodes)
           if (merged.lookedUp() && (merged.labels() == null || node.hasDynamicLabels()))
             return true;
         continue;
       }
-      for (final MergedNode merged : mergedNodes)
+      for (final MergedNode merged : created.nodes)
         if (merged.lookedUp() && merged.labels() != null && Collections.disjoint(merged.labels(), node.getLabels())
             && isAnyOf(node.getLabels(), merged.labels()))
           return true;

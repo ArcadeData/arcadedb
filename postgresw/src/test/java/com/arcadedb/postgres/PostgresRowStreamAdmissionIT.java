@@ -187,7 +187,8 @@ class PostgresRowStreamAdmissionIT extends PostgresWireProtocolTestBase {
   @Test
   void theRowsReadBeforeAFetchFailsAreSentAheadOfItsError() throws Exception {
     final Database database = getServerDatabase(0, getDatabaseName());
-    database.getSchema().createDocumentType("RowStreamFailing").createProperty("id", Type.INTEGER);
+    // One bucket: with more, the scan is parallel, and the bucket with the failing row can fail it before a row of the others is read
+    database.getSchema().buildDocumentType().withName("RowStreamFailing").withTotalBuckets(1).create().createProperty("id", Type.INTEGER);
     database.transaction(() -> {
       for (int i = 0; i < 1_000; i++)
         database.newDocument("RowStreamFailing").set("id", i).save();
@@ -196,8 +197,7 @@ class PostgresRowStreamAdmissionIT extends PostgresWireProtocolTestBase {
       client.extendedQuery("SELECT id FROM RowStreamFailing WHERE id < 999 OR (id / 0) = 1", 0);
       final Answer answer = client.readAnswer();
       assertThat(answer.error).isNotNull();
-      // The engine reads some rows ahead, so not all of the 999
-      assertThat(answer.dataRows).isBetween(1, 999);
+      assertThat(answer.dataRows).isEqualTo(999);
     }
   }
 

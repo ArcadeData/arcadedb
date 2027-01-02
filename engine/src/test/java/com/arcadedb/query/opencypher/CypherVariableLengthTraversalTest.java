@@ -1172,12 +1172,13 @@ class CypherVariableLengthTraversalTest {
 
     // Regression: #5358
     @Test
-    void shortestPathRemainsAnExplicitTraditionalFallback() {
+    void shortestPathIsPlannedWithASearchOfItsOwn() {
       assertThat(planOf("""
           MATCH p = shortestPath((a:Node {id:'a'})-[:LINK*1..3]->(b:Node {id:'hub'}))
           RETURN length(p) AS hops
           """))
-          .contains("Traditional Execution")
+          .contains("ShortestPathJoin")
+          .doesNotContain("Traditional Execution")
           .doesNotContain("VarLengthExpand");
     }
 

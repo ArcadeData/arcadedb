@@ -24,11 +24,21 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnarIndex;
+import com.arcadedb.log.WarningCapture;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.utility.ShortTransferFileChannel;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -89,6 +99,78 @@ class SchemaReloadIndexPagesNotFlushedTest extends TestHelper {
     } finally {
       PageManager.INSTANCE.getFlushThread().setSuspended(database, false);
     }
+  }
+
+  /**
+   * A component built on the file while the flush thread is in the middle of appending a page does not take the written part of that
+   * page for the torn tail of a killed process (issue #16357): the build waits for the append, and logs no warning.
+   */
+  @Test
+  void aComponentBuiltWhileAPageIsBeingAppendedDoesNotReportATornTail() throws Exception {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final Dictionary live = db.getSchema().getEmbedded().getDictionary();
+    final PaginatedComponentFile file = live.getComponentFile();
+    assertThat(PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(db)).isTrue();
+
+    final Field channelField = PaginatedComponentFile.class.getDeclaredField("channel");
+    channelField.setAccessible(true);
+    final FileChannel channel = (FileChannel) channelField.get(file);
+    final Field lockField = PaginatedComponentFile.class.getDeclaredField("extendLock");
+    lockField.setAccessible(true);
+    final ReentrantLock extendLock = (ReentrantLock) lockField.get(file);
+
+    final CountDownLatch halfWritten = new CountDownLatch(1);
+    final CountDownLatch goOn = new CountDownLatch(1);
+    channelField.set(file, new ShortTransferFileChannel(channel, 4096) {
+      @Override
+      public int write(final ByteBuffer src, final long position) throws IOException {
+        final int written = super.write(src, position);
+        if (src.hasRemaining() && size() % file.getPageSize() != 0) {
+          halfWritten.countDown();
+          try {
+            goOn.await();
+          } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        }
+        return written;
+      }
+    });
+
+    final AtomicReference<Dictionary> built = new AtomicReference<>();
+    final AtomicReference<List<String>> warnings = new AtomicReference<>();
+    final Thread builder = new Thread(() -> warnings.set(WarningCapture.captureWarnings(() -> {
+      try {
+        built.set(new Dictionary(db, live.getName(), file.getFilePath(), live.getFileId(), ComponentFile.MODE.READ_WRITE,
+            live.getPageSize(), live.getVersion()));
+      } catch (final IOException e) {
+        throw new UncheckedIOException(e);
+      }
+    })));
+    try {
+      // names far bigger than the room a page leaves, so they roll the dictionary onto a new page
+      final int pagesOnDisk = live.getCommittedPageCount();
+      for (int i = 0; live.getCommittedPageCount() == pagesOnDisk; i++)
+        live.getIdByName("pageBeingAppended_%06d_".formatted(i) + "x".repeat(20_000), true);
+      assertThat(halfWritten.await(30, TimeUnit.SECONDS)).as("the premise: a page is being appended").isTrue();
+      assertThat(file.getSize() % file.getPageSize()).as("the premise: the file ends with a part of it").isNotZero();
+
+      builder.start();
+      // it is built, or it waits for the append (the deadline is for a build that waits for anything else)
+      final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (builder.isAlive() && !extendLock.hasQueuedThread(builder) && System.nanoTime() < deadline)
+        Thread.onSpinWait();
+    } finally {
+      goOn.countDown();
+      builder.join(30_000);
+      PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(db);
+      channelField.set(file, channel);
+    }
+
+    assertThat(built.get()).isNotNull();
+    assertThat(warnings.get()).noneMatch(w -> w.contains("not a multiple of its page size"));
+    assertThat(built.get().getCommittedPageCount()).isEqualTo(live.getCommittedPageCount());
+    assertThat(built.get().getDictionaryMap()).isEqualTo(live.getDictionaryMap());
   }
 
   private void assertTheReloadKeepsEveryBucketIndex(final String indexType) throws IOException {

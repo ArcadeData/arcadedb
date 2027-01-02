@@ -299,12 +299,21 @@ public class NodePattern implements PatternElement {
       sb.append(":").append(String.join(":", labels));
     }
     if (!properties.isEmpty()) {
-      sb.append(" ").append(properties);
+      sb.append(" ").append(textOf(properties));
     }
     if (whereExpression != null) {
       sb.append(" WHERE ").append(whereExpression.getText());
     }
     sb.append(")");
     return sb.toString();
+  }
+
+  /** A property map as the query writes it, {@code {id: 5, x: b.x}}. */
+  static String textOf(final Map<String, Object> properties) {
+    final StringBuilder sb = new StringBuilder("{");
+    for (final Map.Entry<String, Object> entry : properties.entrySet())
+      sb.append(sb.length() > 1 ? ", " : "").append(entry.getKey()).append(": ")
+          .append(entry.getValue() instanceof Expression expression ? expression.getText() : entry.getValue());
+    return sb.append("}").toString();
   }
 }

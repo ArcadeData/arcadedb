@@ -50,6 +50,10 @@ import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -76,6 +80,11 @@ public final class EdgeIndexSeedPlanner {
   /** The share of a type a range is taken to hold when it is bounded on both sides, and on one. */
   private static final double CLOSED_RANGE_SELECTIVITY = 0.1;
   private static final double OPEN_RANGE_SELECTIVITY   = 0.3;
+  /** The values a list parameter is taken to hold. */
+  private static final long   WHOLE_LIST_KEYS          = 10L;
+  /** Which seek to prefer when nothing tells how many edges they find: one edge at most, the longest prefix, the narrower index. */
+  private static final Comparator<KeySeek> BY_SHAPE = Comparator.comparing((KeySeek candidate) -> !candidate.seek().exact())
+      .thenComparingInt(candidate -> -candidate.seek().propertyNames().length).thenComparingInt(KeySeek::keySize);
 
   /**
    * One bound the {@code WHERE} clause puts on a property of the relationship: a comparison, or a {@code STARTS WITH}, whose prefix
@@ -101,22 +110,28 @@ public final class EdgeIndexSeedPlanner {
    * @param exact         the index is unique and every column of its key is pinned to values: at most one edge per value
    * @param rangeBounds   the bounds of a range seek, null for a seek of keys
    * @param rangeOrder    the order a range seek returns its edges in
+   * @param alternatives  seeks over other indexes of the type, each of which finds every edge the predicates keep: an execution
+   *                      reads the one with the fewest entries (issues #16308 and #16410)
    */
   public record TypeSeek(String edgeType, String indexName, String[] propertyNames, Object[] keyValues, boolean exact,
-      List<RangeBoundExpr> rangeBounds, RangeOrder rangeOrder) {
+      List<RangeBoundExpr> rangeBounds, RangeOrder rangeOrder, List<TypeSeek> alternatives) {
     public TypeSeek(final String edgeType, final String indexName, final String[] propertyNames, final Object[] keyValues,
         final boolean exact) {
-      this(edgeType, indexName, propertyNames, keyValues, exact, null, RangeOrder.ANY);
+      this(edgeType, indexName, propertyNames, keyValues, exact, null, RangeOrder.ANY, List.of());
+    }
+
+    TypeSeek withAlternatives(final List<TypeSeek> alternatives) {
+      return new TypeSeek(edgeType, indexName, propertyNames, keyValues, exact, rangeBounds, rangeOrder, alternatives);
     }
 
     public boolean isRange() {
       return rangeBounds != null;
     }
 
-    /** This range seek with its edges returned in the order of the keys, or in the reverse one. */
+    /** This range seek with its edges returned in the order of the keys, or in the reverse one: of its own index, no other. */
     public TypeSeek inKeyOrder(final boolean ascending) {
       return new TypeSeek(edgeType, indexName, propertyNames, keyValues, exact, rangeBounds,
-          ascending ? RangeOrder.ASCENDING : RangeOrder.DESCENDING);
+          ascending ? RangeOrder.ASCENDING : RangeOrder.DESCENDING, List.of());
     }
 
     /** How many seek keys the values make at most: the product of the per-column value counts, 1 for a range. */
@@ -233,14 +248,17 @@ public final class EdgeIndexSeedPlanner {
         return;
       List<Expression> list = inExpr.getList();
       // A list literal (x IN [a, b, c]) is parsed as a single ListExpression element: unwrap it to its values.
-      if (list != null && list.size() == 1 && list.getFirst() instanceof ListExpression listExpr)
-        list = listExpr.getElements();
+      final boolean literal = list != null && list.size() == 1 && list.getFirst() instanceof ListExpression;
+      if (literal)
+        list = ((ListExpression) list.getFirst()).getElements();
       if (list == null || list.isEmpty())
         return;
       for (final Expression element : list)
         if (!RowIndependentValues.isRowIndependent(element))
           return;
-      addPredicate(predicates, prop.getPropertyName(), new InListValues(list));
+      addPredicate(predicates, prop.getPropertyName(), new InListValues(list, Collections.emptySet(),
+          // IN $ids is a list of a length the plan does not know, IN [$id] one value
+          literal || list.size() != 1 ? Collections.emptySet() : Collections.singleton(list.getFirst())));
       return;
     }
 
@@ -308,20 +326,23 @@ public final class EdgeIndexSeedPlanner {
   }
 
   /**
-   * The seeks that answer a relationship of {@code typeNames} pinned by {@code predicates}: one per type, over the index whose
-   * longest leading key prefix the predicates cover. A complete key is an exact lookup, a prefix walks the contiguous range of the
-   * ordered index sharing it; on an equal prefix the narrower index wins, there is nothing extra to walk. A type whose indexes no
-   * equality seeks is sought by a range of {@code rangePredicates} (issue #15654). Polymorphic, as node patterns are (issue #7021):
+   * The seeks that answer a relationship of {@code typeNames} pinned by {@code predicates}: one per type, over the index whose leading
+   * key columns, pinned by the predicates, are estimated to find the fewest edges (issue #16410). A complete key is an exact lookup, a
+   * prefix walks the contiguous range of the ordered index sharing it. The other indexes the predicates seek are the alternatives of
+   * the seek, as the estimate is an average over the keys and the values may not be average. A type whose indexes no equality seeks is
+   * sought by a range of {@code rangePredicates} (issue #15654). Polymorphic, as node patterns are (issue #7021):
    * an index declared on a parent type is inherited by this one, and {@code MatchEdgeByIndexStep} filters an inherited index's cursor
    * back down to the type.
    * <p>
    * A type that does not exist matches nothing and needs no seek; a type that is a subtype of another type of the union is already
    * answered by that one's seek, which returns it, and is left out so its edges are not returned twice.
    *
+   * @param statistics estimates the edges a key of an index finds, asked only when several indexes of a type compete
+   *
    * @return the seeks, or null when no type exists or one of them has no index the predicates can seek
    */
   public static List<TypeSeek> planSeeks(final Schema schema, final List<String> typeNames, final Map<String, Object> predicates,
-      final Map<String, List<RangeBoundExpr>> rangePredicates) {
+      final Map<String, List<RangeBoundExpr>> rangePredicates, final StatisticsProvider statistics) {
     if (typeNames == null || typeNames.isEmpty() || (predicates.isEmpty() && rangePredicates.isEmpty()))
       return null;
 
@@ -341,12 +362,16 @@ public final class EdgeIndexSeedPlanner {
     for (final EdgeType type : types) {
       if (coveredByAnother(type, types))
         continue;
-      TypeSeek seek = planSeek(type, predicates);
-      if (seek == null)
-        seek = planRangeSeek(type, rangePredicates);
-      if (seek == null)
+      // The one to prefer first
+      final List<TypeSeek> candidates = planKeySeeks(type, predicates, statistics);
+      // One edge at most is not to be improved on
+      if (candidates.isEmpty() || !candidates.getFirst().exact())
+        candidates.addAll(planRangeSeeks(type, rangePredicates));
+      if (candidates.isEmpty())
         return null;
-      seeks.add(seek);
+      // Which one has the fewest entries depends on the values, and the plan is kept for others: the step asks when it runs
+      final TypeSeek seek = candidates.removeFirst();
+      seeks.add(candidates.isEmpty() ? seek : seek.withAlternatives(List.copyOf(candidates)));
     }
     return seeks.isEmpty() ? null : seeks;
   }
@@ -376,10 +401,29 @@ public final class EdgeIndexSeedPlanner {
     return false;
   }
 
-  private static TypeSeek planSeek(final EdgeType type, final Map<String, Object> predicates) {
-    TypeIndex bestIndex = null;
-    List<String> bestKeyProps = null;
-    int bestPrefix = 0;
+  /** An index the predicates seek by {@code seek}, whose key has {@code keySize} columns. */
+  private record KeySeek(TypeSeek seek, TypeIndex index, int keySize) {
+    /**
+     * Whether {@code other} finds no fewer edges whatever the values are, as it pins the same columns or some of them, and takes no
+     * fewer lookups: a column more with a list of values multiplies the keys, each looked up on its own.
+     */
+    boolean covers(final KeySeek other) {
+      return seek.keyCount() <= other.seek.keyCount()
+          && Arrays.asList(seek.propertyNames()).containsAll(Arrays.asList(other.seek.propertyNames()));
+    }
+  }
+
+  /**
+   * The equality and {@code IN}-list seeks of the indexes of the type, the one estimated to find the fewest edges first (issue #16410);
+   * that one alone when it finds one edge at most. Left out: an index that finds no fewer edges than another whatever the values are.
+   */
+  private static List<TypeSeek> planKeySeeks(final EdgeType type, final Map<String, Object> predicates,
+      final StatisticsProvider statistics) {
+    final List<TypeSeek> seeks = new ArrayList<>(2);
+    if (predicates.isEmpty())
+      return seeks;
+
+    final List<KeySeek> found = new ArrayList<>(2);
     // no key index on the last attempt of a statement whose index kept going away (issue #15397): the edges are scanned
     for (final TypeIndex index : WithoutKeyIndexes.filterReadyForQueries(type.getAllIndexes(true))) {
       try {
@@ -391,44 +435,92 @@ public final class EdgeIndexSeedPlanner {
           prefix++;
         if (prefix == 0)
           continue;
-        if (prefix < keyProps.size() && !index.supportsOrderedIterations())
-          continue; // a prefix seek needs the range cursor
-        if (bestIndex == null || prefix > bestPrefix || (prefix == bestPrefix && keyProps.size() < bestKeyProps.size())) {
-          bestIndex = index;
-          bestKeyProps = keyProps;
-          bestPrefix = prefix;
-        }
+        // a prefix seek needs the range cursor, and an entry for every edge that holds the values
+        if (prefix < keyProps.size() && (!index.supportsOrderedIterations() || !index.prefixReachesEveryRecord(prefix)))
+          continue;
+        found.add(new KeySeek(keySeek(type, index, keyProps, prefix, predicates), index, keyProps.size()));
       } catch (final IndexException e) {
         // dropped or rebuilt by a concurrent DDL while being read: not a candidate (issue #8918)
       }
     }
-    if (bestIndex == null)
-      return null;
+    if (found.isEmpty())
+      return seeks;
 
-    final String[] propertyNames = new String[bestPrefix];
-    final Object[] keyValues = new Object[bestPrefix];
+    found.sort(BY_SHAPE);
+    if (found.getFirst().seek().exact()) {
+      seeks.add(found.getFirst().seek());
+      return seeks;
+    }
+
+    // An index that covers another is before it: a longer prefix, or the same columns in a narrower index
+    final List<KeySeek> candidates = new ArrayList<>(found.size());
+    for (final KeySeek candidate : found) {
+      boolean covered = false;
+      for (int i = 0; i < candidates.size() && !covered; i++)
+        covered = candidates.get(i).covers(candidate);
+      if (!covered)
+        candidates.add(candidate);
+    }
+
+    int best = 0;
+    if (candidates.size() > 1) {
+      long fewest = Long.MAX_VALUE;
+      for (int i = 0; i < candidates.size(); i++) {
+        final long rows = entriesRead(candidates.get(i), statistics);
+        if (rows < fewest) {
+          fewest = rows;
+          best = i;
+        }
+      }
+    }
+    seeks.add(candidates.get(best).seek());
+    for (int i = 0; i < candidates.size(); i++)
+      if (i != best)
+        seeks.add(candidates.get(i).seek());
+    return seeks;
+  }
+
+  private static TypeSeek keySeek(final EdgeType type, final TypeIndex index, final List<String> keyProps, final int prefix,
+      final Map<String, Object> predicates) {
+    final String[] propertyNames = new String[prefix];
+    final Object[] keyValues = new Object[prefix];
     boolean equalities = true;
-    for (int i = 0; i < bestPrefix; i++) {
-      propertyNames[i] = bestKeyProps.get(i);
+    for (int i = 0; i < prefix; i++) {
+      propertyNames[i] = keyProps.get(i);
       keyValues[i] = predicates.get(propertyNames[i]);
       equalities &= !(keyValues[i] instanceof InListValues);
     }
-    final boolean exact = bestIndex.isUnique() && bestPrefix == bestKeyProps.size() && equalities;
-    return new TypeSeek(type.getName(), bestIndex.getName(), propertyNames, keyValues, exact);
+    final boolean exact = index.isUnique() && prefix == keyProps.size() && equalities;
+    return new TypeSeek(type.getName(), index.getName(), propertyNames, keyValues, exact);
+  }
+
+  /** The entries a seek is estimated to read: of the type its index is declared on, which a sub-type inherits whole. */
+  private static long entriesRead(final KeySeek candidate, final StatisticsProvider statistics) {
+    final TypeSeek seek = candidate.seek();
+    long keys = 1L;
+    for (final Object value : seek.keyValues())
+      // the length of a list parameter is known when the plan runs: it is taken for a handful of values, as a list of ids is
+      keys = CostModel.saturatingCardinalityProduct(keys,
+          value instanceof InListValues list && list.getValues().size() == 1 && list.isWholeList(list.getValues().getFirst()) ?
+              WHOLE_LIST_KEYS :
+              keyValuesOf(value).size());
+    return CostModel.saturatingCardinalityProduct(keys, statistics.estimateRowsPerKey(seek.indexName(),
+        seek.propertyNames().length, statistics.indexedRecords(candidate.index(), Long.MAX_VALUE)));
   }
 
   /**
-   * The seek of the range {@code rangePredicates} put on the leading column of an ordered index of the type, or null when they bound
-   * none. A column bounded on both sides is preferred, then the narrower index. Left out: an index whose keys are in another order
-   * than the values, or of a kind no bound is one of, and one that does not hold every edge with a value in its leading column.
+   * The seeks of the ranges {@code rangePredicates} put on the leading column of the ordered indexes of the type, one per column, none
+   * when they bound none. First the one to prefer when nothing tells their sizes: a column bounded on both sides, then the narrower
+   * index. Left out: an index whose keys are in another order than the values, or of a kind no bound is one of, and one that does not
+   * hold every edge with a value in its leading column.
    */
-  private static TypeSeek planRangeSeek(final EdgeType type, final Map<String, List<RangeBoundExpr>> rangePredicates) {
+  private static List<TypeSeek> planRangeSeeks(final EdgeType type, final Map<String, List<RangeBoundExpr>> rangePredicates) {
     if (rangePredicates.isEmpty())
-      return null;
-    TypeIndex bestIndex = null;
-    String bestProperty = null;
-    boolean bestClosed = false;
-    int bestKeySize = 0;
+      return List.of();
+    // The narrowest index of each bounded column
+    final Map<String, TypeSeek> ranges = new LinkedHashMap<>();
+    final Map<String, Integer> keySizes = new HashMap<>();
+    TypeSeek best = null;
 
     for (final TypeIndex index : WithoutKeyIndexes.filterReadyForQueries(type.getAllIndexes(true))) {
       try {
@@ -437,19 +529,34 @@ public final class EdgeIndexSeedPlanner {
             || !index.prefixReachesEveryRecord(1) || SelectExecutionPlanner.keysOrderOtherThanValues(index)
             || !NodeIndexRangeScan.isRangeKey(index))
           continue;
-        final boolean closed = isClosed(rangePredicates.get(key.getFirst()));
-        if (bestIndex == null || (closed && !bestClosed) || (closed == bestClosed && key.size() < bestKeySize)) {
-          bestIndex = index;
-          bestProperty = key.getFirst();
-          bestClosed = closed;
-          bestKeySize = key.size();
+        final String property = key.getFirst();
+        final Integer keySize = keySizes.get(property);
+        if (keySize != null && keySize <= key.size())
+          continue;
+        final TypeSeek range = new TypeSeek(type.getName(), index.getName(), new String[] { property }, new Object[0], false,
+            List.copyOf(rangePredicates.get(property)), RangeOrder.ANY, List.of());
+        ranges.put(property, range);
+        keySizes.put(property, key.size());
+        if (best == null || best.propertyNames()[0].equals(property)) {
+          best = range;
+          continue;
         }
+        final boolean closed = isClosed(range.rangeBounds());
+        final boolean bestClosed = isClosed(best.rangeBounds());
+        if (closed && !bestClosed || closed == bestClosed && key.size() < keySizes.get(best.propertyNames()[0]))
+          best = range;
       } catch (final IndexException e) {
         // dropped or rebuilt by a concurrent DDL while it was being read: not an index to seek any more
       }
     }
-    return bestIndex == null ? null : new TypeSeek(type.getName(), bestIndex.getName(), new String[] { bestProperty }, new Object[0],
-        false, List.copyOf(rangePredicates.get(bestProperty)), RangeOrder.ANY);
+    if (best == null)
+      return List.of();
+    final List<TypeSeek> seeks = new ArrayList<>(ranges.size());
+    seeks.add(best);
+    for (final TypeSeek range : ranges.values())
+      if (range != best)
+        seeks.add(range);
+    return seeks;
   }
 
   private static boolean isClosed(final List<RangeBoundExpr> bounds) {

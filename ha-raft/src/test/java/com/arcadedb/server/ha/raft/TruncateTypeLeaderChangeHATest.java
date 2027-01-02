@@ -22,6 +22,8 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.index.Index;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.utility.FailPoints;
 import org.awaitility.Awaitility;
@@ -43,6 +45,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -154,6 +158,69 @@ class TruncateTypeLeaderChangeHATest extends BaseRaftHATest {
       assertThat(getServerDatabase(i, getDatabaseName()).countType(TYPE, false))
           .as("no record of the partial batch is deleted on server %d", i).isEqualTo(partial);
     awaitTheIndexRebuiltOnEveryServer(partial);
+  }
+
+  /**
+   * The old leader ends its truncate while it applies the entry with which the new leader creates the index again (issue #16274). The
+   * truncate has read its definition and is about to create the index when the apply thread starts to load the schema: that load must
+   * not let it create the index too, on this node only and over the one the load publishes. The creation is refused as on any node that
+   * does not lead, and every node serves the index of the new leader.
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void theOldLeaderDoesNotCreateTheIndexWhileItLoadsTheOneOfTheNewLeader() {
+    final int leader = requireLeaderIndex();
+    final int next = firstFollowerOf(leader);
+    final LocalSchema oldLeaderSchema = (LocalSchema) getServerDatabase(leader, getDatabaseName()).getSchema().getEmbedded();
+
+    final Thread truncating = Thread.currentThread();
+    final CountDownLatch aboutToCreate = new CountDownLatch(1);
+    final CountDownLatch loading = new CountDownLatch(1);
+    final AtomicBoolean moved = new AtomicBoolean();
+    final AtomicBoolean triedDuringTheLoad = new AtomicBoolean();
+    final AtomicBoolean changedDuringTheLoad = new AtomicBoolean();
+    FailPoints.arm(FailPoints.TRUNCATE_AFTER_BATCH, point -> {
+      if (moved.compareAndSet(false, true))
+        moveLeadership(leader, next);
+    });
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      if (Thread.currentThread() == truncating) {
+        aboutToCreate.countDown();
+        awaitLatch(loading, 60);
+      } else
+        // the new leader: its index reaches the old one only once the truncate there is past the read of the definition
+        awaitLatch(aboutToCreate, 60);
+    });
+    FailPoints.arm(FailPoints.SCHEMA_READING_CONFIGURATION, point -> {
+      if (aboutToCreate.getCount() > 0 || loading.getCount() == 0 || !oldLeaderSchema.isLoadingOnCurrentThread())
+        return;
+      loading.countDown();
+      // Refused or not, the truncate then needs the monitor of the schema, which this load holds. Bounded, as a truncate that goes on
+      // creating the index here commits through the cluster, which can need this very thread
+      for (int i = 0; i < 1_000 && !triedDuringTheLoad.get(); i++) {
+        triedDuringTheLoad.set(truncating.getState() == Thread.State.BLOCKED);
+        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+      }
+      // where it waits tells the two apart whatever comes next: inside the schema change, or after its refusal
+      changedDuringTheLoad.set(
+          Stream.of(truncating.getStackTrace()).anyMatch(frame -> "recordFileChanges".equals(frame.getMethodName())));
+    });
+
+    final Database db = getServerDatabase(leader, getDatabaseName());
+    assertThatThrownBy(() -> db.command("sql", "TRUNCATE TYPE " + TYPE).close()).isInstanceOf(NeedRetryException.class)
+        .hasMessageContaining("not deleted");
+    assertThat(loading.getCount()).as("the old leader applied the index of the new one during the truncate").isZero();
+    assertThat(triedDuringTheLoad).as("the creation was tried while the load was held").isTrue();
+    assertThat(changedDuringTheLoad).as("the schema change runs on a node that does not lead").isFalse();
+
+    waitForAllServers();
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(getServerDatabase(i, getDatabaseName()).countType(TYPE, false)).as("records left on server %d", i)
+          .isEqualTo(RECORDS - BATCH);
+    awaitTheIndexRebuiltOnEveryServer(RECORDS - BATCH);
+    final List<String> bucketIndexes = bucketIndexesOn(next);
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(bucketIndexesOn(i)).as("server %d serves the index of the new leader", i).isEqualTo(bucketIndexes);
   }
 
   /**
@@ -307,6 +374,20 @@ class TruncateTypeLeaderChangeHATest extends BaseRaftHATest {
     raft(from).transferLeadership(peerIdForIndex(to), 10_000);
     Awaitility.await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(50))
         .until(() -> !raft(from).isLeader() && raft(to).isLeaderReady());
+  }
+
+  private List<String> bucketIndexesOn(final int server) {
+    final TypeIndex index = (TypeIndex) getServerDatabase(server, getDatabaseName()).getSchema().getIndexByName(UNIQUE);
+    return Stream.of(index.getIndexesOnBuckets()).map(Index::getName).sorted().toList();
+  }
+
+  private static boolean awaitLatch(final CountDownLatch latch, final int seconds) {
+    try {
+      return latch.await(seconds, TimeUnit.SECONDS);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
   }
 
   private RaftHAServer raft(final int serverIndex) {

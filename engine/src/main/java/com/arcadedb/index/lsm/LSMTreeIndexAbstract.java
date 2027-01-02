@@ -40,12 +40,15 @@ import com.arcadedb.serializer.BinaryComparator;
 
 import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.serializer.BinaryTypes;
+import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.RidHashSet;
 
 import java.io.File;
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.*;
@@ -893,12 +896,40 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
 
   /** One key converted to the class of its key type and nothing more: what {@link #convertKey} does to any key but a STRING. */
   public static Object convertToKeyType(final DatabaseInternal database, final Object key, final byte keyType) {
+    final Object day = dayOfTextKey(database, key, keyType);
+    if (day != null)
+      return day;
     final Object converted = Type.convertIndexKeyOrNull(database, key, BinaryTypes.getClassFromType(keyType));
     return switch (keyType) {
       case BinaryTypes.TYPE_DATETIME, BinaryTypes.TYPE_DATETIME_SECOND, BinaryTypes.TYPE_DATETIME_MICROS, BinaryTypes.TYPE_DATETIME_NANOS ->
           inUtc(converted);
       default -> converted;
     };
+  }
+
+  /**
+   * Issue #16391.
+   * <p>
+   * The key of a text looked up in, or written to, a DATE key held as a {@code java.util.Date} or a {@code Calendar}: the day the
+   * text names ({@link Type#dateDayOfTextOrNull}), which is the key a record written with the same text is stored under. Converted
+   * with no property, as every other key is, the text was the midnight of the default time zone of the JVM: off UTC it equalled no
+   * key, and a range bound stood before or after the midnight the keys are. Only a text is read so: a key that is a date already
+   * keeps its time of day, and 10:00 of a day finds no record ({@link #toWrittenKey}).
+   *
+   * @return the key, or null when this is no such key or the text is no date, which is converted as any other key is
+   */
+  public static Object dayOfTextKey(final DatabaseInternal database, final Object key, final byte keyType) {
+    if (keyType != BinaryTypes.TYPE_DATE || !(key instanceof String text))
+      return null;
+    final Class<?> keyClass = BinaryTypes.getClassFromType(keyType);
+    if (keyClass != Date.class && keyClass != Calendar.class)
+      return null;
+    final Date day = Type.dateDayOfTextOrNull(database, text);
+    if (day == null || keyClass == Date.class)
+      return day;
+    final Calendar utc = new GregorianCalendar(UTC);
+    utc.setTimeInMillis(day.getTime());
+    return utc;
   }
 
   /**
@@ -913,6 +944,53 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     final Calendar utc = new GregorianCalendar(UTC);
     utc.setTimeInMillis(calendar.getTimeInMillis());
     return utc;
+  }
+
+  /**
+   * Issue #16356.
+   * <p>
+   * The key a write stores for a converted one: a DATE is stored as its UTC day, so a key that keeps the time of day or the zone it was
+   * given does not equal the one read back from the record. Not part of {@link #convertToKeyType}, which also converts the keys of a
+   * lookup: cut there, 10:00 of a day would find the records of that day. Answers a new object when it changes something, never the
+   * caller's one modified.
+   */
+  public static Object toWrittenKey(final Object convertedKey, final byte keyType) {
+    if (keyType != BinaryTypes.TYPE_DATE)
+      return convertedKey;
+    if (convertedKey instanceof LocalDateTime dateTime)
+      return dateTime.toLocalDate().atStartOfDay();
+    if (!(convertedKey instanceof Date || convertedKey instanceof Calendar))
+      return convertedKey;
+
+    final long day = DateUtils.dateToEpochDays(convertedKey);
+    if (day < -DateUtils.MAX_DATE_DAY_COUNT)
+      // the midnight of its day is before the first instant the class can hold
+      return convertedKey;
+    final long midnight = day * DateUtils.MS_IN_A_DAY;
+    if (convertedKey instanceof Date date)
+      // a subclass (java.sql.Timestamp) has an equals() of its own
+      return date.getClass() == Date.class && date.getTime() == midnight ? date : new Date(midnight);
+    final Calendar utc = new GregorianCalendar(UTC);
+    utc.setTimeInMillis(midnight);
+    return utc;
+  }
+
+  /** Whether a converted DATE key is an instant that is no midnight UTC, which no stored DATE equals. */
+  public static boolean hasTimeOfDay(final Object convertedKey) {
+    return switch (convertedKey) {
+      case Date date -> Math.floorMod(date.getTime(), DateUtils.MS_IN_A_DAY) != 0;
+      case Calendar calendar -> Math.floorMod(calendar.getTimeInMillis(), DateUtils.MS_IN_A_DAY) != 0;
+      case LocalDateTime dateTime -> !dateTime.toLocalTime().equals(LocalTime.MIDNIGHT);
+      case null, default -> false;
+    };
+  }
+
+  /** {@link #toWrittenKey(Object, byte)} for every key of {@code convertedKeys}, in place. */
+  static Object[] toWrittenKeys(final Object[] convertedKeys, final byte[] keyTypes) {
+    if (convertedKeys != null)
+      for (int i = 0; i < convertedKeys.length && i < keyTypes.length; ++i)
+        convertedKeys[i] = toWrittenKey(convertedKeys[i], keyTypes[i]);
+    return convertedKeys;
   }
 
   /** True when the schema declares no property for the i-th key: the Cypher fallback of an index created before any value existed. */

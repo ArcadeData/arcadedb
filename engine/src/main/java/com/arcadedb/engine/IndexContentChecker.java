@@ -379,7 +379,7 @@ final class IndexContentChecker {
     database.getIndexer().forEachIndexKey(index, document, keys -> {
       final Object[] stored;
       try {
-        stored = index.convertLookupKeys(keys);
+        stored = index.convertWrittenKeys(keys);
       } catch (final IllegalArgumentException e) {
         // a value the key type cannot read is refused by put(): the record holds no entry for it
         return;

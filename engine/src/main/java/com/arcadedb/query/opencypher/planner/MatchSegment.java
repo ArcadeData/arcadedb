@@ -547,8 +547,7 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
         if (node.getVariable() != null)
           variables.add(node.getVariable());
       for (final RelationshipPattern relationship : path.getRelationships())
-        if (relationship.getVariable() != null)
-          variables.add(relationship.getVariable());
+        variables.addAll(relationship.getBoundNames());
     }
   }
 }

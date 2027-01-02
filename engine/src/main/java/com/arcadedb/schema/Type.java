@@ -169,6 +169,8 @@ public enum Type {
    * double. See {@link #isExactAsDouble}.
    */
   private static final long                EXACT_INTEGRAL_DOUBLE = 1L << 53;
+  /** 2^63: the end of the {@code long} range, excluded. */
+  private static final double              LONG_RANGE_END        = 0x1p63;
   /**
    * Significant digits a double carries: a decimal with no more than this is the double it narrows to, one with more
    * says something no double can (issue #8872, the same bound the SQL parser applies to a suffix-less literal).
@@ -410,6 +412,29 @@ public enum Type {
       if ((dateImplementation == Date.class || dateImplementation == Calendar.class) && Math.abs(days) > DateUtils.MAX_DATE_DAY_COUNT)
         return null;
       return DateUtils.date(database, days, dateImplementation);
+    } catch (final IllegalArgumentException | DateTimeException e) {
+      return null;
+    }
+  }
+
+  /**
+   * Issue #16391.
+   * <p>
+   * The day a text compared with a DATE property names, when the DATE is held as a {@code java.util.Date} or a {@code Calendar}:
+   * the UTC midnight such a property stores for the same text and reads back, so a record written with a text is found by that
+   * text. It is the reading of a write ({@link #convert(Database, Object, Class, Property)} with a DATE property): the patterns of
+   * the schema, a text that is an integral number as the count of days a DATE reads, a text with an offset as the UTC day of its
+   * instant, and a time of day cut away. Read as a DATETIME is, at the midnight of the default time zone of the JVM, the text
+   * equalled no record off UTC, and a range missed or took the day itself.
+   *
+   * @return the day, or null when the text is no date or names a day a {@code Date} cannot hold
+   */
+  public static Date dateDayOfTextOrNull(final Database database, final String text) {
+    try {
+      if (FileUtils.isLong(text))
+        // the milliseconds of a day are cut to the day, as the record stores them
+        return new Date(DateUtils.dateNumberToEpochDays(Long.parseLong(text)) * DateUtils.MS_IN_A_DAY);
+      return dayWrittenAsDate(database, text);
     } catch (final IllegalArgumentException | DateTimeException e) {
       return null;
     }
@@ -2500,22 +2525,53 @@ public enum Type {
   }
 
   /**
-   * Builds the {@link BigDecimal} that reads the same in decimal as the given floating point operand, so an
-   * integral operand too large for {@code double} can be compared against it exactly. A {@code Float} goes through
-   * {@link #floatToBigDecimal} and everything else through {@code BigDecimal.valueOf(double)}, both of which read
-   * the shortest decimal that round-trips the value rather than its binary expansion - the same decimal
-   * {@link #widenFloat} reads, so the exact path and the {@code double} path order the same pairs the same way.
+   * Answers whether the given {@code double} is an integer past 2^53 in the {@code long} range, {@code -2^63} included: every double of
+   * that magnitude is an integer, which its shortest decimal is not always ({@code 2^60} prints as {@code 1.152921504606847E18}). Such
+   * a double is compared, and keyed, as the {@code long} it holds (issue #16338).
+   */
+  public static boolean isLargeIntegralDouble(final double d) {
+    // a NaN fails every comparison
+    return d > EXACT_INTEGRAL_DOUBLE && d < LONG_RANGE_END || d < -EXACT_INTEGRAL_DOUBLE && d >= -LONG_RANGE_END;
+  }
+
+  /**
+   * The {@link BigDecimal} a floating point operand is compared as with a number a {@code double} cannot hold. It is the shortest
+   * decimal that round-trips the value rather than its binary expansion, the one {@link #widenFloat} reads, so that {@code 0.1} is one
+   * tenth; except past 2^53 in the {@code long} range, where it is the integer the {@code double} holds
+   * ({@link #isLargeIntegralDouble}): with the shortest decimal the double 2^60 was not equal to the LONG 2^60, and was equal to
+   * another one (issue #16338). A {@code Float} is widened through its decimal form first.
+   * <p>
+   * Either reading lies in the rounding interval of the value, so the readings order the values as the values order themselves, and
+   * comparing numbers of every class by them is one total order.
    *
    * @param value the operand, which must be finite
    *
-   * @return the decimal that reads the same
+   * @return the decimal it is compared as
    */
   public static BigDecimal floatingToBigDecimal(final Number value) {
-    if (value instanceof Float float1)
-      return floatToBigDecimal(float1);
     if (value instanceof BigDecimal bigDecimal)
       return bigDecimal;
-    return BigDecimal.valueOf(value.doubleValue());
+    final double d = value instanceof Float float1 ? widenFloat(float1) : value.doubleValue();
+    if (isLargeIntegralDouble(d))
+      return BigDecimal.valueOf((long) d);
+    return value instanceof Float float1 ? floatToBigDecimal(float1) : BigDecimal.valueOf(d);
+  }
+
+  /**
+   * Answers whether {@code key}, a number as {@link #normalizeNumberForKey} keys one, is the shortest decimal of a {@code double} that
+   * holds another integer. A version before issue #16338 keyed the double so, and keys it now as the integer it holds: what persists such
+   * keys cannot tell whether this one stands for that double or for the number it spells.
+   */
+  public static boolean mayBeDecimalKeyOfLargeDouble(final Object key) {
+    if (key instanceof Long l) {
+      final double d = l;
+      return isLargeIntegralDouble(d) && (long) d != l && BigDecimal.valueOf(d).compareTo(BigDecimal.valueOf(l)) == 0;
+    }
+    if (key instanceof BigDecimal decimal) {
+      final double d = decimal.doubleValue();
+      return isLargeIntegralDouble(d) && BigDecimal.valueOf(d).compareTo(decimal) == 0;
+    }
+    return false;
   }
 
   /**
@@ -2604,7 +2660,9 @@ public enum Type {
       return false;
     if (bd.precision() <= MAX_DOUBLE_DIGITS)
       return BinaryComparator.compareDoubles(d, bd.doubleValue()) == 0;
-    return new BigDecimal(d).compareTo(bd) == 0;
+    // the decimal a large double prints as equals it too, however many of its digits are zeros: 1152921504606847000 has 19, and is 2^60.
+    // Any other double is ordered as that decimal, which needs no loosening
+    return new BigDecimal(d).compareTo(bd) == 0 || isLargeIntegralDouble(d) && BigDecimal.valueOf(d).compareTo(bd) == 0;
   }
 
   // Deliberately as loose as the index key: Type.convert narrows the operand, so 1e-50 reads as 0.0f and finds it (#8882)
@@ -2764,7 +2822,7 @@ public enum Type {
           right = widenFloat(float1);
         } else {
           left = BigDecimal.valueOf(left.longValue());
-          right = floatToBigDecimal(float1);
+          right = floatingToBigDecimal(float1);
         }
       } else if (right instanceof Double double1) {
         // Same 2^53 bound as the Float branch above (issue #7628)
@@ -2772,7 +2830,7 @@ public enum Type {
           left = left.doubleValue();
         else {
           left = BigDecimal.valueOf(left.longValue());
-          right = BigDecimal.valueOf(double1);
+          right = floatingToBigDecimal(double1);
         }
       } else if (right instanceof BigDecimal)
         left = new BigDecimal(left.longValue());
@@ -2789,7 +2847,7 @@ public enum Type {
         left = widenFloat(left.floatValue());
       else if (right instanceof BigDecimal bigDecimal) {
         if (isFinite(left))
-          left = floatToBigDecimal(left.floatValue());
+          left = floatingToBigDecimal(left);
         else {
           left = left.doubleValue();
           right = finiteDoubleValue(bigDecimal);
@@ -2808,7 +2866,7 @@ public enum Type {
           left = widenFloat(float1);
           right = right.doubleValue();
         } else {
-          left = floatToBigDecimal(float1);
+          left = floatingToBigDecimal(float1);
           right = BigDecimal.valueOf(right.longValue());
         }
       } else if (right instanceof BigInteger bigInteger1) {
@@ -2817,7 +2875,7 @@ public enum Type {
         // double instead - Double.compare() already orders NaN/Infinity totally (issue #7669 review, CodeRabbit).
         final float float1 = left.floatValue();
         if (Float.isFinite(float1)) {
-          left = floatToBigDecimal(float1);
+          left = floatingToBigDecimal(float1);
           right = new BigDecimal(bigInteger1);
         } else {
           left = widenFloat(float1);
@@ -2829,7 +2887,7 @@ public enum Type {
       // DOUBLE
       if (right instanceof BigDecimal bigDecimal) {
         if (isFinite(left))
-          left = BigDecimal.valueOf(left.doubleValue());
+          left = floatingToBigDecimal(left);
         else
           right = finiteDoubleValue(bigDecimal);
       } else if (right instanceof Float float1)
@@ -2840,7 +2898,7 @@ public enum Type {
         if (isExactAsDouble(long1) || !Double.isFinite(double1))
           right = right.doubleValue();
         else {
-          left = BigDecimal.valueOf(double1);
+          left = floatingToBigDecimal(double1);
           right = BigDecimal.valueOf(long1);
         }
       } else if (right instanceof Byte || right instanceof Short || right instanceof Integer)
@@ -2850,7 +2908,7 @@ public enum Type {
         // NaN/Infinity (issue #7669 review, CodeRabbit).
         final double double1 = left.doubleValue();
         if (Double.isFinite(double1)) {
-          left = BigDecimal.valueOf(double1);
+          left = floatingToBigDecimal(double1);
           right = new BigDecimal(bigInteger1);
         } else
           right = finiteDoubleValue(bigInteger1);
@@ -2870,7 +2928,7 @@ public enum Type {
         // CodeRabbit): floatToBigDecimal() throws NumberFormatException on NaN/Infinity.
         if (Float.isFinite(float1)) {
           left = new BigDecimal(bigInteger);
-          right = floatToBigDecimal(float1);
+          right = floatingToBigDecimal(float1);
         } else {
           left = finiteDoubleValue(bigInteger);
           right = widenFloat(float1);
@@ -2880,7 +2938,7 @@ public enum Type {
         // CodeRabbit): BigDecimal.valueOf(double) throws NumberFormatException on NaN/Infinity.
         if (Double.isFinite(double1)) {
           left = new BigDecimal(bigInteger);
-          right = BigDecimal.valueOf(double1);
+          right = floatingToBigDecimal(double1);
         } else
           left = finiteDoubleValue(bigInteger);
       } else if (right instanceof Short short1) {
@@ -2902,7 +2960,7 @@ public enum Type {
         right = new BigDecimal(long1);
       else if (right instanceof Float float1) {
         if (isFinite(float1))
-          right = floatToBigDecimal(float1);
+          right = floatingToBigDecimal(float1);
         else {
           // an infinity or NaN has no decimal form: both meet at double, the decimal clamped so it still orders below an infinity (issue #12694)
           left = finiteDoubleValue(bigDecimal);
@@ -2910,7 +2968,7 @@ public enum Type {
         }
       } else if (right instanceof Double double1) {
         if (Double.isFinite(double1))
-          right = BigDecimal.valueOf(double1);
+          right = floatingToBigDecimal(double1);
         else
           left = finiteDoubleValue(bigDecimal);
       } else if (right instanceof Short short1)
@@ -2955,9 +3013,9 @@ public enum Type {
    * with trailing zeros stripped for any other value. Non-finite floating point values (NaN, +/-Infinity) cannot be
    * represented as BigDecimal and are returned unchanged; all non-numeric values are returned unchanged.
    * <p>
-   * The value is the one the stripped BigDecimal of {@link BigDecimal#valueOf(double)} - the decimal form - holds, as it
-   * always was: the {@code Long} only stands in for the BigDecimal of an integer, so two numbers share a key exactly when
-   * their stripped BigDecimals are equal. It spares the integral keys - the most common numeric GROUP BY key - a
+   * The value is the one the stripped BigDecimal of {@link #floatingToBigDecimal} holds, the one the comparison operators read: the
+   * {@code Long} only stands in for the BigDecimal of an integer, so two numbers share a key exactly when their stripped
+   * BigDecimals are equal. It spares the integral keys - the most common numeric GROUP BY key - a
    * BigDecimal and the divisions that strip it on every row (issue #9496).
    *
    * @param value the value to normalise (may be {@code null})
@@ -2985,7 +3043,8 @@ public enum Type {
           return value;
         // AN INTEGRAL DOUBLE UP TO 2^53 IS AN INTEGER ITS DECIMAL FORM WRITES EXACTLY (THE SHORTEST DIGITS THAT TELL IT FROM
         // ITS NEIGHBOURS, WHICH ARE AT MOST 1 APART): BigDecimal.valueOf(d) WOULD HOLD THAT INTEGER, KEYED AS ITS Long
-        if (d == Math.rint(d) && Math.abs(d) <= EXACT_INTEGRAL_DOUBLE)
+        // PAST IT, IN THE RANGE OF A long, IT IS THE INTEGER IT HOLDS, AS THE COMPARISON WITH A LONG READS IT (ISSUE #16338)
+        if (d == Math.rint(d) && Math.abs(d) <= EXACT_INTEGRAL_DOUBLE || isLargeIntegralDouble(d))
           return (long) d;
         return integralAsLong(BigDecimal.valueOf(d).stripTrailingZeros());
       }
@@ -3308,15 +3367,43 @@ public enum Type {
     else if (value instanceof LocalDate date)
       return new Date(date.toEpochDay() * DateUtils.MS_IN_A_DAY);
     else if (value instanceof String valueAsString) {
-      if (isDateProperty(property) && FileUtils.isLong(valueAsString))
-        return new Date(dateNumberToEpochMillis(Long.parseLong(valueAsString)));
+      if (isDateProperty(property)) {
+        if (FileUtils.isLong(valueAsString))
+          return new Date(dateNumberToEpochMillis(Long.parseLong(valueAsString)));
+        return dayWrittenAsDate(database, valueAsString);
+      }
       if (database != null)
         return parseDate(database, valueAsString, database.getSchema().getDateTimeFormat(), database.getSchema().getDateFormat());
       if (FileUtils.isLong(valueAsString))
         return new Date(Long.parseLong(valueAsString));
-      return dateFromSharedChain(null, valueAsString);
+      return dateFromSharedChain(null, valueAsString, null);
     }
     throw new IllegalArgumentException("Object of class " + value.getClass() + " cannot be converted to Date");
+  }
+
+  /**
+   * Issue #16381.
+   * <p>
+   * The text written into a DATE property held as a {@code java.util.Date} or a {@code Calendar}: the UTC midnight of the day the
+   * text names, which is the day the record stores and the value it reads back as. The text is read by the chain that reads it
+   * for a DATETIME ({@link #parseDate}), so a pattern of the schema, a two-digit year, a date the lenient resolution moves and
+   * a text that names its own offset or zone all read as they did. The one difference is where a text with no offset is anchored:
+   * to UTC, the clock the stored day is counted on. Anchored to the default time zone of the JVM, as a DATETIME is, it was the day
+   * before east of UTC, and with a late time of day the day after west of it.
+   *
+   * @throws DateTimeException        when the text is no date
+   * @throws IllegalArgumentException when the text names a day a {@code Date} cannot hold
+   */
+  private static Date dayWrittenAsDate(final Database database, final String text) {
+    // a text that is no date raises a DateTimeException, which convert() reports as it does for the other date targets
+    final Date instant = database != null ?
+        parseDate(database, text, database.getSchema().getDateTimeFormat(), database.getSchema().getDateFormat(), ZoneOffset.UTC) :
+        dateFromSharedChain(null, text, ZoneOffset.UTC);
+    final long day = Math.floorDiv(instant.getTime(), DateUtils.MS_IN_A_DAY);
+    if (day < -DateUtils.MAX_DATE_DAY_COUNT)
+      // the midnight of its day is before the first instant a Date can hold
+      throw new IllegalArgumentException("Date value '" + text + "' is outside the supported range");
+    return new Date(day * DateUtils.MS_IN_A_DAY);
   }
 
   /**
@@ -3329,15 +3416,27 @@ public enum Type {
    */
   public static Date parseDate(final Database database, final String value, final String dateTimeFormat,
       final String dateFormat) {
+    return parseDate(database, value, dateTimeFormat, dateFormat, null);
+  }
+
+  /**
+   * {@link #parseDate(Database, String, String, String)} with the zone a text that names none is anchored to.
+   *
+   * @param zoneOfZoneLessText the zone, or null for the one a DATETIME is read in: the default of the JVM for a pattern of the
+   *                           schema, the zone of the database for the built-in shapes
+   */
+  private static Date parseDate(final Database database, final String value, final String dateTimeFormat, final String dateFormat,
+      final ZoneId zoneOfZoneLessText) {
     if (FileUtils.isLong(value))
       return new Date(Long.parseLong(value));
-    final Date fromDateTimeFormat = parseWithDateTimeFormat(dateTimeFormat, value);
+    final TimeZone zone = zoneOfZoneLessText != null ? TimeZone.getTimeZone(zoneOfZoneLessText) : null;
+    final Date fromDateTimeFormat = parseWithDateTimeFormat(dateTimeFormat, value, zone);
     if (fromDateTimeFormat != null)
       return fromDateTimeFormat;
-    final Date fromDateFormat = parseFully(dateFormat, value);
+    final Date fromDateFormat = parseFully(dateFormat, value, zone);
     if (fromDateFormat != null)
       return fromDateFormat;
-    return dateFromSharedChain(database, value);
+    return dateFromSharedChain(database, value, zoneOfZoneLessText);
   }
 
   /**
@@ -3355,20 +3454,20 @@ public enum Type {
    *   when it refuses the text, so a text it reads costs nothing more.</li>
    * </ul>
    */
-  private static Date parseWithDateTimeFormat(final String pattern, final String value) {
+  private static Date parseWithDateTimeFormat(final String pattern, final String value, final TimeZone zoneOfZoneLessText) {
     final boolean spellsFraction = DateUtils.scanSecondFields(pattern).hasFractionField();
     if (spellsFraction) {
-      final Date withFraction = parseFractionTolerant(pattern, value);
+      final Date withFraction = parseFractionTolerant(pattern, value, zoneOfZoneLessText);
       if (withFraction != null)
         return withFraction;
     }
-    final Date exact = parseFully(pattern, value);
-    return exact != null || spellsFraction ? exact : parseFractionTolerant(pattern, value);
+    final Date exact = parseFully(pattern, value, zoneOfZoneLessText);
+    return exact != null || spellsFraction ? exact : parseFractionTolerant(pattern, value, zoneOfZoneLessText);
   }
 
-  private static Date parseFractionTolerant(final String pattern, final String value) {
+  private static Date parseFractionTolerant(final String pattern, final String value, final TimeZone zoneOfZoneLessText) {
     final Temporal parsed = DateUtils.parseWithFractionTolerantPattern(value, pattern);
-    return parsed != null ? toDateAsSimpleDateFormatReadsIt(parsed) : null;
+    return parsed != null ? toDateAsSimpleDateFormatReadsIt(parsed, zoneOfZoneLessText) : null;
   }
 
   /**
@@ -3377,8 +3476,10 @@ public enum Type {
    * text named, otherwise the JVM's default, which a {@code SimpleDateFormat} built without one uses), so a text with a fraction
    * reads as the instant its whole second reads as, plus the fraction. The sub-millisecond digits are dropped, as a {@link Date}
    * cannot hold them.
+   *
+   * @param zoneOfZoneLessText the zone a text that names no offset is anchored to, or null for the JVM's default
    */
-  private static Date toDateAsSimpleDateFormatReadsIt(final Temporal parsed) {
+  private static Date toDateAsSimpleDateFormatReadsIt(final Temporal parsed, final TimeZone zoneOfZoneLessText) {
     final LocalDateTime local;
     final TimeZone zone;
     if (parsed instanceof OffsetDateTime offset) {
@@ -3386,7 +3487,7 @@ public enum Type {
       zone = TimeZone.getTimeZone(offset.getOffset());
     } else {
       local = (LocalDateTime) parsed;
-      zone = TimeZone.getDefault();
+      zone = zoneOfZoneLessText != null ? zoneOfZoneLessText : TimeZone.getDefault();
     }
     final GregorianCalendar calendar = new GregorianCalendar(zone, Locale.ENGLISH);
     calendar.clear();
@@ -3416,9 +3517,13 @@ public enum Type {
    * SimpleDateFormat rather than a DateTimeFormatter here because this branch keeps SimpleDateFormat's lenient
    * resolution and its default-time-zone anchoring, which java.time does not reproduce.
    */
-  private static Date parseFully(final String pattern, final String valueAsString) {
+  private static Date parseFully(final String pattern, final String valueAsString, final TimeZone zoneOfZoneLessText) {
     final ParsePosition position = new ParsePosition(0);
-    final Date parsed = new SimpleDateFormat(pattern, Locale.ENGLISH).parse(valueAsString, position);
+    final SimpleDateFormat format = new SimpleDateFormat(pattern, Locale.ENGLISH);
+    if (zoneOfZoneLessText != null)
+      // a zone the text names itself still wins: the parser reads it over this one
+      format.setTimeZone(zoneOfZoneLessText);
+    final Date parsed = format.parse(valueAsString, position);
     return parsed != null && position.getIndex() == valueAsString.length() ? parsed : null;
   }
 
@@ -3432,7 +3537,7 @@ public enum Type {
    * have produced for the same wall-clock, and its sub-millisecond digits are dropped because {@link Date} cannot
    * hold them.
    */
-  private static Date dateFromSharedChain(final Database database, final String valueAsString) {
+  private static Date dateFromSharedChain(final Database database, final String valueAsString, final ZoneId zoneOfZoneLessText) {
     // parseZonedDateTime for the same reason as the Instant branch: a Date is an instant, so an offset the value
     // carries is kept rather than swapped for the database's zone.
     //
@@ -3441,7 +3546,7 @@ public enum Type {
     // with a DateTimeFormatter would be deterministic wasted work on the commonest DATETIME target, and a second
     // interpretation of the same pattern that could answer differently from the first. Only the ISO and
     // SQL-timestamp shapes are left to try here.
-    return Date.from(DateUtils.parseZonedDateTime(database, valueAsString, false).toInstant());
+    return Date.from(DateUtils.parseZonedDateTime(database, valueAsString, false, zoneOfZoneLessText).toInstant());
   }
 
   /** A DATE property holds whole days, which a datetime-valued implementation of it must be truncated to (issue #9324). */

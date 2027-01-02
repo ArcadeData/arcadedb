@@ -422,7 +422,7 @@ public final class OrderedIndexRange implements Iterator<Document>, AutoCloseabl
         return nullKeys != NullKeys.SKIPPED && lower == null && upper == null
             && index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX;
       try {
-        final Object[] converted = index.convertLookupKeys(key);
+        final Object[] converted = index.convertWrittenKeys(key);
         final byte[] keyTypes = index.getBinaryKeyTypes();
         return isInside(keyTypes, converted, lower, lowerInclusive, 1) && isInside(keyTypes, converted, upper, upperInclusive, -1);
       } catch (final IllegalArgumentException e) {

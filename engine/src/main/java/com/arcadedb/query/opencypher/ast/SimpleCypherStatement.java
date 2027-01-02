@@ -22,6 +22,7 @@ import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.query.OperationType;
+import com.arcadedb.query.opencypher.LoadCSVRowContext;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
@@ -203,7 +204,8 @@ public class SimpleCypherStatement implements CypherStatement {
 
   private static boolean hasRowIndependentLabels(final NodePattern node) {
     for (final Expression label : node.getDynamicLabels())
-      if (!RowIndependentValues.isRowIndependent(label) || callsUnresolvedFunction(label) || readsTheClock(label))
+      if (!readsNoVariable(label) || !RowIndependentValues.isDeterministic(label) || callsUnresolvedFunction(label)
+          || readsTheClock(label) || LoadCSVRowContext.isReadBy(label))
         return false;
     return true;
   }
@@ -213,18 +215,16 @@ public class SimpleCypherStatement implements CypherStatement {
       if (matchClause.hasPathPatterns())
         for (final PathPattern path : matchClause.getPathPatterns())
           for (final NodePattern node : path.getNodes())
-            if (node.hasDynamicLabels() && !hasRowIndependentLabels(node) && readsNoVariable(node.getDynamicLabels()))
+            if (node.hasDynamicLabels() && !hasRowIndependentLabels(node) && node.getDynamicLabels().stream()
+                .allMatch(SimpleCypherStatement::readsNoVariable))
               return true;
     return false;
   }
 
-  private static boolean readsNoVariable(final List<Expression> expressions) {
-    for (final Expression expression : expressions) {
-      final CypherReferencedVariables read = CypherReferencedVariables.of(expression);
-      if (!read.isComplete() || !read.getNames().isEmpty())
-        return false;
-    }
-    return true;
+  /** Whether the expression reads no variable of the row: a name that a comprehension or a reduce() inside it binds is its own. */
+  private static boolean readsNoVariable(final Expression expression) {
+    final CypherReferencedVariables read = CypherReferencedVariables.freeOf(expression);
+    return read.isComplete() && read.getNames().isEmpty();
   }
 
   /**

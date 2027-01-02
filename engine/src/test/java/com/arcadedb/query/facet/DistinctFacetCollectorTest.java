@@ -516,8 +516,8 @@ class DistinctFacetCollectorTest extends TestHelper {
     doubles.collectPatched(11, longValue(0L));
     doubles.collectPatched(12, doubleValue(1.5));
     doubles.beginBucket(1, null, null);
-    // keyed as count(DISTINCT) keys them (Type.normalizeForKey): 2^60 as a long and as a double are two values (the double keys as its
-    // shortest decimal form), a DECIMAL no double holds is its own value (0.1 vs 0.10000000000000000001, 2^53 vs 2^53 + 1)
+    // keyed as count(DISTINCT) keys them (Type.normalizeForKey): 2^60 as a long and as a double are one value (issue #16338), a
+    // DECIMAL no double holds is its own value (0.1 vs 0.10000000000000000001, 2^53 vs 2^53 + 1)
     final List<Object> raws = List.of(1L, 1, (short) 1, 1.0d, 1.0f, new BigDecimal("1.00"), -0.0d, 0L, 1.5d, new BigDecimal("1.5"), 1L << 60,
         (double) (1L << 60), 0.1d, new BigDecimal("0.1"), new BigDecimal("0.10000000000000000001"), new BigDecimal("9007199254740992"),
         new BigDecimal("9007199254740993"), 1e20d, new BigDecimal("1E+20"));
@@ -529,7 +529,7 @@ class DistinctFacetCollectorTest extends TestHelper {
       keys.add(Type.normalizeForKey(raw));
     for (final Object raw : raws)
       keys.add(Type.normalizeForKey(raw));
-    assertThat(keys).hasSize(10);
+    assertThat(keys).hasSize(9);
     assertThat(distinct(result)).isEqualTo(new DistinctValue(keys.size(), true));
 
     // Long.MIN_VALUE is a value like any other (the long set's empty slot is not)

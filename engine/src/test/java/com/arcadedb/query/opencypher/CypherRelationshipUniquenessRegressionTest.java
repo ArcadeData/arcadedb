@@ -261,7 +261,7 @@ class CypherRelationshipUniquenessRegressionTest {
 
     // Regression: #7165
     /**
-     * A quantified path pattern does its own relationship-isomorphism bookkeeping in {@code QuantifiedPathStep},
+     * A quantified path pattern does its own relationship-isomorphism bookkeeping in {@code QuantifiedPathWalk},
      * off the same scope, so it lost rows to a preceding CALL exactly as a plain relationship pattern did.
      */
     @Test
@@ -936,17 +936,19 @@ class CypherRelationshipUniquenessRegressionTest {
      * rather than assuming it. Ordinary variable-length MATCH now uses {@code VarLengthExpand}; when a
      * comma separates disconnected relationship components, the physical Cartesian product applies the
      * clause-wide relationship-uniqueness check to each candidate pair before merging it into a row,
-     * rather than merging first and filtering afterward. shortestPath remains a separate traditional
-     * capability.
+     * rather than merging first and filtering afterward. A shortestPath takes no part in the uniqueness
+     * of the clause (#14996), and is searched for by {@code ShortestPathJoin} (#15593).
      */
     @Test
-    void theOptimizerRoutesOrdinaryVariableLengthHopsButNotShortestPath() {
+    void theOptimizerRoutesVariableLengthHopsAndShortestPaths() {
       assertThat(planOf("MATCH (x:C)-[*1..2]->(y:A), (p:E)-[]->(q:A) RETURN x.n AS a"))
           .contains("VarLengthExpand")
           .contains("RelationshipUniquenessFilter")
           .doesNotContain("Traditional Execution");
       assertThat(planOf("MATCH p1 = shortestPath((x:C)-[*1..2]->(y:A)), (p:E)-[]->(q:A) RETURN x.n AS a"))
-          .contains("Traditional Execution");
+          .contains("ShortestPathJoin")
+          .doesNotContain("RelationshipUniquenessFilter")
+          .doesNotContain("Traditional Execution");
       assertThat(planOf("MATCH (x:C)-[*1..2]->(y:A) RETURN x.n AS a"))
           .contains("VarLengthExpand")
           .doesNotContain("Traditional Execution");

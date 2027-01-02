@@ -651,6 +651,15 @@ public interface DatabaseInternal extends Database {
   }
 
   /**
+   * Whether a new index may keep every digit of its DATETIME_MICROS and DATETIME_NANOS keys under a setting with which a build before
+   * issue #16039 cut them to milliseconds. Every node of a cluster writes to the index, so a replicated database answers {@code true}
+   * only once each of them keeps the digits.
+   */
+  default boolean canKeepSubMillisKeys() {
+    return true;
+  }
+
+  /**
    * The configuration the replication layer sizes its entries against: where engine code that must fit its work into
    * one replicated entry reads the cap from, as {@code GlobalConfiguration.maxReplicatedRaftEntrySize(...)} and the
    * sealed-store helpers next to it (issue #9430).
@@ -724,6 +733,19 @@ public interface DatabaseInternal extends Database {
    */
   default boolean keepLockedUntilCompactionIsPublished(final int fileId) {
     return false;
+  }
+
+  /**
+   * Tells the compaction running on this thread that it takes the page count of an existing file back to {@code pages} before it
+   * appends to it, discarding pages an earlier compaction wrote and never published (issue #16394). A replicated compaction ships what
+   * it appended from the page count it found when it started: without this it would leave out the pages written again below that count.
+   * Nothing to do standalone.
+   *
+   * @param fileId the file the compaction appends to
+   * @param pages  the page count it starts from
+   */
+  default void compactionRollsBackPagesOf(final int fileId, final int pages) {
+    // nothing is shipped
   }
 
   /**

@@ -314,14 +314,12 @@ class CypherShortestPathBoundsRegressionTest {
 
     // Regression: #7009
     @Test
-    void theMatchFormStillPlansAsAShortestPathStep() {
-      // The optimizer declines every ShortestPathPattern and falls back to the traditional plan, so the
-      // bound has exactly one evaluator to reach. Pin that, otherwise a future optimizer capability could
-      // route these queries past the fix without any test noticing.
+    void theMatchFormIsPlannedAsASearchWithItsBounds() {
+      // The operator of the optimizer and the step share one search, so the bound has exactly one evaluator to reach (#15593)
       try (final ResultSet rs = database.query("opencypher",
           "EXPLAIN MATCH (s:N {k:'a'}), (e:N {k:'b'}), p = shortestPath((s)-[:LINK*..2]-(e)) RETURN p")) {
         assertThat(rs.hasNext()).isTrue();
-        assertThat(rs.next().<Object>getProperty("executionPlanAsString").toString()).contains("SHORTEST PATH");
+        assertThat(rs.next().<Object>getProperty("executionPlanAsString").toString()).contains("ShortestPathJoin (s)-[:LINK*1..2]-(e)");
       }
     }
 
@@ -347,7 +345,7 @@ class CypherShortestPathBoundsRegressionTest {
    * {@code shortestPath((a)-[:LINK*3..5]-(a))} answered with a path of length 0, which is not in [3, 5],
    * and a declared minimum was silently unenforceable for exactly this one endpoint pair.
    * <p>
-   * The rule, implemented by {@code ShortestPathStep.HopBounds.accepts(0)} for every evaluator: the zero-length path answers
+   * The rule, implemented by {@code ShortestPathSearch.HopBounds.accepts(0)} for every evaluator: the zero-length path answers
    * only a pattern whose minimum is zero ({@code [*0..]}). Zero hops is not in the declared range of any other pattern, so it
    * has no answer for that pair, and the pattern is NOT re-interpreted as a request for the shortest cycle back to the
    * source - the same substitution the bound check already refuses for distinct endpoints, where a shortest path below the

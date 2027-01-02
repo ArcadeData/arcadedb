@@ -82,6 +82,8 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
    * {@link #explain} shows: it informs, and no row depends on it.
    */
   private volatile boolean                          answeredByTypeScan;
+  /** The seeks the last execution read when they were not the planned ones (issue #16308), shown and shared as the flag above is. */
+  private volatile List<EdgeIndexSeedPlanner.TypeSeek> narrowerSeeks;
 
   public EdgeIndexSeek(final List<EdgeIndexSeedPlanner.TypeSeek> seeks, final Map<String, Object> relationshipProperties,
       final Direction direction, final String sourceVariable,
@@ -139,6 +141,8 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
     final MatchEdgeByIndexStep step = new MatchEdgeByIndexStep(seeks, direction, sourceVariable, relationshipVariable, targetVariable,
         sourceFilter, targetFilter, relationshipProperties, context).filteredBy(relationshipFilter).giveWayToAScan(wideRangeScan);
     answeredByTypeScan = false;
+    narrowerSeeks = null;
+    step.onNarrowerSeeks(chosen -> narrowerSeeks = chosen);
     step.onTypeScan(() -> answeredByTypeScan = true);
     return step;
   }
@@ -247,12 +251,14 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
       sb.append(MatchEdgeByIdStep.describe(ids, edgeTypes, direction, sourceVariable, relationshipVariable, targetVariable,
           sourceFilter, targetFilter));
     else {
-      sb.append(MatchEdgeByIndexStep.describe(schema, seeks, direction, sourceVariable, relationshipVariable, targetVariable,
-          sourceFilter, targetFilter));
+      // read once: another execution of the cached plan writes it
+      final List<EdgeIndexSeedPlanner.TypeSeek> read = narrowerSeeks;
+      sb.append(MatchEdgeByIndexStep.describe(schema, read != null ? read : seeks, direction, sourceVariable, relationshipVariable,
+          targetVariable, sourceFilter, targetFilter));
       if (relationshipFilter != null)
         sb.append(" [filter: ").append(relationshipFilter.getText()).append("]");
       if (answeredByTypeScan)
-        sb.append(MatchEdgeByIndexStep.typeScanNote(seeks));
+        sb.append(MatchEdgeByIndexStep.typeScanNote(read != null ? read : seeks));
     }
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
