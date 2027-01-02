@@ -20,6 +20,7 @@ package com.arcadedb.test.load;
 
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.test.support.ContainerLogs;
 import com.arcadedb.test.support.DatabaseWrapper;
 import com.arcadedb.test.support.FacetDatabaseWrapper;
 import com.arcadedb.test.support.FacetSnapshot;
@@ -248,20 +249,13 @@ class ThreeNodesFacetLoadTestIT extends FacetLoadTestTemplate {
   private JSONObject scanReads(final GenericContainer<?> container) {
     final JSONObject reads = new JSONObject();
     try {
-      final String logs = container.getLogs();
-      reads.put("skipped", occurrences(logs, "record(s) that could not be read")).put("brokenChain", occurrences(logs, "broken chunk chain"));
+      final int[] counts = ContainerLogs.count(container, "record(s) that could not be read", "broken chunk chain");
+      reads.put("skipped", counts[0]).put("brokenChain", counts[1]);
     } catch (final RuntimeException e) {
       reads.put("error", e.toString());
     }
     logger.info("Scan reads of {}: {}", container.getContainerName(), reads);
     return reads;
-  }
-
-  private static long occurrences(final String text, final String marker) {
-    long count = 0L;
-    for (int from = text.indexOf(marker); from >= 0; from = text.indexOf(marker, from + marker.length()))
-      count++;
-    return count;
   }
 
   /**

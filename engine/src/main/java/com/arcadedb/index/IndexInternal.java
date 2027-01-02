@@ -26,6 +26,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.Component;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -33,6 +34,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -86,12 +88,15 @@ public interface IndexInternal extends Index {
    *
    * @param database                the database whose build transaction is being chunked
    * @param processedRecords        how many records the build has indexed so far
-   * @param buildIndexBatchSize     records per chunk; non-positive means no chunking
+   * @param buildIndexBatchSize     records per chunk, fewer when the transaction gets large; non-positive means no chunking
    * @param sharesCallerTransaction when true the build owns nothing and commits nothing
    */
   static void commitBuildBatch(final DatabaseInternal database, final long processedRecords,
       final int buildIndexBatchSize, final boolean sharesCallerTransaction) {
-    if (sharesCallerTransaction || buildIndexBatchSize <= 0 || processedRecords % buildIndexBatchSize != 0)
+    if (sharesCallerTransaction || buildIndexBatchSize <= 0)
+      return;
+    // A record can queue thousands of entries (a full-text index), so the chunk also ends on what its transaction holds
+    if (processedRecords % buildIndexBatchSize != 0 && !database.getTransaction().isBatchLarge(TransactionContext.LOAD_BUDGET_PARTS))
       return;
     database.getWrappedDatabaseInstance().commit();
     database.getWrappedDatabaseInstance().begin();
@@ -101,7 +106,8 @@ public interface IndexInternal extends Index {
    * The version of {@code scanned} a scan-based build must index: the transaction's own written copy when it has one,
    * the page image the scan handed over otherwise.
    * <p>
-   * A bucket scan reads bytes off pages, and an UPDATE inside a transaction does not touch the page until commit -
+   * {@code scanBucket()} answers the written copy itself since issue #16372, which makes this a second guard for a build.
+   * Why it matters: a bucket scan reads bytes off pages, and an UPDATE inside a transaction does not touch the page until commit -
    * it is parked as a deferred update and serialized in the first commit phase, precisely so that repeatedly updating
    * the same record does not rewrite the page each time. So a build sharing the caller's transaction (issue #6324,
    * item 1) sees the record's OLD content and would index a key the record no longer has, while the commit-time
@@ -130,6 +136,26 @@ public interface IndexInternal extends Index {
     return (Document) scanned;
   }
 
+  /**
+   * The refusal of a build over a record whose indexed value the declared key type cannot read, a STRING 'abc' under an INTEGER
+   * property (issue #15035): a refusal over the stored data, answered as the caller's request like the other DDL refusals of that
+   * kind (issue #12037), naming the record, not a raw NumberFormatException answered as a server fault.
+   * <p>
+   * One wording for every path of a build: the record-at-a-time scan of an LSM_TREE and of a HASH index, the sorted and the in-place
+   * bulk loader, the shadow file of a HASH rebuild and the records the caller's own transaction wrote. Only a build raises it: an
+   * ordinary write, a removal and a lookup keep the conversion they have.
+   *
+   * @param index the index being built
+   * @param rid   the record that holds the value
+   * @param e     what the key conversion raised
+   */
+  static ValidationException unreadableStoredKey(final IndexInternal index, final RID rid, final IllegalArgumentException e) {
+    return new ValidationException(ValidationException.Kind.TYPE,
+        "Cannot index record " + rid + " in '" + index.getTypeName() + index.getPropertyNames()
+            + "': a stored value cannot be read as the declared key type " + Arrays.toString(index.getKeyTypes()) + ", "
+            + e.getMessage() + ". Fix or delete the non-conforming records first", e);
+  }
+
   boolean compact() throws IOException, InterruptedException;
 
   IndexMetadata getMetadata();
@@ -152,6 +178,17 @@ public interface IndexInternal extends Index {
    */
   default Object[] convertLookupKeys(final Object[] keys) {
     return keys;
+  }
+
+  /**
+   * The keys under which a write of {@code keys}, the indexed values of a record, stores its entry: {@link #convertLookupKeys}, with a
+   * value finer than what the key type stores cut to it (issue #16356). A record is compared with the entries of the index through this
+   * one: a record the transaction wrote still answers the value as it was given.
+   *
+   * @throws IllegalArgumentException when a declared key type cannot read a value
+   */
+  default Object[] convertWrittenKeys(final Object[] keys) {
+    return convertLookupKeys(keys);
   }
 
   /**
@@ -329,6 +366,15 @@ public interface IndexInternal extends Index {
    * before the fill reopens without it. Only the kinds the rebuild in place creates bucket indexes for keep it.
    */
   default boolean isAwaitingFill() {
+    return false;
+  }
+
+  /**
+   * Whether the file of this bucket index lost the page that defines it (issue #16249), so it can answer nothing until it is rebuilt.
+   * Like one {@link #isAwaitingFill() awaiting its fill}, it does not cover its bucket and queries read the type instead; unlike it,
+   * writes are refused, because a unique constraint could not be checked. Only the HASH kind, whose damaged file stays in the schema.
+   */
+  default boolean isContentMissing() {
     return false;
   }
 

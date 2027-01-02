@@ -29,6 +29,7 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.schema.DocumentType;
@@ -213,6 +214,13 @@ public class StatisticsProvider {
         || itemType == Type.LONG;
   }
 
+  /** The declared type of a property of {@code typeName}, its supertypes' included, or null when it is not declared. */
+  public Type getPropertyType(final String typeName, final String propertyName) {
+    final DocumentType type = database != null && typeName != null ? database.getSchema().getTypeOrNull(typeName) : null;
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
+    return property != null ? property.getType() : null;
+  }
+
   /**
    * Returns statistics for a specific type.
    *
@@ -309,8 +317,7 @@ public class StatisticsProvider {
 
   private long rowsPerKey(final String indexName, final int boundColumns) {
     final Schema schema = database.getSchema();
-    if (!schema.existsIndex(indexName) || !(schema.getIndexByName(indexName) instanceof TypeIndex index)
-        || !index.isReadyForQueries())
+    if (!(SchemaIndexes.findByName(schema, indexName) instanceof TypeIndex index) || !index.isReadyForQueries())
       return -1L;
     if (index.isUnique() && boundColumns >= index.getPropertyNames().size())
       return 1L;
@@ -515,12 +522,12 @@ public class StatisticsProvider {
     return sought.isEmpty() ? null : new MultiTypeCover(sought.size(), rowsPerValue, walked);
   }
 
-  /** The records of the type an index is declared on, or {@code readable} when this user may not count them all. */
-  private long indexedRecords(final TypeIndex index, final long readable) {
+  /** The records of the type an index is declared on, or {@code otherwise} when this user may not count them all. */
+  public long indexedRecords(final TypeIndex index, final long otherwise) {
     try {
       return database.countType(index.getTypeName(), true);
     } catch (final SecurityException e) {
-      return readable;
+      return otherwise;
     }
   }
 
@@ -565,7 +572,21 @@ public class StatisticsProvider {
     if (database == null)
       return List.of();
 
-    final List<DocumentType> matching = Labels.matchingVertexTypes(database.getSchema(), labels, disjunction);
+    return rootsOf(Labels.matchingVertexTypes(database.getSchema(), labels, disjunction));
+  }
+
+  /**
+   * The names of the vertex types that carry a label of each of {@code groups}, without those with a supertype among them: for
+   * {@code [A], [B]} the composite type {@code A~B}, and {@code A~B~C} beside it, which does not extend it.
+   */
+  public List<String> getVertexRootTypesOfAll(final List<List<String>> groups) {
+    final List<DocumentType> matching = Labels.matchingVertexTypes(database.getSchema(), groups.getFirst(), true);
+    for (final List<String> group : groups)
+      matching.removeIf(type -> !Labels.matches(type, group, true));
+    return rootsOf(matching).stream().map(DocumentType::getName).toList();
+  }
+
+  private static List<DocumentType> rootsOf(final List<DocumentType> matching) {
     final Set<DocumentType> matchingSet = new HashSet<>(matching);
 
     final List<DocumentType> roots = new ArrayList<>();

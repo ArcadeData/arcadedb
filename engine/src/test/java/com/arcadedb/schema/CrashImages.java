@@ -60,7 +60,8 @@ import java.util.stream.Stream;
  * (issue #14339). Nothing is flushed or closed for a copy, and each one is opened as the crashed database it is.
  */
 public final class CrashImages {
-  private static final Path ROOT = Path.of("target", "crash-images");
+  /** One directory per JVM: Surefire runs two of them in the same working directory, and {@link #deleteAll} deletes all of it. */
+  private static final Path ROOT = Path.of("target", "crash-images", String.valueOf(ProcessHandle.current().pid()));
 
   private CrashImages() {
   }
@@ -227,6 +228,7 @@ public final class CrashImages {
     }
   }
 
+  /** Deletes the images this JVM took. */
   public static void deleteAll() {
     FileUtils.deleteRecursively(ROOT.toFile());
   }

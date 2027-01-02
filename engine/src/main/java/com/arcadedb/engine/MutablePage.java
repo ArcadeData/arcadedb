@@ -98,6 +98,16 @@ public class MutablePage extends BasePage implements TrackableContent {
   // flight), so it checks the flag under the page's I/O lock and skips the write: written after the synchronous image, it
   // would revert the page on disk. Volatile because it is written by the committer and read by the flush thread.
   private volatile     boolean supersededOnDisk           = false;
+  // #16081: set when a synchronous write put THIS image on its file while it was still in the asynchronous flush pipeline (a
+  // compaction queues a data page when it fills, then writes the same instance again with its series). The flush thread, which
+  // can hold it in the batch it is writing, skips it: written again it would leave the file modified after its fsync. Set and
+  // read under the page's I/O lock, and cleared by the next publication, since a compaction may still write to the page. An
+  // instance written synchronously twice while the flush thread still holds it can be written once more: a redundant write only.
+  private volatile     boolean writtenSynchronously       = false;
+  // #15919: set on the indexed copy of a page when a copy of it, this one or an older one, could be neither written nor registered
+  // as a failed flush: until this one reaches the file, the file misses a committed image whose transaction is otherwise on disk.
+  // A flag, since recording it anywhere else could fail for the same reason, a starved heap.
+  private volatile     boolean missingFromFile            = false;
   // #9483: whether EVERY write this transaction made to the page was a hole-free one (see beginPackedWrite), so the
   // commit may skip the proof that the page has no hole. Same single-owner contract as the fields above. The sticky
   // flag is the dangerous direction, which is why it is opt-IN: a write is presumed to be able to leave a hole until its
@@ -119,11 +129,14 @@ public class MutablePage extends BasePage implements TrackableContent {
   // published (#10509), and a page released before that must not be attached to the file the record lands in
   private final        AtomicReference<Object> walFile = new AtomicReference<>();
   private static final Object  WAL_ACK_TAKEN              = new Object();
-  // The group-commit ticket of the WAL write that describes this page, 0 when that write was flushed before the page was
-  // published (arcadedb.txWalGroupCommit): the page is not written to its data file before the WAL is durable up to it. Set
-  // before the page is published, and the publication hands it to the flush thread through the flush queue, which is
-  // the happens-before edge the flush thread's read relies on
+  // The ticket of the last group-commit WAL write that was pending when this page was published, its own transaction's or one it
+  // may have read, 0 when there was none (arcadedb.txWalGroupCommit): the page is not written to its data file before the WAL is
+  // durable up to it. Set before the page is published, and the publication hands it to the flush thread through the flush
+  // queue, which is the happens-before edge the flush thread's read relies on
   private              long    walSyncTicket              = 0;
+  // Whether the page's own transaction has a WAL record, written or queued, which the ticket does not tell: a txWAL=false commit
+  // has none and carries the ticket of another (issue #16328). Set and handed over as the ticket is
+  private              boolean describedByWAL             = false;
   // #10346: set while a statement of the caller's transaction journals what it writes to this page, to take it back if the statement
   // fails. Every write passes through updateModifiedRange(), which is where the bytes are logged, before they change
   private              PageUndoLog undoLog;
@@ -140,6 +153,9 @@ public class MutablePage extends BasePage implements TrackableContent {
   // a read taken back with its statement costs at most a retry. The bit set is allocated at the first read of a single slot.
   private              BitSet  slotsRead;
   private              boolean wholePageRead;
+  // #15892: whether a read of the whole page relied on the slots the image has NO record in as well. A scan does not: it reads those from
+  // the committed page (see LocalBucket.committedPageHiddenByImage), so what they hold at commit is no stale read of this image
+  private              boolean unusedSlotsRead;
   // #13572: whether one of those reads was made when the image was ALREADY stale, another transaction having committed to the page
   // after this transaction's first write to it. A read made while the image was still the committed page plus this transaction's own
   // writes is a valid READ_COMMITTED read: a commit landing after it is an ordinary phantom and must not refuse the merge
@@ -433,6 +449,30 @@ public class MutablePage extends BasePage implements TrackableContent {
     return supersededOnDisk;
   }
 
+  /** #16081: this very image was written to the file synchronously while it was pending, so the pending write has nothing to add. */
+  void markWrittenSynchronously() {
+    this.writtenSynchronously = true;
+  }
+
+  boolean isWrittenSynchronously() {
+    return writtenSynchronously;
+  }
+
+  /** #16081: the page is published again, possibly changed since it was written: its next write must reach the file. */
+  void clearWrittenSynchronously() {
+    if (writtenSynchronously)
+      writtenSynchronously = false;
+  }
+
+  /** #15919: the file misses a committed image of this page, and may never get it. */
+  void markMissingFromFile() {
+    this.missingFromFile = true;
+  }
+
+  boolean isMissingFromFile() {
+    return missingFromFile;
+  }
+
   public void updateMetadata() {
     checkNotPublished();
     content.putInt(PAGE_VERSION_OFFSET, version);
@@ -666,14 +706,28 @@ public class MutablePage extends BasePage implements TrackableContent {
     slotsRead.set(slot);
   }
 
-  /** Records that the owning transaction read this image as a whole, as a scan of the page does (#11590). */
+  /** Records that the owning transaction read this image as a whole, the slots it has no record in included (#11590). */
   public void markWholePageRead() {
+    wholePageRead = true;
+    unusedSlotsRead = true;
+  }
+
+  /**
+   * Records that the owning transaction read every record of this image, and read the slots it has no record in from the committed page,
+   * as a scan of the page does (#15892).
+   */
+  public void markAllRecordsRead() {
     wholePageRead = true;
   }
 
   /** Whether the owning transaction read this image as a whole (#11590). */
   public boolean isWholePageRead() {
     return wholePageRead;
+  }
+
+  /** Whether a read of the whole page also relied on the slots this image has no record in (#15892). */
+  public boolean isUnusedSlotsRead() {
+    return unusedSlotsRead;
   }
 
   /**
@@ -830,7 +884,16 @@ public class MutablePage extends BasePage implements TrackableContent {
     return walFile.getAndSet(WAL_ACK_TAKEN) instanceof WALFile file ? file : null;
   }
 
-  /** See {@link TransactionManager#awaitWALDurable(long)}: 0 when the WAL write that describes this page was already flushed. */
+  /** Whether a WAL record of the transaction that published this page describes it, so that recovery can replay it. */
+  public boolean isDescribedByWAL() {
+    return describedByWAL;
+  }
+
+  public void setDescribedByWAL(final boolean describedByWAL) {
+    this.describedByWAL = describedByWAL;
+  }
+
+  /** See {@link TransactionManager#awaitWALDurable(long)}: 0 when no WAL write this page depends on was pending at its publication. */
   public long getWALSyncTicket() {
     return walSyncTicket;
   }

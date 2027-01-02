@@ -41,6 +41,7 @@ import org.junit.jupiter.api.Timeout;
 import java.time.Duration;
 import com.arcadedb.exception.ConcurrentModificationException;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -49,6 +50,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -65,7 +67,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * deleted. The node is then stopped. Killing it in the middle of the statement is not possible in one JVM: the statement holds the
  * database read lock across its scan, which the close of the database waits for.
  */
-// slow: seven cluster restarts, about two minutes. The ha-raft shard of unit-tests excludes the tag and the "Slow Unit Tests of the other
+// slow: a dozen cluster starts, minutes. The ha-raft shard of unit-tests excludes the tag and the "Slow Unit Tests of the other
 // modules" step of mvn-test.yml selects it, ha-raft included, so the class still runs on every pull request
 @Tag("slow")
 class TruncateTypeCrashHATest extends BaseRaftHATest {
@@ -468,6 +470,126 @@ class TruncateTypeCrashHATest extends BaseRaftHATest {
 
     awaitIndexesRebuiltOnStartedServers(left);
     assertClusterConsistency();
+  }
+
+  /**
+   * Issue #15797: the shutdown of the leader is requested while it creates the first of two indexes, and it still leads (no hand-off).
+   * It ends the one it is creating and starts no other: the next leader does. Before, it went on, and an index whose entry the
+   * cluster refused because the node was going away left the database quarantined, to be copied again in full.
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aLeaderAskedToShutDownStartsNoOtherIndex() throws Exception {
+    final int leader = requireLeaderIndex();
+    crashTheTruncateAt(leader, 3, false);
+    final long left = RECORDS - 3 * BATCH;
+    waitForAllServers();
+    final RaftHAServer raft = raft(leader);
+    final ArcadeStateMachine stateMachine = raft.getStateMachine();
+    raft.configuration.setValue(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN, false);
+
+    final HeldBuild held = holdTheFirstBuildUntil(raft::isShutdownRequested);
+    recovery(leader).disabledForTests = false;
+    recovery(leader).recoverAsNewLeader(raft);
+    assertThat(held.reached.await(1, TimeUnit.MINUTES)).as("the leader is creating the first index").isTrue();
+
+    raft.prepareForShutdown();
+    assertThat(recovery(leader).awaitQueuedRuns(1, TimeUnit.MINUTES)).as("the run ended").isTrue();
+
+    assertThat(raft.isLeader()).as("it still leads: only the shutdown stopped it").isTrue();
+    assertThat(held.builders).as("the index being created, and no other").hasSize(1);
+    assertThat(pendingNames(leader)).as("the other definition is kept").hasSize(1);
+    assertThat(stateMachine.isDatabaseDiverged(getDatabaseName())).isFalse();
+
+    getServer(leader).stop();
+    awaitNewLeader(leader);
+    awaitIndexesRebuiltOnStartedServers(left);
+    assertThat(stateMachine.isDatabaseDiverged(getDatabaseName())).as("the stopped node was not quarantined").isFalse();
+    assertClusterConsistency();
+  }
+
+  /**
+   * Issue #15797, a rolling restart: the leader is stopped while it creates an index. The hand-off waits the moment it takes, so the
+   * index is published by the node that built it, and the node comes back with nothing to resync.
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aLeaderStoppedWhileItCreatesAnIndexPublishesItBeforeTheHandOff() throws Exception {
+    final int leader = requireLeaderIndex();
+    crashTheTruncateAt(leader, 3, false);
+    final long left = RECORDS - 3 * BATCH;
+    waitForAllServers();
+    final RaftHAServer raft = raft(leader);
+    final ArcadeStateMachine stateMachine = raft.getStateMachine();
+
+    final HeldBuild held = holdTheFirstBuildUntil(raft::isShutdownRequested);
+    recovery(leader).disabledForTests = false;
+    recovery(leader).recoverAsNewLeader(raft);
+    assertThat(held.reached.await(1, TimeUnit.MINUTES)).as("the leader is creating the first index").isTrue();
+
+    getServer(leader).stop();
+    assertThat(raft.getShutdownHandOff()).isEqualTo(RaftHAServer.ShutdownHandOff.HANDED_OFF);
+    assertThat(stateMachine.isDatabaseDiverged(getDatabaseName())).as("the stopped node was not quarantined").isFalse();
+
+    awaitNewLeader(leader);
+    awaitIndexesRebuiltOnStartedServers(left);
+    assertThat(held.builders).as("one index created by the stopped leader").containsOnlyOnce(held.builders.getFirst());
+    assertThat(held.builders).as("and only the other one by the next").hasSize(2);
+
+    restartServer(leader);
+    assertThat(isDatabaseQuarantined(leader, getDatabaseName())).isFalse();
+    awaitIndexesRebuiltOnStartedServers(left);
+    assertClusterConsistency();
+  }
+
+  /** Issue #15797: a build longer than the grace does not hold the hand-off up, and is given up without a quarantine. */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aBuildThatOutlastsTheGraceDoesNotHoldTheHandOffUp() throws Exception {
+    final int leader = requireLeaderIndex();
+    crashTheTruncateAt(leader, 3, false);
+    final long left = RECORDS - 3 * BATCH;
+    waitForAllServers();
+    final RaftHAServer raft = raft(leader);
+    final ArcadeStateMachine stateMachine = raft.getStateMachine();
+
+    final HeldBuild held = holdTheFirstBuildUntil(() -> !raft.isLeader());
+    recovery(leader).disabledForTests = false;
+    recovery(leader).recoverAsNewLeader(raft);
+    assertThat(held.reached.await(1, TimeUnit.MINUTES)).as("the leader is creating the first index").isTrue();
+
+    getServer(leader).stop();
+    assertThat(raft.getShutdownHandOff()).isEqualTo(RaftHAServer.ShutdownHandOff.HANDED_OFF);
+    assertThat(stateMachine.isDatabaseDiverged(getDatabaseName())).as("the stopped node was not quarantined").isFalse();
+
+    awaitNewLeader(leader);
+    awaitIndexesRebuiltOnStartedServers(left);
+    restartServer(leader);
+    awaitIndexesRebuiltOnStartedServers(left);
+    assertClusterConsistency();
+  }
+
+  /** The first build of a recovery thread, held at its start, and the thread of every build tried since, that one first. */
+  private static final class HeldBuild {
+    private final CountDownLatch reached  = new CountDownLatch(1);
+    private final List<Thread>   builders = new CopyOnWriteArrayList<>();
+  }
+
+  private static HeldBuild holdTheFirstBuildUntil(final BooleanSupplier released) {
+    final HeldBuild held = new HeldBuild();
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      if (!PendingIndexRebuildRecovery.THREAD_NAME.equals(Thread.currentThread().getName()))
+        return;
+      held.builders.add(Thread.currentThread());
+      if (held.builders.size() > 1)
+        return;
+      held.reached.countDown();
+      Awaitility.await().atMost(Duration.ofMinutes(1)).pollInSameThread().pollInterval(Duration.ofMillis(20))
+          .until(released::getAsBoolean);
+      // Longer than a hand-off that does not wait takes to start, far shorter than the grace of one that does
+      Awaitility.await().pollInSameThread().pollDelay(Duration.ofMillis(200)).until(() -> true);
+    });
+    return held;
   }
 
   private static DatabaseInternal embeddedOf(final DatabaseInternal database) {

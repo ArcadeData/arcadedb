@@ -118,7 +118,8 @@ final class TruncateRecordDeleter {
         if (record instanceof ImmutableDocument document)
           document.setReadInTransaction(readIn[0]);
         record.delete();
-        if (own != null && batchSize > 0 && ++count[0] % batchSize == 0) {
+        if (own != null && batchSize > 0 && (++count[0] % batchSize == 0 || ((DatabaseInternal) db).getTransaction()
+            .isBatchLarge(TransactionContext.LOAD_BUDGET_PARTS))) {
           // asked while the batch is still the statement's: a refusal here leaves it to the rollback of deleteAllInOwnTransaction
           if (beforeCommit != null)
             beforeCommit.run();

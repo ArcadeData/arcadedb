@@ -113,7 +113,7 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
     final AtomicLong orphansResidentInHook = new AtomicLong(-1);
     final AtomicLong unreachableInHook = new AtomicLong(-1);
     final List<RID> strayOrphansInHook = new ArrayList<>();
-    index.setAfterBuildPoolTakenForTest(() -> {
+    index.graphBuilder().setAfterBuildPoolTakenForTest(() -> {
       if (nextIdInHook.get() >= 0)
         return;
       final Map<String, Long> stats = index.getStats();
@@ -141,7 +141,7 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
       orphansResidentInHook.set(orphansResident);
     });
     compact();
-    index.setAfterBuildPoolTakenForTest(null);
+    index.graphBuilder().setAfterBuildPoolTakenForTest(null);
 
     final long bytesPerVector = VectorHeapBudget.bytesPerCachedVector(DIMENSIONS);
     assertThat(nextIdInHook.get()).as("precondition: the compaction renumbered the ids").isEqualTo(base - deletes + recent);

@@ -82,6 +82,13 @@ class HAConfigDefaultsTest {
     assertThat(GlobalConfiguration.HA_SNAPSHOT_MIN_ENTRIES.getType()).isEqualTo(Long.class);
   }
 
+  /** On by default: a node restarted without a majority can replay its own log up to the last recorded commit. */
+  @Test
+  void raftLogMetadataDefault() {
+    assertThat(GlobalConfiguration.HA_RAFT_LOG_METADATA.getDefValue()).isEqualTo(true);
+    assertThat(GlobalConfiguration.HA_RAFT_LOG_METADATA.getType()).isEqualTo(Boolean.class);
+  }
+
   @Test
   void raftStorageMinFreeSpacePercDefault() {
     assertThat(GlobalConfiguration.HA_RAFT_STORAGE_MIN_FREE_SPACE_PERC.getDefValue()).isEqualTo(20);

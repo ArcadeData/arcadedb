@@ -29,7 +29,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 
 /** A leaf of a test plan that hands out fixed rows, and counts how often it is executed and how many rows are pulled from it. */
-final class ListRows extends AbstractPhysicalOperator {
+class ListRows extends AbstractPhysicalOperator {
   private final List<Result> rows;
   int executions;
   int pulled;

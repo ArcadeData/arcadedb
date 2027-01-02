@@ -23,6 +23,7 @@ import com.arcadedb.Profiler;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Record;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.QueryHeapBudgetTestSupport;
 import com.arcadedb.query.sql.executor.QueryHeapTracker;
@@ -252,7 +253,7 @@ class ScanReadAheadBudgetTest {
       final String sql = "PROFILE SELECT id FROM Large";
       final String cypher = "PROFILE MATCH (n:Large) RETURN n.id AS id";
       // A CLAUSE ORDER THE OPTIMIZER DECLINES, WHICH TAKES THE STEP-BY-STEP PATH
-      final String legacyCypher = "PROFILE CALL { RETURN 1 AS x } MATCH (n:Large) RETURN n.id AS id";
+      final String legacyCypher = "PROFILE " + LegacySteps.FIRST_CLAUSE + "MATCH (n:Large) RETURN n.id AS id";
       // THE SCAN THE OPTIMIZER JOINS ONTO THE ROWS OF AN EARLIER CLAUSE (#15778)
       final String joinedCypher = "PROFILE UNWIND [1] AS x MATCH (n:Large) RETURN n.id AS id";
 

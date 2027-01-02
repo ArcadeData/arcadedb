@@ -64,6 +64,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -220,12 +221,13 @@ class PeerSelfDialProbeTest {
     @Test
     void aNonceConfirmsOnlyItsOwnProbeWhileItIsInFlight() throws Exception {
       final RaftHAServer raft = detachedServer();
-      final List<Long> nonces = new ArrayList<>();
+      final AtomicLong firstNonce = new AtomicLong(MisdirectedRaftRequests.NO_PROBE_CALL_ID);
       final RaftHAServer.SelfDialProbeTransport member = probe -> {
         final long nonce = probe.getServerRequest().getCallId();
-        nonces.add(nonce);
-        // While the probe is in flight, a request for another member carrying its nonce
-        raft.onMisdirectedRaftRequest("requestVote", OTHER_MEMBER, raft.getLocalPeerId(), null, nonce);
+        // While the probe is in flight, a request for another member carrying its nonce. For the probe of this test only: every
+        // claim below queues a probe of its own on the probe worker, which goes over this transport too, at any moment
+        if (firstNonce.compareAndSet(MisdirectedRaftRequests.NO_PROBE_CALL_ID, nonce))
+          raft.onMisdirectedRaftRequest("requestVote", OTHER_MEMBER, raft.getLocalPeerId(), null, nonce);
         return SelfDialChannels.answeredByTheMember(probe);
       };
       raft.setSelfDialProbeTransportForTesting(member);
@@ -234,7 +236,7 @@ class PeerSelfDialProbeTest {
       assertThat(raft.getMisdirectedSelfClaims()).as("the nonce addressed to another member was taken for a claim").isEqualTo(1L);
 
       // Replayed after its probe returned
-      raft.onMisdirectedRaftRequest("requestVote", MEMBER, raft.getLocalPeerId(), null, nonces.getFirst());
+      raft.onMisdirectedRaftRequest("requestVote", MEMBER, raft.getLocalPeerId(), null, firstNonce.get());
       assertThat(raft.getMisdirectedSelfClaims()).as("a spent nonce is a claim like any other").isEqualTo(2L);
     }
 

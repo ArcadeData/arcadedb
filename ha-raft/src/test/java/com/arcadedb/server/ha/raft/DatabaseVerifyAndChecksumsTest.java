@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.DroppedFilesManifest;
+import com.arcadedb.engine.RenamedFilesManifest;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageSnapshot;
 import com.arcadedb.engine.PaginatedComponent;
@@ -91,6 +92,10 @@ class DatabaseVerifyAndChecksumsTest {
     private static final String TYPE          = "Doc";
     /** Big enough that CRC-ing every file lasts long enough to be sampled, small enough to build in well under a second. */
     private static final int    RECORDS       = 100_000;
+    /** A measurement needs more samples than this: the suspended fraction means nothing on fewer. */
+    private static final int    MIN_SAMPLES   = 200;
+    /** How many times a measurement whose sampler was starved of CPU is repeated before the test gives up. */
+    private static final int    MAX_ATTEMPTS  = 20;
 
     @BeforeEach
     @AfterEach
@@ -288,6 +293,9 @@ class DatabaseVerifyAndChecksumsTest {
      * commit landing between its full queue drain and the flush-thread suspension), which stretches the one
      * suspension the snapshot path does take until it is comparable to the whole read. That would be measuring the
      * barrier, which {@code PageSnapshotOverheadBenchmark} measures properly, instead of what is being asserted here.
+     * <p>
+     * The computation lasts milliseconds, so on a runner whose CPUs are all busy the sampler can miss it entirely
+     * (issue #15833). Such a run measured nothing: it is repeated, a bounded number of times, rather than judged.
      */
     private double suspendedFractionWhileComputingChecksums(final boolean snapshot) throws Exception {
       clean();
@@ -300,8 +308,7 @@ class DatabaseVerifyAndChecksumsTest {
         final AtomicBoolean running = new AtomicBoolean(true);
         final AtomicReference<Exception> writerFailure = new AtomicReference<>();
         final CountDownLatch warmedUp = new CountDownLatch(1);
-        final AtomicLong samples = new AtomicLong();
-        final AtomicLong suspendedSamples = new AtomicLong();
+        final AtomicReference<SuspensionSamples> currentAttempt = new AtomicReference<>();
 
         final Thread writer = new Thread(() -> {
           for (int id = 0; running.get(); id++) {
@@ -326,13 +333,16 @@ class DatabaseVerifyAndChecksumsTest {
         // A FEW TENS OF MEGABYTES OFF A WARM PAGE CACHE TAKES MILLISECONDS: A 1 ms SAMPLER WOULD TAKE A HANDFUL OF
         // SAMPLES, AND A SAMPLER STARTED AT THE SAME MOMENT AS THE COMPUTATION WOULD CHARGE ITS OWN THREAD-START
         // LATENCY TO THE UNSUSPENDED SIDE - WORTH A FIFTH OF THE WHOLE WINDOW AT THESE DURATIONS
-        final AtomicBoolean computing = new AtomicBoolean(false);
         final Thread sampler = new Thread(() -> {
           while (running.get()) {
-            if (computing.get()) {
-              samples.incrementAndGet();
-              if (db.getPageManager().isPageFlushingSuspended(db))
-                suspendedSamples.incrementAndGet();
+            final SuspensionSamples attempt = currentAttempt.get();
+            if (attempt != null) {
+              if (attempt.computing.get()) {
+                attempt.total.incrementAndGet();
+                if (db.getPageManager().isPageFlushingSuspended(db))
+                  attempt.suspended.incrementAndGet();
+              } else
+                attempt.samplerSpinning.countDown();
             }
             Thread.onSpinWait();
           }
@@ -344,23 +354,41 @@ class DatabaseVerifyAndChecksumsTest {
         try {
           assertThat(warmedUp.await(30, TimeUnit.SECONDS)).isTrue();
 
-          computing.set(true);
-          final JSONObject checksums = handler.computeChecksums(db);
-          computing.set(false);
-          assertThat(checksums.keySet()).isNotEmpty();
+          SuspensionSamples attempt;
+          int attempts = 0;
+          do {
+            // EACH ATTEMPT HAS ITS OWN COUNTERS, SO A LATE INCREMENT OF THE PREVIOUS ONE CANNOT LEAK INTO IT
+            attempt = new SuspensionSamples();
+            currentAttempt.set(attempt);
+            assertThat(attempt.samplerSpinning.await(30, TimeUnit.SECONDS)).as("the sampler must be spinning").isTrue();
+
+            attempt.computing.set(true);
+            final JSONObject checksums = handler.computeChecksums(db);
+            attempt.computing.set(false);
+
+            assertThat(checksums.keySet()).isNotEmpty();
+            assertThat(writerFailure.get()).isNull();
+          } while (attempt.total.get() <= MIN_SAMPLES && ++attempts < MAX_ATTEMPTS);
+
+          assertThat(attempt.total.get()).as("the computation must last long enough to sample meaningfully")
+              .isGreaterThan(MIN_SAMPLES);
+          return (double) attempt.suspended.get() / attempt.total.get();
         } finally {
-          computing.set(false);
           running.set(false);
           writer.join(30_000);
           sampler.join(10_000);
         }
-
-        assertThat(writerFailure.get()).isNull();
-        assertThat(samples.get()).as("the computation must last long enough to sample meaningfully").isGreaterThan(200);
-        return (double) suspendedSamples.get() / samples.get();
       } finally {
         handler.close();
       }
+    }
+
+    /** What the sampler saw during one computation of the checksums. */
+    private static class SuspensionSamples {
+      private final CountDownLatch samplerSpinning = new CountDownLatch(1);
+      private final AtomicBoolean  computing       = new AtomicBoolean();
+      private final AtomicLong     total           = new AtomicLong();
+      private final AtomicLong     suspended       = new AtomicLong();
     }
 
     private Database createDatabase() {
@@ -635,6 +663,8 @@ class DatabaseVerifyAndChecksumsTest {
       Files.writeString(dir.resolve("database.lck"), "x");
       // #14339: LEFT BY A CRASH, OR BY A FILE ONE NODE COULD NOT DELETE
       Files.writeString(dir.resolve(DroppedFilesManifest.FILE_NAME), "{\"version\":1,\"files\":[]}");
+      // #15775: LEFT BY A CRASH INSIDE A TYPE RENAME, UNTIL THE NEXT OPEN
+      Files.writeString(dir.resolve(RenamedFilesManifest.FILE_NAME), "{\"version\":1,\"schemaChecksum\":\"\",\"files\":[]}");
 
       final Map<String, Long> checksums = SnapshotManager.computeFileChecksums(dir.toFile());
 

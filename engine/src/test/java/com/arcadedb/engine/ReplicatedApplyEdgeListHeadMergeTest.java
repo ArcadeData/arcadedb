@@ -83,8 +83,11 @@ class ReplicatedApplyEdgeListHeadMergeTest extends TestHelper {
     assertThat(transactionManager.vertexChangeSince(b, transactionManager.getVertexDeleteSequence()))
         .isEqualTo(TransactionManager.VertexChange.NONE);
     // #12123: nothing deleted b, its page was written by the replicated entry, and the refusal says so
-    assertThat(failure).isInstanceOf(ConcurrentModificationException.class).hasMessage("The page of record " + b
-        + " was written by a replicated transaction after this transaction began. Please retry the operation");
+    // #15840: a is on that page too and is appended to as well, so the refusal names whichever of the two is checked first
+    assertThat(pageOf(a)).isEqualTo(pageOf(b));
+    final String refusal = " was written by a replicated transaction after this transaction began. Please retry the operation";
+    assertThat(failure).isInstanceOf(ConcurrentModificationException.class);
+    assertThat(failure.getMessage()).isIn("The page of record " + a + refusal, "The page of record " + b + refusal);
     assertNoRelationship(a, b);
   }
 

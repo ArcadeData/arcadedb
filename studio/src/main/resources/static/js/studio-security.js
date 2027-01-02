@@ -631,6 +631,7 @@ function showCreateTokenForm() {
   $("#tokenExpiration").val("");
   $("#tokenPermSchema").prop("checked", false);
   $("#tokenPermSettings").prop("checked", false);
+  $("#tokenPermBackup").prop("checked", false);
   $("#tokenPermissionsTable tbody tr:not([data-type='*'])").remove();
   $("#tokenPermissionsTable tbody tr[data-type='*'] .perm-create").prop("checked", false);
   $("#tokenPermissionsTable tbody tr[data-type='*'] .perm-read").prop("checked", true);
@@ -730,6 +731,7 @@ function createApiToken() {
   var dbPerms = [];
   if ($("#tokenPermSchema").is(":checked")) dbPerms.push("updateSchema");
   if ($("#tokenPermSettings").is(":checked")) dbPerms.push("updateDatabaseSettings");
+  if ($("#tokenPermBackup").is(":checked")) dbPerms.push("backupDatabase");
 
   jQuery
     .ajax({
@@ -917,6 +919,7 @@ function renderGroupsTable() {
     if (access.indexOf("updateSchema") >= 0) dbPerms.push("Schema");
     if (access.indexOf("updateDatabaseSettings") >= 0) dbPerms.push("Settings");
     if (access.indexOf("updateSecurity") >= 0) dbPerms.push("Security");
+    if (access.indexOf("backupDatabase") >= 0) dbPerms.push("Backup");
     var dbPermsSummary = dbPerms.length > 0 ? dbPerms.join(", ") : '<span class="text-muted">none</span>';
 
     // Limits summary
@@ -970,6 +973,7 @@ function showCreateGroupForm() {
   $("#groupPermSchema").prop("checked", false);
   $("#groupPermSettings").prop("checked", false);
   $("#groupPermSecurity").prop("checked", false);
+  $("#groupPermBackup").prop("checked", false);
   $("#groupPermissionsTable tbody tr:not([data-type='*'])").remove();
   $("#groupPermissionsTable tbody tr[data-type='*'] .grp-perm-create").prop("checked", false);
   $("#groupPermissionsTable tbody tr[data-type='*'] .grp-perm-read").prop("checked", true);
@@ -1026,6 +1030,7 @@ function editGroup(db, name) {
   $("#groupPermSchema").prop("checked", access.indexOf("updateSchema") >= 0);
   $("#groupPermSettings").prop("checked", access.indexOf("updateDatabaseSettings") >= 0);
   $("#groupPermSecurity").prop("checked", access.indexOf("updateSecurity") >= 0);
+  $("#groupPermBackup").prop("checked", access.indexOf("backupDatabase") >= 0);
 
   // Reset type permission rows
   $("#groupPermissionsTable tbody tr:not([data-type='*'])").remove();
@@ -1136,6 +1141,7 @@ function saveGroup() {
   if ($("#groupPermSchema").is(":checked")) dbPerms.push("updateSchema");
   if ($("#groupPermSettings").is(":checked")) dbPerms.push("updateDatabaseSettings");
   if ($("#groupPermSecurity").is(":checked")) dbPerms.push("updateSecurity");
+  if ($("#groupPermBackup").is(":checked")) dbPerms.push("backupDatabase");
 
   var payload = {
     database: database,

@@ -30,12 +30,15 @@ import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DatabaseOperationInProgressException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.schema.ExternalBucketFiles;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
@@ -51,12 +54,17 @@ import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.security.SecurityDefinitionCheck;
+import com.arcadedb.server.security.SecurityGroupsNotMergeableException;
+import com.arcadedb.server.security.SecurityImportIncompleteException;
+import com.arcadedb.server.security.SecurityImportMode;
+import com.arcadedb.server.security.SecurityImportResult;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.server.security.UserNameCheck;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
+import com.arcadedb.utility.SafeHttpFetcher;
 import com.arcadedb.utility.SystemVariableResolver;
 
 import java.io.EOFException;
@@ -134,6 +142,8 @@ public class ServerControlPlane {
   public static final  long               DEFAULT_TERMINATE_WAIT_MS = 5_000L;
   /** The longest a terminate waits, whatever the caller asks: the wait holds a request thread, and a client that needs longer polls "list queries". */
   public static final  long               MAX_TERMINATE_WAIT_MS     = 10_000L;
+  /** How long {@code open database} waits for a close, a drop or a restore of the same database to end before it is refused (#15060). */
+  private static final long               OPEN_WAIT_MS              = 3_000L;
 
   private final ArcadeDBServer server;
 
@@ -898,6 +908,19 @@ public class ServerControlPlane {
   }
 
   /**
+   * The value of a server setting as {@code user} may read it: {@link GlobalConfiguration#publishableValue} for the server
+   * administrator, and for everyone else the same with {@code arcadedb.server.defaultDatabases} masked whole, as it names
+   * databases, their users and groups and the sources they are loaded from. A {@code null} user is not the administrator.
+   */
+  public static Object publishableSettingValue(final GlobalConfiguration setting, final Object value,
+      final ServerSecurityUser user) {
+    if (setting == GlobalConfiguration.SERVER_DEFAULT_DATABASES && value != null && !value.toString().isEmpty()
+        && (user == null || !ServerSecurityUser.isServerAdministrator(user.getName())))
+      return "*****";
+    return setting.publishableValue(value);
+  }
+
+  /**
    * The databases {@code user} is allowed to see on this server.
    */
   public Set<String> listAuthorizedDatabases(final ServerSecurityUser user) {
@@ -917,12 +940,44 @@ public class ServerControlPlane {
    * <p>
    * Deliberately process-local, as the registry is: each node reports what it is doing, which is what an
    * operator polling that node wants to see.
+   * <p>
+   * A step names the type or index it works on and counts its records, so a {@code user} who may not read every type of the
+   * database gets the entries without that step detail ({@link OperationProgress#withoutStepDetail()}). The same when the
+   * database is not open, as its types cannot be asked then. Whether the caller may access the database at all is the
+   * caller's to check first.
    */
-  public List<OperationProgress> getProgress(final String databaseName) {
+  public List<OperationProgress> getProgress(final String databaseName, final ServerSecurityUser user) {
     if (databaseName == null || databaseName.isEmpty())
       throw new IllegalArgumentException("Database parameter is null");
 
-    return OperationProgressRegistry.instance().getOperations(databaseName);
+    final List<OperationProgress> operations = OperationProgressRegistry.instance().getOperations(databaseName);
+    if (operations.isEmpty() || readsEveryType(databaseName, user))
+      return operations;
+
+    final List<OperationProgress> redacted = new ArrayList<>(operations.size());
+    for (final OperationProgress operation : operations)
+      redacted.add(operation.withoutStepDetail());
+    return redacted;
+  }
+
+  /** Never opens a database, nor waits for the lock an open takes: a poll must stay free of both. */
+  private boolean readsEveryType(final String databaseName, final ServerSecurityUser user) {
+    if (user == null)
+      return false;
+    if (ServerSecurityUser.isServerAdministrator(user.getName()))
+      return true;
+
+    final ServerDatabase database = server.getRegisteredDatabase(databaseName);
+    if (database == null || !database.isOpen())
+      return false;
+    try {
+      return SecurityHelper.canReadEveryType(database, user.getDatabaseUser(database));
+    } catch (final RuntimeException e) {
+      // closed or dropped under this poll
+      LogManager.instance().log(this, Level.FINE, "Cannot resolve the types of database '%s': %s", null, databaseName,
+          e.getMessage());
+      return false;
+    }
   }
 
   /**
@@ -1231,7 +1286,8 @@ public class ServerControlPlane {
   /**
    * Drops {@code databaseName}: opened first when it is not open, except a database whose own files cannot be parsed (an empty
    * configuration.json, say), which cannot be opened and has its directory deleted instead - without HA, where there is no
-   * replicated log to tell.
+   * replicated log to tell. The same for what an earlier drop that could not delete every file left: see
+   * {@link #isLeftOverOfAFailedDrop}.
    * <p>
    * With HA nothing changes: the drop of a replicated database is an entry of the replicated log, submitted through the opened
    * database, and deleting this node's directory behind the cluster's back would leave the database on the other nodes. An
@@ -1249,9 +1305,30 @@ public class ServerControlPlane {
         server.dropUnreadableDatabase(databaseName);
         return;
       }
+      if (e instanceof DatabaseNotFoundException && isLeftOverOfAFailedDrop(databaseName)) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Dropping what is left of database '%s': its directory holds no database anymore, as a drop that could not delete "
+                + "every file leaves it", null, databaseName);
+        server.dropUnreadableDatabase(databaseName);
+        return;
+      }
       throw e;
     }
     dropDatabaseClusterWide(database, databaseName);
+  }
+
+  /**
+   * Whether {@code databaseName} is what a drop that could not delete every file left: a name the server still registers, whose
+   * directory holds no database anymore. The schema went with the files the drop did delete, so there is nothing to open, and
+   * the open refuses the directory instead of creating an empty database in it, which is how the retry of such a drop went
+   * through before (issue #14365). The retry deletes what is left instead.
+   * <p>
+   * Only a registered name: a directory of the database directory that never was a database is not the server's to delete. And
+   * only without HA, as for a database that cannot be read.
+   */
+  private boolean isLeftOverOfAFailedDrop(final String databaseName) {
+    return server.getHA() == null && !server.isHARequested() && server.existsDatabase(databaseName) && !ArcadeDBServer.holdsDatabase(
+        new File(databaseDirectory(databaseName)));
   }
 
   /**
@@ -1269,10 +1346,49 @@ public class ServerControlPlane {
       server.dropLocalDatabase(database.getEmbedded(), databaseName);
   }
 
+  /**
+   * Opens {@code databaseName}, or does nothing when it is open.
+   * <p>
+   * A database that is not open is opened under the maintenance slot of its name (issue #15060). {@link #closeDatabase} closes
+   * the instance outside the registry lock, and must: the close waits for every operation running through the instance, with no
+   * bound, and the Raft apply thread takes that lock. So an open that ran while the close was unwinding found the registered
+   * instance closed, opened the directory a second time and was refused by the engine with "Found active instance of database
+   * ... already in use", an HTTP 500. Under the slot the open waits for a close, a drop or a restore in progress to end, up to
+   * {@link #OPEN_WAIT_MS}, and only then is refused with the {@link OperationInProgressException} those answer (409 over HTTP).
+   * <p>
+   * Only those three hold it up. {@link Operation#OPEN} runs beside a backup, an import, an export and another open of the same
+   * database, which work through the instance and may be about to open it themselves, and the slot is the one of this database,
+   * so the open of another is never delayed.
+   * <p>
+   * A database that is open returns before the slot is asked for. One that a close is about to close is still open at that
+   * point: the open is answered first and the close closes it next, an order the caller of the two cannot tell from the other.
+   *
+   * @throws OperationInProgressException when a close, a drop or a restore of the same database is still running after the wait
+   */
   public void openDatabase(final String databaseName) {
     requireDatabaseName(databaseName);
 
-    server.getDatabaseForOperator(databaseName);
+    if (isRegisteredAndOpen(databaseName))
+      return;
+
+    final BackupCoordinator coordinator = server.getBackupCoordinator();
+    final Operation running = coordinator.begin(databaseName, Operation.OPEN, OPEN_WAIT_MS);
+    if (running != null) {
+      // Opened meanwhile by the operation that holds the slot: a restore opens the target it is about to replace
+      if (isRegisteredAndOpen(databaseName))
+        return;
+      throw new OperationInProgressException(refusal(Operation.OPEN, databaseName, running));
+    }
+    try {
+      server.getDatabaseForOperator(databaseName);
+    } finally {
+      coordinator.end(databaseName, Operation.OPEN);
+    }
+  }
+
+  private boolean isRegisteredAndOpen(final String databaseName) {
+    final ServerDatabase registered = server.getRegisteredDatabase(databaseName);
+    return registered != null && registered.isOpen();
   }
 
   /**
@@ -1311,7 +1427,9 @@ public class ServerControlPlane {
           server.unmarkClosedByCommand(database.getName());
       }
 
-      server.removeClosedDatabase(database.getName());
+      // THE INSTANCE CLOSED HERE, NOT WHATEVER IS REGISTERED NOW: AN OPERATOR STEP THAT MET THE FILES RELEASED HAS OPENED THEM AGAIN
+      // ALREADY, AND DEREGISTERING ITS INSTANCE LEFT IT OPEN, HOLDING THE FILES, AND SERVED BY NOBODY (#15060)
+      server.removeClosedDatabase(database.getName(), database);
     } finally {
       server.getBackupCoordinator().end(databaseName, Operation.CLOSE);
     }
@@ -1349,6 +1467,10 @@ public class ServerControlPlane {
       local.checkWritesAccepted();
     final LocalDatabase.SettingChange change;
     final GlobalConfiguration setting = GlobalConfiguration.findByKey(storedKey);
+    // The rule ALTER DATABASE applies: a server or JVM setting belongs to the whole process, and a password stored this way
+    // ended up in the database's configuration.json (issue #15541). A key nothing declares is still stored as given
+    if (setting != null)
+      setting.checkSettablePerDatabase(storedKey);
     // A directory the engine creates files in is held to the rule ALTER DATABASE applies, before anything is stored
     if (setting != null && setting.isStorageDirectory())
       setting.checkDatabaseStorageDirectory(
@@ -1801,11 +1923,10 @@ public class ServerControlPlane {
    * through {@code GrpcTransportSecurityInterceptor}: the mint is refused unless the call arrived
    * over TLS, from a loopback peer, or through a reverse proxy listed in
    * {@code arcadedb.server.apiTokenTrustedProxies} that reports https (issue #7821). HTTP applies the
-   * same rule in {@code PostApiTokenHandler}, but only when
-   * {@code arcadedb.server.apiTokenRequireSecureTransport} is on: the route has always
-   * minted over a cleartext listener to any host and Studio's own token UI still does, so refusing by
-   * default is a compatibility decision left to the operator (issue #7372). With the setting off, an
-   * unprotected mint is logged at WARNING.
+   * same rule in {@code PostApiTokenHandler} while
+   * {@code arcadedb.server.apiTokenRequireSecureTransport} is on, which it is by default since 27.1.1
+   * (issues #7372, #7823). An operator who sets it to false gets the route's earlier behaviour: an
+   * unprotected mint is allowed and logged at WARNING.
    *
    * A blank {@code database} means {@code "*"}, every database. That is what an omitted key has always
    * meant over HTTP; it now also covers an explicitly empty one, which previously stored a token scoped
@@ -1864,6 +1985,87 @@ public class ServerControlPlane {
 
     if (!server.getSecurity().deleteApiTokenClusterWide(tokenHash))
       throw new NotFoundException("Token not found");
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Security: export and import
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * The users, groups and API tokens of this server as one document, for {@link #importSecurity} (issue #15716). It carries the
+   * password hashes: the transport must protect it as it protects a token it mints.
+   */
+  public JSONObject exportSecurity() {
+    return server.getSecurity().exportSecurity();
+  }
+
+  /**
+   * Installs a document {@link #exportSecurity} built and refreshes the permissions of every open database.
+   * <p>
+   * On an HA cluster the caller makes sure this is the leader, as for the other security changes.
+   *
+   * @param mode {@code merge} or {@code replace}
+   *
+   * @throws IllegalArgumentException           when the mode is missing or unknown, or the document cannot be imported: nothing
+   *                                            was changed
+   * @throws ClusterCapabilityNotReadyException  when a peer has not proved it can decode the groups, the first document: nothing
+   *                                             was changed
+   * @throws SecurityGroupsNotMergeableException in a merge, when the groups in force on this server hold an entry the merge
+   *                                             cannot read: nothing was changed, and sending the import again does not help
+   *                                             (issue #16287)
+   * @throws SecurityImportIncompleteException   when some of the documents were not applied
+   */
+  public SecurityImportResult importSecurity(final JSONObject document, final String mode, final boolean includeRoot) {
+    final SecurityImportMode importMode = SecurityImportMode.parse(mode);
+    final SecurityImportResult result;
+    try {
+      result = server.getSecurity().importSecurityClusterWide(document, importMode, includeRoot);
+    } catch (final SecurityGroupsNotMergeableException e) {
+      // Here for the reason logIncompleteImport() gives. The message names databases of this server, nothing of the document
+      LogManager.instance().log(this, Level.WARNING, "%s", ErrorConcealment.singleLine(e.getMessage()));
+      throw e;
+    } catch (final SecurityImportIncompleteException e) {
+      // The groups may be in force all the same, and what the caller needs to know is what is missing
+      if (!e.notApplied().contains("groups"))
+        refreshPermissionsAfterImport().forEach(e::addSuppressed);
+      logIncompleteImport(e);
+      throw e;
+    }
+    refreshPermissionsAfterImport();
+    return result;
+  }
+
+  /** Here and not in a protocol handler: this runs on the node that did the import, once, whoever asked for it. */
+  private void logIncompleteImport(final SecurityImportIncompleteException failure) {
+    final StringBuilder refreshes = new StringBuilder();
+    for (final Throwable refresh : failure.getSuppressed())
+      refreshes.append(refreshes.isEmpty() ? ". Permissions of open databases not refreshed: " : "; ")
+          .append(SecurityImportIncompleteException.describeCause(refresh));
+
+    LogManager.instance().log(this, Level.WARNING,
+        "The import of the security document is incomplete: applied %s, unconfirmed %s, not applied %s. Cause: %s%s",
+        failure.applied(), failure.unconfirmed(), failure.notApplied(),
+        SecurityImportIncompleteException.describeCause(failure.getCause()), refreshes);
+  }
+
+  /**
+   * As {@link #refreshPermissionsOf} for every open database, except that one that fails is logged and does not stop the others:
+   * the import is in force whatever happens here, and its caller needs the outcome of the import.
+   *
+   * @return the failures
+   */
+  private List<RuntimeException> refreshPermissionsAfterImport() {
+    final List<RuntimeException> failures = new ArrayList<>(0);
+    for (final String databaseName : server.getDatabaseNames())
+      try {
+        server.getSecurity().updateSchema((DatabaseInternal) server.getDatabaseForOperator(databaseName));
+      } catch (final RuntimeException e) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Security was imported, but the permissions of the open database '%s' could not be refreshed: its connected users keep "
+                + "the previous ones until the database is opened again", e, databaseName);
+        failures.add(e);
+      }
+    return failures;
   }
 
   /**
@@ -1940,9 +2142,27 @@ public class ServerControlPlane {
 
   public JSONObject setBackupConfig(final JSONObject configJson) throws IOException {
 
-    // Validate backup directory - must be relative path without traversal
-    if (configJson.has("backupDirectory"))
-      validateBackupDirectory(configJson.getString("backupDirectory"));
+    // The whole document is validated the way the server reads it, before anything is written. The file is what the auto-backup
+    // plugin loads when the server starts, and a file it refuses (a frequency below one minute, a CRON expression that does not
+    // parse, a retention of zero files) stops the server from starting at all: "Error starting plugin". Written first, a document
+    // the reload below then refused was answered with an error and stayed on disk, replacing the last good one (issue #14624).
+    try {
+      // Parsed first, so a backupDirectory of the wrong JSON type is refused like every other malformed field
+      final AutoBackupConfig parsed = AutoBackupConfig.fromJSON(configJson);
+
+      // The backup directory must be a relative path that stays inside the server root. An enabled document that does not name
+      // one gets the default, which the plugin checks at startup like any other: a default that leaves the root through a
+      // symbolic link is refused here too, rather than at the next start.
+      if (configJson.has("backupDirectory") || parsed.isEnabled())
+        validateBackupDirectory(parsed.getBackupDirectory());
+    } catch (final IllegalArgumentException e) {
+      // Already the exception both callers answer as a client error (HTTP 400, gRPC INVALID_ARGUMENT), with the validation's
+      // own message: rethrown as is rather than wrapped by the clause below.
+      throw e;
+    } catch (final RuntimeException e) {
+      // A JSONException (wrong JSON type), a DateTimeParseException (time window) and the like: still the caller's document
+      throw new IllegalArgumentException("Invalid backup configuration: " + e.getMessage(), e);
+    }
 
     // Save configuration to file
     final Path configPath = Paths.get(server.getConfigPath(), AutoBackupConfig.CONFIG_FILE_NAME);
@@ -2969,7 +3189,7 @@ public class ServerControlPlane {
           throw e;
         }
       }
-      swapRestoredDatabase(databaseName, finalDir, tempDir, replaceExisting);
+      swapRestoredDatabase(databaseName, finalDir, tempDir, replaceExisting, () -> dropDatabaseForRestore(databaseName));
 
       // A no-op outside HA, and minutes inside it: forceSnapshot makes every replica pull the restored files.
       progress.onProgress(RESTORE_STEP_REPLICATE, 3, RESTORE_STEPS, 0, -1);
@@ -2995,10 +3215,18 @@ public class ServerControlPlane {
    * during an {@code overwrite} restore is destroyed without a word, because replacing whatever is at that name is
    * the entire content of the flag. Reserving the name still keeps every creator that goes through
    * {@link ArcadeDBServer} out of the way; what is unprotected here is only what a reservation cannot see.
+   *
+   * @param dropExisting drops the open database a {@code replaceExisting} restore replaces: across the cluster for a command, on this
+   *                     node only for the startup restore
    */
-  private void swapRestoredDatabase(final String databaseName, final File finalDir, final File tempDir,
-      final boolean replaceExisting) {
+  void swapRestoredDatabase(final String databaseName, final File finalDir, final File tempDir, final boolean replaceExisting,
+      final Runnable dropExisting) {
     try {
+      // The external buckets the replaced database keeps on another path go with it, here or in its drop. What another database left
+      // there would keep the restored one from opening: asked before anything is dropped (issue #16271)
+      final List<File> externalFiles = replaceExisting ? ExternalBucketFiles.list(finalDir) : List.of();
+      ExternalBucketFiles.checkNoneInTheWay(tempDir, finalDir, externalFiles);
+
       // Drop the previous target (HA-aware) BEFORE taking the registry lock and only after a
       // successful restore into tempDir. In HA mode dropDatabase() round-trips through Raft and the
       // apply thread itself acquires databasesLock, so holding that lock here would deadlock; only the
@@ -3009,15 +3237,17 @@ public class ServerControlPlane {
       // therefore one that appeared during the restore - exactly what the guard below refuses to destroy - and
       // dropping it here, outside the lock and before that guard runs, would destroy it first.
       if (replaceExisting && server.existsDatabase(databaseName))
-        dropDatabaseForRestore(databaseName);
+        dropExisting.run();
 
       // Serialise the on-disk swap against concurrent getDatabase / createDatabase so no concurrent
       // open observes the transient half-swapped directory.
       synchronized (server.getDatabasesLock()) {
         if (replaceExisting) {
           // The caller asked for the target to be replaced, so replace it.
-          if (finalDir.exists())
+          if (finalDir.exists()) {
+            ExternalBucketFiles.delete(finalDir);
             FileUtils.deleteRecursively(finalDir);
+          }
 
           try {
             Files.move(tempDir.toPath(), finalDir.toPath(), StandardCopyOption.ATOMIC_MOVE);
@@ -3200,6 +3430,13 @@ public class ServerControlPlane {
     final String host = uri.getHost();
     if (host == null || host.isBlank())
       throw new RestoreImportUrlNotAllowedException("Restore/import URL host is missing");
+
+    // The fetch refuses it as well, but only once the operation has started
+    try {
+      SafeHttpFetcher.requireDirectConnection(uri.toString(), "Restore/import");
+    } catch (final IOException | SecurityException e) {
+      throw new RestoreImportUrlNotAllowedException(e.getMessage());
+    }
 
     if (isBlockedRestoreImportHost(host))
       throw new RestoreImportUrlNotAllowedException("Restore/import from private, loopback or link-local hosts is blocked. Enable '"

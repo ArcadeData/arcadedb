@@ -107,6 +107,9 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/sql/parser/CreateTimeSeriesTypeStatement#columnType",
           "an unknown data type name in the statement, not a schema object: an InvalidArgumentException, the caller's mistake"),
       Map.entry("database/DatabaseContext#getContext", "no transaction context on the current thread: an engine invariant, a server fault"),
+      Map.entry("database/DatabaseLinks#databaseName",
+          "a stored RID names a database link that is gone: the data of this database is damaged or a link was removed under it, not a "
+              + "name a caller looked up (issue #15819)"),
       Map.entry("engine/LocalBucket#checkRestoreTargetIsFree",
           "the page a restore targets is past the end of its bucket: the precondition of the restore protocol, not a name looked up"),
       Map.entry("query/sql/parser/RebuildIndexStatement#buildIndex",
@@ -117,6 +120,8 @@ class MissingObjectRefusalCensusTest {
           "wraps the UnknownFunctionException of the function lookup as its cause, which every protocol reads (42883 on Postgres)"),
       Map.entry("query/sql/method/conversion/SQLMethodConvert#execute",
           "a data type keyword the argument of convert() spells wrong, refused as the statement's own mistake, not a schema object"),
+      Map.entry("graphql/schema/GraphQLDeclarer#limitCurrentUser", "the user who declared a GraphQL type is gone: a permission refusal of "
+          + "the run of its fields, not an object of the database the caller looked up"),
       Map.entry("graphql/schema/GraphQLFragments#getDefinition", "a fragment the GraphQL document uses and does not define: invalid document"),
       Map.entry("graphql/schema/GraphQLSchema#coerceArguments", "an argument the GraphQL query does not declare: invalid document"),
       Map.entry("graphql/schema/GraphQLSchema#executeQuery", "a GraphQL query whose definition names no target type: invalid document"),
@@ -140,6 +145,9 @@ class MissingObjectRefusalCensusTest {
       Map.entry("index/lsm/LSMTreeIndexExternalSorter$RunReader#advance", INTERNAL),
       Map.entry("index/vector/ContiguousPageReader#ensurePageHolds", INTERNAL),
       Map.entry("serializer/BinarySerializer#deserializeValue", INTERNAL),
+      Map.entry("serializer/BinarySerializer#serializeProperties",
+          "the server is configured without the path of an external bucket the schema declares: a fault of its setup, not of the caller "
+              + "(issue #16270)"),
       Map.entry("schema/LocalSchema#load", INTERNAL),
       Map.entry("server/ha/raft/RaftLogEntryCodec#readTxPreparedAtIndex", INTERNAL),
       Map.entry("query/sql/executor/ColumnarGroupByStep#accelerate",
@@ -173,6 +181,8 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/http/ws/insert/WebSocketInsertSessionManager#resolveExternalTransaction", SESSION),
       Map.entry("postgres/PostgresNetworkExecutor#applySessionCommand", SESSION),
       Map.entry("postgres/PostgresNetworkExecutor#parseKeywordSetCommand", SESSION),
+      Map.entry("schema/CreatorScope#open", "the user who created a view or a trigger is gone: a permission refusal of its run, not an object "
+          + "of the database the caller looked up"),
       Map.entry("server/ServerControlPlane#dropUser", SERVER),
       Map.entry("server/security/ServerSecurity#addDatabaseToUser", SERVER),
       Map.entry("server/security/ServerSecurity#setUserPassword", SERVER),

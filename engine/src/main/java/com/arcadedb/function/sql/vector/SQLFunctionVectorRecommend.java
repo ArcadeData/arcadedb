@@ -78,9 +78,9 @@ import java.util.Set;
  * <b>Zero-vector edge case.</b> When the positive and negative centroids cancel out (e.g. the
  * surviving positives and negatives mean to the same point in the embedding space, or the
  * negatives are exactly the additive inverse of the positives), the resulting query vector is
- * zero or near-zero. KNN against a zero vector is well-defined for {@code COSINE} similarity
- * (every candidate has the same similarity, so the order is unstable) but practically useless;
- * the function does not currently detect this case. Callers worried about it should check the
+ * zero or near-zero. The cosine to a zero vector is undefined, so a {@code COSINE} index refuses it
+ * with an {@code IllegalArgumentException}; the function does not replace the query with another
+ * one, since no direction is left to recommend from. Callers worried about it should check the
  * dispersion of their positives/negatives upstream, or use {@code vector.discover} (which scores
  * by per-pair margin sum and so degrades gracefully when the centroid signal cancels).
  *
@@ -137,8 +137,8 @@ public class SQLFunctionVectorRecommend extends SQLFunctionVectorAbstract {
     final BasicDatabase db = context.getDatabase();
     final float[] posCentroid = centroidFromRids(db, positives, propertyName, "positives");
     if (posCentroid == null)
-      // Every positive's record was deleted between selection and this call. KNN against a zero
-      // vector is well-defined for cosine but produces noise; returning empty is the contract.
+      // Every positive's record was deleted between selection and this call: there is nothing to search from, and returning
+      // empty is the contract.
       return new ArrayList<>(0);
 
     final float[] negCentroid = negatives.isEmpty() ? null : centroidFromRids(db, negatives, propertyName, "negatives");

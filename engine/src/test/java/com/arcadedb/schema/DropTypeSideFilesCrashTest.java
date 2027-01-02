@@ -24,6 +24,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.DroppedFilesManifest;
 import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.PageSnapshot;
+import com.arcadedb.engine.RenamedFilesManifest;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -121,6 +122,29 @@ class DropTypeSideFilesCrashTest extends TestHelper {
     assertThat(CrashImages.describe(images.getFirst())).doesNotContain("Citt").doesNotContain(DroppedFilesManifest.FILE_NAME);
   }
 
+  /** The database of the index is closed already: the files go all the same, the side files with them, and nothing is thrown. */
+  @ParameterizedTest
+  @EnumSource(value = Kind.class, names = { "VECTOR", "VECTOR_PRODUCT" })
+  void aVectorIndexDroppedAfterItsDatabaseWasClosedLeavesNoFile(final Kind kind) {
+    create("Doomed", kind);
+    final List<IndexInternal> indexes = List.of(indexesOnBuckets("Doomed", "embedding"));
+    database.close();
+    final List<String> before = List.copyOf(CrashImages.files(databasePath()));
+    final List<String> indexFiles = before.stream().filter(name -> indexes.stream().anyMatch(index -> name.startsWith(index.getName())))
+        .toList();
+    assertThat(indexFiles).anyMatch(name -> name.endsWith(".vecgraphfp")).anyMatch(name -> name.endsWith(".vecordmap"));
+    if (kind == Kind.VECTOR_PRODUCT)
+      assertThat(indexFiles).anyMatch(name -> name.endsWith(".vecpq"));
+
+    for (final IndexInternal index : indexes)
+      index.drop();
+
+    assertThat(CrashImages.files(databasePath()))
+        .containsExactlyElementsOf(before.stream().filter(name -> !indexFiles.contains(name)).toList());
+    // For the teardown, which drops the database through its handle
+    database = factory.open();
+  }
+
   @Test
   void aVectorIndexDroppedAndCreatedAgainInABulkChangeKeepsItsOwnSideFiles() {
     create("Doomed", Kind.VECTOR_PRODUCT);
@@ -138,6 +162,52 @@ class DropTypeSideFilesCrashTest extends TestHelper {
   }
 
   /** The sealed files of the dropped type are still there when the other one is to take their names. */
+  /** Until the schema that names the new graph is on disk, a crash opens the replaced one, with what vouches for it (issue #15871). */
+  @Test
+  void theSideFilesOfAGraphReplacedInABulkChangeStayUntilTheSchemaIsSaved() {
+    create("Kept", Kind.VECTOR);
+    final List<String> replaced = sideFilesOfTheGraphs("Kept");
+
+    database.getSchema().bulkChange(() -> {
+      compactVectors("Kept");
+      assertThat(filesOf("Kept")).containsAll(replaced);
+    });
+
+    assertThat(filesOf("Kept")).doesNotContainAnyElementsOf(replaced);
+    assertThat(sideFilesOfTheGraphs("Kept")).hasSameSizeAs(replaced);
+  }
+
+  /** One of the two side files that cannot be deleted does not keep the other, which vouches for a graph that is gone (issue #15871). */
+  @Test
+  void anOrdinalMapThatCannotBeDeletedDoesNotKeepTheManifestOfTheGraph() throws IOException {
+    create("Kept", Kind.VECTOR);
+    final List<String> replaced = sideFilesOfTheGraphs("Kept");
+    final Path ordinalMap = databasePath().resolve(replaced.stream().filter(name -> name.endsWith(".vecordmap")).findFirst().orElseThrow());
+    Files.delete(ordinalMap);
+    Files.createDirectory(ordinalMap);
+    Files.createFile(ordinalMap.resolve("child"));
+
+    compactVectors("Kept");
+
+    assertThat(ordinalMap).exists();
+    assertThat(filesOf("Kept")).doesNotContainAnyElementsOf(replaced.stream().filter(name -> name.endsWith(".vecgraphfp")).toList());
+    Files.delete(ordinalMap.resolve("child"));
+    Files.delete(ordinalMap);
+  }
+
+  private List<String> sideFilesOfTheGraphs(final String typeName) {
+    return filesOf(typeName).stream().filter(name -> name.endsWith(".vecgraphfp") || name.endsWith(".vecordmap")).toList();
+  }
+
+  private void compactVectors(final String typeName) {
+    for (final IndexInternal index : indexesOnBuckets(typeName, "embedding"))
+      try {
+        assertThat(index.scheduleCompaction() && index.compact()).isTrue();
+      } catch (final IOException | InterruptedException e) {
+        throw new IllegalStateException(e);
+      }
+  }
+
   @Test
   void aTimeSeriesTypeTakesTheNameOfOneDroppedInTheSameBulkChange() {
     create("Doomed", Kind.TIMESERIES);
@@ -301,8 +371,8 @@ class DropTypeSideFilesCrashTest extends TestHelper {
       assertThat(sealed).exists();
     }
 
+    // The next statement deletes it, whichever open dropped it (issue #15871)
     unblock(sealed);
-    Files.delete(sealed);
     database.getSchema().getType("Other").rename("Doomed");
     assertThat(samplesOf("Doomed")).isEqualTo(other.replace("Other", "Doomed"));
     assertThat(manifest()).doesNotExist();
@@ -386,10 +456,12 @@ class DropTypeSideFilesCrashTest extends TestHelper {
     assertThat(images).hasSize(1);
     final Path image = images.getFirst();
     assertThat(sealedContent(image, "Doomed")).usingRecursiveComparison().isEqualTo(samples);
-    // Compared as files: no crash inside a rename of a TIMESERIES type brings its files back under the name schema.json still has
-    CrashImages.describe(image);
-    assertThat(CrashImages.files(image)).contains("Doomed_shard_0.ts.sealed", "Doomed_shard_1.ts.sealed");
-    assertThat(sealedContent(image, "Doomed")).usingRecursiveComparison().isEqualTo(samples);
+    // The schema on disk still names the type by its old name: the open brings its files back under it, byte for byte (issue #15775)
+    final String description = CrashImages.describe(image);
+    assertThat(description).contains("type Other ").doesNotContain("type Doomed ");
+    assertThat(CrashImages.files(image)).contains("Other_shard_0.ts.sealed", "Other_shard_1.ts.sealed")
+        .doesNotContain("Doomed_shard_0.ts.sealed", "Doomed_shard_1.ts.sealed", RenamedFilesManifest.FILE_NAME);
+    assertThat(sealedContent(image, "Other")).usingRecursiveComparison().isEqualTo(samples);
   }
 
   private static List<byte[]> sealedContent(final Path directory, final String typeName) {

@@ -21,6 +21,7 @@ package com.arcadedb.server;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.server.http.HttpServer;
@@ -345,7 +346,9 @@ public class DatabaseIdleCloser {
     final ServerDatabase database = sample.instance;
     // RE-ASKED UNDER THE REGISTRY LOCK, RIGHT BEFORE THE CLOSE: A REQUEST THAT ARRIVED SINCE THE SAMPLE KEEPS IT OPEN
     final boolean closed = server.closeIdleDatabase(name, database,
-        () -> activityOf(database) == sample.activity && !isInUse(name, database) && !hasSession(name));
+        // THE SESSIONS FIRST: ONE THAT ENDS MEANWHILE HANDS THE WORK ITS TRANSACTION OWES OVER BEFORE IT IS UNREGISTERED, SO A DATABASE
+        // FOUND WITHOUT A SESSION REPORTS THAT WORK AS IN USE BELOW (issue #13430)
+        () -> activityOf(database) == sample.activity && !hasSession(name) && !isInUse(name, database));
     if (!closed)
       return false;
     samples.remove(name, sample);
@@ -368,7 +371,11 @@ public class DatabaseIdleCloser {
     if (keptOpen.containsKey(name))
       return true;
     final DatabaseInternal embedded = database.getEmbedded();
-    if (embedded instanceof LocalDatabase local && (local.hasActiveTransactionOnAnyThread() || local.isAsyncProcessing()))
+    if (DatabaseLinks.isLinked(embedded))
+      return true;
+    if (embedded instanceof LocalDatabase local && (local.hasActiveTransactionOnAnyThread() || local.isAsyncProcessing()
+        // THE REFRESH AN ENDED SESSION OR A TERMINATED STATEMENT OWES, QUEUED AND NOT BEGUN YET (issue #13430)
+        || local.getSchema().getEmbedded().hasOwedWorkInBackground()))
       return true;
     return server.getRunningQueries().isRunningOn(name);
   }

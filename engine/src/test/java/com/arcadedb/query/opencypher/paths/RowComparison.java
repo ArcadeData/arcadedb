@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.paths;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 
 import java.lang.reflect.Array;
@@ -28,6 +29,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 /**
  * Compares the rows of the legacy and the optimizer path of one openCypher query (#15724). Values are normalized first: a record
@@ -35,7 +37,8 @@ import java.util.Map;
  * Cypher INTEGER a Long and every FLOAT a Double, recursively through lists and maps.
  */
 final class RowComparison {
-  private static final int SHOWN = 5;
+  private static final int                            SHOWN  = 5;
+  private static final Function<Identifiable, Object> BY_RID = record -> record.getIdentity().toString();
 
   private RowComparison() {
   }
@@ -51,8 +54,19 @@ final class RowComparison {
    */
   static Outcome compare(final List<Map<String, Object>> legacy, final List<Map<String, Object>> optimized, final boolean ordered,
       final boolean countOnly, final boolean listsOrdered) {
-    final List<Object> legacyRows = normalizeRows(legacy, listsOrdered);
-    final List<Object> optimizedRows = normalizeRows(optimized, listsOrdered);
+    return compare(legacy, optimized, ordered, countOnly, listsOrdered, BY_RID, BY_RID);
+  }
+
+  /**
+   * @param legacyIdentity    what stands for a record of the legacy rows: two records are the same when theirs are equal. The record
+   *                          ID, unless the two paths ran on databases of their own
+   * @param optimizedIdentity the same for the rows of the optimizer
+   */
+  static Outcome compare(final List<Map<String, Object>> legacy, final List<Map<String, Object>> optimized, final boolean ordered,
+      final boolean countOnly, final boolean listsOrdered, final Function<Identifiable, Object> legacyIdentity,
+      final Function<Identifiable, Object> optimizedIdentity) {
+    final List<Object> legacyRows = normalizeRows(legacy, listsOrdered, legacyIdentity);
+    final List<Object> optimizedRows = normalizeRows(optimized, listsOrdered, optimizedIdentity);
 
     if (countOnly) {
       if (legacyRows.size() != optimizedRows.size())
@@ -71,7 +85,7 @@ final class RowComparison {
     return new Outcome(Verdict.AGREE, "");
   }
 
-  private static boolean sameMultiset(final List<Object> a, final List<Object> b) {
+  static boolean sameMultiset(final List<Object> a, final List<Object> b) {
     if (a.size() != b.size())
       return false;
     final Map<Object, Integer> counts = new HashMap<>();
@@ -97,57 +111,58 @@ final class RowComparison {
     return rows.size() <= SHOWN ? rows : rows.subList(0, SHOWN);
   }
 
-  private static List<Object> normalizeRows(final List<Map<String, Object>> rows, final boolean listsOrdered) {
+  private static List<Object> normalizeRows(final List<Map<String, Object>> rows, final boolean listsOrdered,
+      final Function<Identifiable, Object> identity) {
     final List<Object> normalized = new ArrayList<>(rows.size());
     for (final Map<String, Object> row : rows)
-      normalized.add(normalize(row, listsOrdered));
+      normalized.add(normalize(row, listsOrdered, identity));
     return normalized;
   }
 
   static Object normalize(final Object value) {
-    return normalize(value, true);
+    return normalize(value, true, BY_RID);
   }
 
-  private static Object normalize(final Object value, final boolean listsOrdered) {
+  private static Object normalize(final Object value, final boolean listsOrdered, final Function<Identifiable, Object> identity) {
     if (value == null)
       return null;
     // An embedded document has no RID: it is its content
     if (value instanceof Document document && document.getIdentity() == null)
-      return normalize(document.toMap(false), listsOrdered);
+      return normalize(document.toMap(false), listsOrdered, identity);
     if (value instanceof Identifiable identifiable)
-      return identifiable.getIdentity().toString();
+      return identity.apply(identifiable);
+    if (value instanceof ReturnedRecord returned)
+      return List.of(identity.apply(returned.rid()), returned.content());
+    if (value instanceof ReturnedPath path)
+      return new ReturnedPath((List<?>) normalize(path.elements(), true, identity));
     if (value instanceof TraversalPath path) {
-      final List<Object> elements = new ArrayList<>();
-      elements.add("path");
-      for (final Object vertex : path.getVertices())
-        elements.add(normalize(vertex));
-      for (final Object edge : path.getEdges())
-        elements.add(normalize(edge));
-      return elements;
+      final List<Object> elements = new ArrayList<>(path.getVertices());
+      elements.addAll(path.getEdges());
+      return new ReturnedPath((List<?>) normalize(elements, true, identity));
     }
     if (value instanceof Map<?, ?> map) {
       final Map<Object, Object> normalized = new HashMap<>();
       for (final Map.Entry<?, ?> entry : map.entrySet())
-        normalized.put(entry.getKey(), normalize(entry.getValue(), listsOrdered));
+        normalized.put(entry.getKey(), normalize(entry.getValue(), listsOrdered, identity));
       return normalized;
     }
     if (value instanceof Collection<?> collection) {
       if (!listsOrdered) {
         final Map<Object, Integer> counts = new HashMap<>();
         for (final Object element : collection)
-          counts.merge(normalize(element, false), 1, Integer::sum);
+          counts.merge(normalize(element, false, identity), 1, Integer::sum);
         return new Bag(counts);
       }
       final List<Object> normalized = new ArrayList<>(collection.size());
       for (final Object element : collection)
-        normalized.add(normalize(element, true));
+        normalized.add(normalize(element, true, identity));
       return normalized;
     }
     if (value.getClass().isArray()) {
       final int length = Array.getLength(value);
       final List<Object> normalized = new ArrayList<>(length);
       for (int i = 0; i < length; i++)
-        normalized.add(normalize(Array.get(value, i), listsOrdered));
+        normalized.add(normalize(Array.get(value, i), listsOrdered, identity));
       return normalized;
     }
     if (value instanceof Byte || value instanceof Short || value instanceof Integer)
@@ -155,6 +170,24 @@ final class RowComparison {
     if (value instanceof Float f)
       return f.doubleValue();
     return value;
+  }
+
+  /**
+   * A row as it is read, to be compared later: a record in it, also in a list, a map or a path, becomes a {@link ReturnedRecord}, so
+   * that a later write to the record does not change the row.
+   */
+  @SuppressWarnings("unchecked")
+  static Map<String, Object> asRead(final Map<String, Object> row) {
+    return (Map<String, Object>) normalize(row, true,
+        record -> new ReturnedRecord(record.getIdentity(), GraphSnapshot.content(record)));
+  }
+
+  /** A record of a row, with the type and properties the row shows. */
+  private record ReturnedRecord(RID rid, Object content) {
+  }
+
+  /** The nodes, then the relationships of a path of a row, whose order counts in every statement. */
+  private record ReturnedPath(List<?> elements) {
   }
 
   /** A list compared without its order: each element with the number of times it occurs. */

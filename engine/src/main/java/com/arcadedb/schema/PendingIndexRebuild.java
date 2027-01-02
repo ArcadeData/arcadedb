@@ -30,12 +30,13 @@ import java.util.function.Consumer;
 
 /**
  * The definition of an index that was dropped to be created again, as data: what TRUNCATE TYPE keeps while the index is gone
- * (issue #14339). It is written as JSON into the schema, so a crash between the drop and the rebuild leaves the definition, and
- * the next open builds the index from it.
+ * (issue #14339), and an openCypher constraint while its unique index takes the place of the index (issue #16374). It is written as
+ * JSON into the schema, so a crash between the drop and the rebuild leaves the definition, and the next open builds the index from it.
  * <p>
  * The JSON is the index's own {@link TypeIndex#toJSON()} (the definition the schema persists for it, so a setting that survives a
- * restart survives here) plus what that leaves out: the type, the user-supplied {@code TypeIndex} name, the page size and the ids of
- * the buckets it covered. It is read back with the {@code fromJSON} of the metadata class of the kind, the reader a schema load uses.
+ * restart survives here) plus what that leaves out: the type, the user-supplied {@code TypeIndex} name, the page size, the ids of
+ * the buckets it covered and the types an undeclared property is keyed as. It is read back with the {@code fromJSON} of the metadata
+ * class of the kind, the reader a schema load uses.
  * The definition is held only as that JSON: {@link #of} reads its own output back, so what a live definition creates and what one
  * read from disk creates cannot differ.
  * <p>
@@ -70,6 +71,12 @@ public final class PendingIndexRebuild {
    */
   private static final String TYPE_BUCKET_IDS = "typeBucketIds";
 
+  /**
+   * The key type of each indexed property the type does not declare, by property name: nothing but the index tells it. Text when the
+   * definition does not say, which is what openCypher keys such a property as (issue #16374).
+   */
+  private static final String UNDECLARED_KEY_TYPES = "undeclaredKeyTypes";
+
   private final String                             name;
   private final JSONObject                         json;
   private final String                             typeName;
@@ -82,6 +89,8 @@ public final class PendingIndexRebuild {
   private final String                             failure;
   /** {@link #TYPE_BUCKET_IDS}, empty when the definition does not carry them. */
   private final int[]                              typeBucketIds;
+  /** {@link #UNDECLARED_KEY_TYPES}, by position. */
+  private final Type[]                             undeclaredKeyTypes;
 
   private PendingIndexRebuild(final String name, final JSONObject json) {
     this.name = name;
@@ -98,6 +107,11 @@ public final class PendingIndexRebuild {
     this.typeBucketIds = new int[bucketIds != null ? bucketIds.length() : 0];
     for (int i = 0; i < typeBucketIds.length; i++)
       typeBucketIds[i] = bucketIds.getInt(i);
+
+    final JSONObject keyTypes = json.getJSONObject(UNDECLARED_KEY_TYPES, null);
+    this.undeclaredKeyTypes = new Type[propertyNames.size()];
+    for (int i = 0; i < undeclaredKeyTypes.length; i++)
+      undeclaredKeyTypes[i] = keyTypes != null ? Type.valueOf(keyTypes.getString(propertyNames.get(i), Type.STRING.name())) : Type.STRING;
 
     // The JSON carries the typeName, so every metadata class reads the base settings too (collations, manual name), which the
     // bucket-level JSON a schema load reads does not let it do
@@ -142,7 +156,45 @@ public final class PendingIndexRebuild {
     for (final IndexInternal bucketIndex : index.getIndexesOnBuckets())
       bucketIds.put(bucketIndex.getAssociatedBucketId());
     json.put(TYPE_BUCKET_IDS, bucketIds);
+    final JSONObject keyTypes = undeclaredKeyTypesOf(index);
+    if (!keyTypes.isEmpty())
+      json.put(UNDECLARED_KEY_TYPES, keyTypes);
     return new PendingIndexRebuild(index.getName(), json);
+  }
+
+  /** The key types of the undeclared properties of the index, without the ones keyed as text, which is what a definition means by default. */
+  private static JSONObject undeclaredKeyTypesOf(final TypeIndex index) {
+    final JSONObject result = new JSONObject();
+    final Type[] keyTypes = index.getKeyTypes();
+    if (keyTypes == null)
+      return result;
+    final List<String> properties = index.getPropertyNames();
+    for (int i = 0; i < keyTypes.length && i < properties.size(); i++)
+      if (keyTypes[i] != null && keyTypes[i] != Type.STRING
+          && index.getDocumentType().getPolymorphicPropertyIfExists(properties.get(i)) == null)
+        result.put(properties.get(i), keyTypes[i].name());
+    return result;
+  }
+
+  /**
+   * The definition of an index of which only the entry of one of its buckets in the schema file is left (issue #16253), to create it
+   * again on every bucket of its type.
+   *
+   * @param name       the name of the logical index
+   * @param typeName   the type that declares it
+   * @param definition the persisted entry of one of its bucket indexes, which is not changed
+   * @param pageSize   the page size of the file of that bucket index
+   */
+  static PendingIndexRebuild ofBucketDefinition(final String name, final String typeName, final JSONObject definition,
+      final int pageSize) {
+    final JSONObject json = definition.copy();
+    json.remove(BUCKET);
+    json.remove(LocalSchema.LOGICAL_INDEX_NAME);
+    json.remove(LocalSchema.AWAITING_FILL);
+    removeRuntimeState(json);
+    json.put(TYPE_NAME, typeName);
+    json.put(PAGE_SIZE, pageSize);
+    return new PendingIndexRebuild(name, json);
   }
 
   /**
@@ -223,6 +275,22 @@ public final class PendingIndexRebuild {
     return new PendingIndexRebuild(name, renamed);
   }
 
+  /** Whether the user gave the index its name, rather than the index taking the one derived from its type. */
+  public boolean hasManualName() {
+    return json.has(TYPE_INDEX_NAME);
+  }
+
+  /** The same definition for an index of another name. */
+  public PendingIndexRebuild withName(final String newName) {
+    final JSONObject renamed = json.copy();
+    final String manual = LocalDocumentType.manualIndexName(typeName, propertyNames, indexType, newName);
+    if (manual != null)
+      renamed.put(TYPE_INDEX_NAME, manual);
+    else
+      renamed.remove(TYPE_INDEX_NAME);
+    return new PendingIndexRebuild(newName, renamed);
+  }
+
   /** The same definition, marked as one whose creation failed for {@code reason}. */
   public PendingIndexRebuild withFailure(final String reason) {
     final JSONObject failed = json.copy();
@@ -257,6 +325,8 @@ public final class PendingIndexRebuild {
     builder.withUnique(unique);
     builder.withPageSize(pageSize);
     builder.withNullStrategy(nullStrategy);
+    // an index over an undeclared property is created again over an undeclared property (issue #16374)
+    builder.withDefaultKeyTypesForUndeclaredProperties(undeclaredKeyTypes);
 
     // Type-specific metadata must be carried over, otherwise the recreated index loses its configuration: a vector
     // index comes back with dimensions 0 and rejects every insert (issue #4359), a full-text one with a different

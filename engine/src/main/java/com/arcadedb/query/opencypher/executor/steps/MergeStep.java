@@ -58,6 +58,7 @@ import com.arcadedb.query.opencypher.executor.CypherVertexReload;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.HeldCollectionRefresher;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
+import com.arcadedb.query.opencypher.executor.MatchedContent;
 import com.arcadedb.query.opencypher.executor.SelectionPredicates;
 import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
@@ -73,6 +74,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
@@ -413,6 +415,7 @@ public class MergeStep extends AbstractExecutionStep {
         else
           results = mergePathAll(pathPattern, baseResult);
 
+        MatchedContent.of(context).merged(selection);
         // Apply ON CREATE SET or ON MATCH SET to each result
         for (final Result r : results) {
           matchStep();
@@ -1684,7 +1687,13 @@ public class MergeStep extends AbstractExecutionStep {
 
     final Iterator<Identifiable> cursor;
     try {
-      cursor = bestWholeKey ?
+      // A DOUBLE or a FLOAT is equal to every decimal that narrows to it, and a FLOAT to every double, each under a key of its own: the
+      // keys around it are read as a prefix is, and the caller keeps the equal ones. A hash index cannot read them, so the scan answers
+      // (issue #15849)
+      final boolean looseKey = FloatingKeyBound.hasLooseSlot(bestIndex.getKeyTypes(), propertyValues);
+      if (looseKey && !bestIndex.supportsOrderedIterations())
+        return null;
+      cursor = bestWholeKey && !looseKey ?
           context.getDatabase().lookupByKey(label, propertyNames, propertyValues) :
           ConsistentKeyLookup.prefixForQuery(context.getDatabase(), bestIndex, propertyValues);
     } catch (final IndexException e) {

@@ -68,7 +68,7 @@ class VectorBuildMemoryTest {
    * <p>
    * Regression test for issue #6503: an {@link OutOfMemoryError} raised while a graph rebuild persists is an
    * {@link Error}, not an {@link Exception}, so it used to escape the {@code catch (final Exception e)} guard around
-   * the persist block in {@code LSMVectorIndex.buildGraphFromScratchExclusively()}. That guard is the only place that
+   * the persist block in {@code VectorGraphBuilder.buildGraphFromScratchExclusively()}. That guard is the only place that
    * calls {@code manifest.markUnusable()} on a failed persist - skip it and the manifest is left vouching for
    * whatever the pages happen to hold after a write that died partway through, so the next database open trusts a
    * possibly half-rewritten graph on node-count agreement alone (issue #6106 is exactly the check this exists to
@@ -2317,7 +2317,7 @@ class VectorBuildMemoryTest {
           insert(holderDb, NUM_VECTORS);
           holder = vectorIndex(holderDb);
           holder.buildVectorGraphNow();
-          holder.setAfterBuildPoolTakenForTest(holderBuild);
+          holder.graphBuilder().setAfterBuildPoolTakenForTest(holderBuild);
           for (int i = 0; i < 10; i++) {
             final int id = NUM_VECTORS + i;
             holderDb.transaction(() -> holderDb.newDocument("Doc").set("id", id).set("vector", embedding(id)).save());
@@ -2326,7 +2326,7 @@ class VectorBuildMemoryTest {
           assertThat(holderBuild.awaitReached(COMPLETES_THE_BUILD)).as("the search on the holder started its async rebuild").isTrue();
 
           final LSMVectorIndex index = vectorIndex(db);
-          index.setAfterBuildPoolTakenForTest(searchBuild);
+          index.graphBuilder().setAfterBuildPoolTakenForTest(searchBuild);
           final AtomicReference<List<Pair<RID, Float>>> results = new AtomicReference<>();
           final AtomicReference<Throwable> failure = new AtomicReference<>();
           try (final VectorRebuildPolicyTest.IndexLogCapture log = new VectorRebuildPolicyTest.IndexLogCapture()) {
@@ -2375,7 +2375,7 @@ class VectorBuildMemoryTest {
             searcher.join(COMPLETES_THE_BUILD.toMillis());
           }
           if (holder != null)
-            holder.setAfterBuildPoolTakenForTest(null);
+            holder.graphBuilder().setAfterBuildPoolTakenForTest(null);
           db.drop();
           holderDb.drop();
         }
@@ -2396,7 +2396,7 @@ class VectorBuildMemoryTest {
         Thread searcher = null;
         try {
           final LSMVectorIndex index = vectorIndex(db);
-          index.setAfterBuildPoolTakenForTest(build);
+          index.graphBuilder().setAfterBuildPoolTakenForTest(build);
           index.rebuildScheduler().startAsyncGraphRebuild();
           assertThat(build.awaitReached(COMPLETES_THE_BUILD)).as("the async rebuild reaches the build").isTrue();
 
@@ -2436,7 +2436,7 @@ class VectorBuildMemoryTest {
             searcher.interrupt();
             searcher.join(COMPLETES_THE_BUILD.toMillis());
           }
-          vectorIndex(db).setAfterBuildPoolTakenForTest(null);
+          vectorIndex(db).graphBuilder().setAfterBuildPoolTakenForTest(null);
           db.drop();
         }
       }

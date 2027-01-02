@@ -38,6 +38,7 @@ import com.arcadedb.query.opencypher.planner.LegacyRoute;
 import com.arcadedb.query.opencypher.planner.MatchSegment;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
 import org.junit.jupiter.api.Test;
 
@@ -737,9 +738,10 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
       database.newVertex("PD").set("name", "pdbig").set("f", 1.23456792E8f).save();
       database.newVertex("PD").set("name", "pdtenth").set("f", 0.1f).save();
     });
-    // declared after the data: the Long, the Double and the FLOATs stay as they were written
-    database.command("sql", "CREATE PROPERTY L.f FLOAT");
-    database.command("sql", "CREATE PROPERTY PD.f DOUBLE");
+    // declared after the data: the Long, the Double and the FLOATs stay as they were written. Through the API, which does not read the
+    // stored records: CREATE PROPERTY refuses them since #15826, but a database declared before can hold them
+    database.getSchema().getType("L").createProperty("f", Type.FLOAT);
+    database.getSchema().getType("PD").createProperty("f", Type.DOUBLE);
   }
 
   /** Nothing keys the node: the input rows are crossed with the type. */
@@ -1227,7 +1229,7 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
   }
 
   /** Denies the read of every record of the types, and grants everything else. */
-  private static void deny(final Database database, final String... typeNames) {
+  static void deny(final Database database, final String... typeNames) {
     final Set<Integer> deniedBucketIds = new HashSet<>();
     for (final String typeName : typeNames)
       deniedBucketIds.addAll(database.getSchema().getType(typeName).getBucketIds(false));

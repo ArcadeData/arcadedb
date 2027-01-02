@@ -245,7 +245,7 @@ public class FullTextWorkload implements Workload {
     final ServerUnderTest server = ctx.server();
     try (final RemoteDatabase db = RemoteClients.open(server, DATABASE)) {
       if (indexReady(db, TEXT_INDEX))
-        db.command("sql", "DROP INDEX `" + TEXT_INDEX + "`").close();
+        RemoteClients.dropIndex(db, TEXT_INDEX);
       server.resetPeak();
       final long start = System.nanoTime();
       createTextIndex(db);

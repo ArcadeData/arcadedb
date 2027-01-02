@@ -58,6 +58,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * 5.26); the DELETE forms were fixed with #14502 and are pinned too.</li>
  * <li>#14476: two FOREACH writes of one property ran the first one for every row before the second started, so the second FOREACH
  * of an earlier row overtook the first one of a later row.</li>
+ * <li>#16131: the body of a CALL ran for a whole pull batch before the write after it ran for the first row.</li>
  * <li>#15218: a SET that a later grouping reads streamed its rows when the grouping key was the variable it writes through. The
  * grouping makes that variable unique per row after it, not where the SET runs.</li>
  * <li>#14943: a SET after a CREATE or MERGE whose value reads the graph sees every node the clause before it wrote.</li>
@@ -264,6 +265,156 @@ class CypherWriteRowOrderTest {
         }
       } finally {
         database.transaction(() -> database.command("opencypher", "MATCH (n:T) DELETE n"));
+      }
+    }
+  }
+
+  // Regression: #16131
+  /**
+   * The body of a {@code CALL { }} wrote for a whole pull batch before the clause after it wrote for the first row, so the write of
+   * an earlier row replaced the one of a later row. Each statement runs with 2 rows and with 250, more than two pull batches: the
+   * body writes on the last row, the clause after it on the first one.
+   */
+  @Nested
+  class WriteAfterCallBody extends TestHelper {
+    private static final String ROWS   = "UNWIND range(1, $n) AS k MATCH (n:T) ";
+    private static final String FIRST  = "FOREACH (_ IN CASE WHEN k = $n THEN [1] ELSE [] END | SET n.v = 'first')";
+    private static final String SECOND = "FOREACH (_ IN CASE WHEN k = 1 THEN [1] ELSE [] END | SET n.v = 'second')";
+    private static final String CALL   = "CALL (n, k) { " + FIRST + " } ";
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        // the write of the body
+        CALL + SECOND,
+        "CALL (n, k) { SET n.v = CASE WHEN k = $n THEN 'first' ELSE 'x' END } " + SECOND,
+        "CALL (k) { FOREACH (_ IN CASE WHEN k = $n THEN [1] ELSE [] END | MERGE (x:T {k: 'c'}) ON MATCH SET x.v = 'first') } " + SECOND,
+        "CALL { WITH n, k " + FIRST + " } " + SECOND,
+        "OPTIONAL CALL (n, k) { " + FIRST + " RETURN k AS z } " + SECOND,
+        "CALL (n, k) { " + FIRST + " RETURN k AS z } " + SECOND,
+        "CALL (n, k) { " + FIRST + " WITH k UNWIND [1, 2, 3] AS z RETURN z } " + SECOND,
+        "CALL (n, k) { CALL (n, k) { " + FIRST + " } } " + SECOND,
+        // the write after it
+        CALL + "FOREACH (_ IN CASE WHEN k = 1 THEN [1] ELSE [] END | REMOVE n.v)",
+        CALL + "CALL (n, k) { " + SECOND + " }",
+        CALL + "CALL (n, k) { " + SECOND + " RETURN k AS z } FOREACH (_ IN CASE WHEN k = 1 THEN [1] ELSE [] END | REMOVE n.v)",
+        FIRST + " CALL (n, k) { " + SECOND + " }",
+        // what stands between the two
+        CALL + "WITH n, k " + SECOND,
+        CALL + "UNWIND [1] AS j " + SECOND,
+        CALL + "UNWIND [1] AS j WITH n, k, j " + SECOND,
+        "CALL (n, k) { " + FIRST + " RETURN k AS z } WITH n, k, z UNWIND [1] AS j " + SECOND,
+        CALL + "SET n.z = k " + SECOND,
+        CALL + "CREATE (:L) " + SECOND,
+        "CALL (n, k) { " + FIRST + " RETURN k AS z } CREATE (:L) " + SECOND,
+        "CALL (n, k) { " + FIRST + " RETURN k AS z } CREATE (x:L) SET x.k = k WITH n, k " + SECOND,
+        CALL + "CALL (k) { CREATE (:L) } " + SECOND,
+        CALL + "CALL (k) { RETURN k * 2 AS x } " + SECOND,
+        // the same without a CALL
+        FIRST + " CREATE (:L) " + SECOND,
+        FIRST + " CALL (k) { CREATE (:L) } " + SECOND,
+        FIRST + " CALL (k) { RETURN k * 2 AS x } " + SECOND })
+    void theRowsRunInOrder(final String clauses) {
+      for (final int n : new int[] { 2, 250 })
+        assertThat(valueAfter(ROWS + clauses, n)).as("%d rows", n).isEqualTo("first");
+    }
+
+    /** From its second execution on, the literals of a statement are parameters: the rows run in the same order. */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "UNWIND [1, 2] AS k MATCH (n:T) CALL (n, k) { FOREACH (_ IN CASE WHEN k = 2 THEN [1] ELSE [] END | SET n.v = 'first') } ",
+        "UNWIND range(1, 2) AS k MATCH (n:T) FOREACH (_ IN CASE WHEN k = 2 THEN [1] ELSE [] END | SET n.v = 'first') ",
+        "UNWIND [1, 2] AS i MATCH (n:T) WITH n, i, 2 AS last WITH n, i AS k, last "
+            + "FOREACH (_ IN CASE WHEN k = last THEN [1] ELSE [] END | SET n.v = 'first') " })
+    void theSameStatementRunAgainAnswersTheSame(final String first) {
+      for (int run = 1; run <= 4; run++)
+        assertThat(valueAfter(first + SECOND, 2)).as("run %d", run).isEqualTo("first");
+    }
+
+    @Test
+    void aRemoveInTheBodyRunsInOrder() {
+      for (final int n : new int[] { 2, 250 })
+        assertThat(valueAfter(ROWS + "CALL (n, k) { FOREACH (_ IN CASE WHEN k = $n THEN [1] ELSE [] END | REMOVE n.v) } " + SECOND, n))
+            .as("%d rows", n).isNull();
+    }
+
+    /** A DELETE reads whole what it deletes: every write before it runs first, with a CALL as without one. */
+    @Test
+    void aDeleteBetweenTheTwoWritesRunsAfterTheFirstOfEveryRow() {
+      for (final int n : new int[] { 2, 250 })
+        for (final String write : new String[] { FIRST, CALL, "CALL (n, k) { " + FIRST + " RETURN k AS z }" }) {
+          database.transaction(() -> database.command("opencypher", "UNWIND range(1, $n) AS k CREATE (:D {k: k})", Map.of("n", n)).close());
+          final String statement = "MATCH (d:D) WITH d, d.k AS k ORDER BY k MATCH (n:T) " + write + " WITH n, k, d DELETE d " + SECOND;
+          assertThat(valueAfter(statement, n)).as("%s, %d rows", statement, n).isEqualTo("second");
+        }
+    }
+
+    /** What the body reads must not see what the clause after it writes for an earlier row. */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "CALL (k) { MATCH (m:T) SET m.x = 1 RETURN count(m) AS c } CREATE (:T {k: 'c'}) RETURN max(c) AS r",
+        "CALL (k) { MATCH (m:T) SET m.x = 1 RETURN count(m) AS c } FOREACH (_ IN [1] | CREATE (:T {k: 'c'})) RETURN max(c) AS r",
+        "CALL (k) { MATCH (m:T) SET m.x = 1 RETURN count(m) AS c } CALL (k) { CREATE (:T {k: 'c'}) } RETURN max(c) AS r",
+        "CALL (n) { SET n.x = 1 RETURN coalesce(n.w, 1) AS c } SET n.w = k + 1 RETURN max(c) AS r",
+        "CALL (n) { SET n.x = 1 RETURN coalesce(n.w, 1) AS c } CALL (n, k) { SET n.w = k + 1 } RETURN max(c) AS r",
+        "CALL (n) { MATCH (m:T {k: 'c'}) SET m.x = 1 RETURN count(m) AS c } SET n.k = 'd' RETURN min(c) AS r",
+        "CALL (n) { MATCH (m:T) WHERE NOT m:U SET n.x = 1 RETURN count(m) AS c } SET n:U RETURN min(c) AS r" })
+    void theBodyDoesNotReadALaterWriteOfAnEarlierRow(final String clauses) {
+      for (final int n : new int[] { 2, 250 })
+        assertThat(resultOf(ROWS + clauses, n)).as("%d rows", n).isEqualTo(1L);
+    }
+
+    /** What a later CALL reads of the first body's writes, it reads after every row was written. */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "CALL (n, k) { SET n.c = k } CALL (n) { RETURN n.c AS c } RETURN min(c) AS r",
+        "CALL (n, k) { SET n.c = k } CALL (n) { SET n.d = n.c RETURN n.d AS c } RETURN min(c) AS r",
+        "CALL (n, k) { SET n.c = k } CALL (n) { MATCH (m:T) SET m.d = 1 RETURN m.c AS c } RETURN min(c) AS r",
+        "CALL (n, k) { SET n.c = k } CALL (n) { UNWIND [1] AS u RETURN u ORDER BY n.c } WITH n, k RETURN $n AS r",
+        "SET n.c = k WITH n, k CALL (n) { RETURN n.c AS c } RETURN min(c) AS r" })
+    void aLaterCallReadsTheWritesOfEveryRow(final String clauses) {
+      for (final int n : new int[] { 2, 250 })
+        assertThat(resultOf(ROWS + clauses, n)).as("%d rows", n).isEqualTo((long) n);
+    }
+
+    /** The node the body links to is deleted by the clause after it: every row is linked before the first one deletes it. */
+    @ParameterizedTest
+    @ValueSource(strings = { "DETACH DELETE b", "FOREACH (_ IN [1] | DETACH DELETE b)", "CALL (b) { DETACH DELETE b }" })
+    void aDeleteOfANodeTheBodyWritesRunsLast(final String delete) {
+      for (final int n : new int[] { 2, 250 }) {
+        database.transaction(() -> database.command("opencypher", "CREATE (:B)").close());
+        valueAfter(ROWS + "MATCH (b:B) CALL (n, k, b) { SET n.x = k CREATE (n)-[:R]->(b) } " + delete, n);
+        try (final ResultSet rs = database.query("opencypher", "MATCH (b:B) RETURN count(b) AS c")) {
+          assertThat(rs.next().<Number>getProperty("c").longValue()).isZero();
+        }
+      }
+    }
+
+    private Object valueAfter(final String statement, final int n) {
+      return onOneNode(statement, n, "MATCH (n:T) RETURN n.v AS r");
+    }
+
+    private Object resultOf(final String statement, final int n) {
+      return onOneNode(statement, n, null);
+    }
+
+    /** Runs the statement on a database holding one {@code (:T {k: 'c'})}, and answers its first row or the one of {@code check}. */
+    private Object onOneNode(final String statement, final int n, final String check) {
+      database.transaction(() -> database.command("opencypher", "CREATE (:T {k: 'c'})").close());
+      try {
+        final List<Object> answer = new ArrayList<>();
+        database.transaction(() -> {
+          try (final ResultSet rs = database.command("opencypher", statement, Map.of("n", n))) {
+            while (rs.hasNext())
+              answer.add(rs.next().getProperty("r"));
+          }
+        });
+        if (check != null)
+          try (final ResultSet rs = database.query("opencypher", check)) {
+            return rs.next().getProperty("r");
+          }
+        return answer.getFirst() instanceof Number number ? number.longValue() : answer.getFirst();
+      } finally {
+        database.transaction(() -> database.command("opencypher", "MATCH (n) DETACH DELETE n").close());
       }
     }
   }

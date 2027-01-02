@@ -35,6 +35,7 @@ function render(rid) {
   let html = null;
   const context = {
     escapeHtml: (s) => String(s),
+    isLinkedRid: () => false,
     studioAction: (name) => " data-action='" + name + "'",
     renderGraphAppearanceSection: () => "",
     bindGraphAppearanceEvents: () => {},

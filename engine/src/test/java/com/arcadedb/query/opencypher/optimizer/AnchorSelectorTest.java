@@ -157,6 +157,39 @@ class AnchorSelectorTest {
     assertThat(anchor.getEstimatedCardinality()).isLessThan(2000); // ~1000 * 0.1 selectivity
   }
 
+  /**
+   * Issue #15736: a scan that filters costs what it reads, and still starts the pattern before a scan that reads less and keeps more:
+   * the rows are what the expansion pays for.
+   */
+  @Test
+  void aFilteredScanCostsWhatItReadsAndIsChosenByWhatItKeeps() {
+    statistics.setCardinality("Person", 10000);
+    statistics.setCardinality("Company", 5000);
+
+    final LogicalPlan plan = createPlanWithTwoNodes(
+        "c", "Company", Collections.emptyMap(),
+        "p", "Person", CollectionUtils.singletonMap("age", 30)
+    );
+    final AnchorSelection anchor = anchorSelector.selectAnchor(plan);
+
+    assertThat(anchor.getVariable()).isEqualTo("p");
+    assertThat(anchor.getEstimatedCost()).isEqualTo(costModel.estimateScanCost("Person"));
+    assertThat(anchor.getEstimatedCardinality()).isEqualTo(1000);
+  }
+
+  /** Two scans that keep as many rows: the one that reads less starts the pattern, whichever is written first. */
+  @Test
+  void ofTwoScansThatKeepAsManyRowsTheOneThatReadsLessIsChosen() {
+    statistics.setCardinality("Person", 10000);
+    statistics.setCardinality("Company", 1000);
+
+    final Map<String, Object> filter = CollectionUtils.singletonMap("age", 30);
+    assertThat(anchorSelector.selectAnchor(createPlanWithTwoNodes("p", "Person", filter, "c", "Company", Collections.emptyMap()))
+        .getVariable()).isEqualTo("c");
+    assertThat(anchorSelector.selectAnchor(createPlanWithTwoNodes("c", "Company", Collections.emptyMap(), "p", "Person", filter))
+        .getVariable()).isEqualTo("c");
+  }
+
   @Test
   void selectAnchorPrefersUniqueIndex() {
     // Setup: Two nodes, both with indexes, one unique

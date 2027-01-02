@@ -24,6 +24,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.block.BlockCache;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.IntHashSet;
@@ -323,6 +324,37 @@ class ColumnarProjectionTest extends TestHelper {
     assertThat(requested).containsExactly("corrupt");
     // the files of the corrupt state are kept for the rebuild to replace, not deleted by a release
     assertThat(file).exists();
+  }
+
+  /**
+   * A version before issue #16338 keyed a large double as its shortest decimal: a dictionary that may hold such a key cannot say which
+   * number it stands for, and is rebuilt. Any other dictionary of that version is read as it is.
+   */
+  @Test
+  void aDictionaryThatMayHoldAnInexactNumberKeyOfAnEarlierVersionIsRebuilt() throws IOException {
+    // 2^60 is 1152921504606846976, and its shortest decimal 1.152921504606847E18
+    assertThat(servesDictionaryHolding("Old", 1152921504606847000L, false)).isFalse();
+    assertThat(servesDictionaryHolding("OldClean", 1152921504606846976L, false)).isTrue();
+    assertThat(servesDictionaryHolding("OldText", "1152921504606847000", false)).isTrue();
+    assertThat(servesDictionaryHolding("New", 1152921504606847000L, true)).isTrue();
+  }
+
+  private boolean servesDictionaryHolding(final String typeName, final Object key, final boolean exact) throws IOException {
+    useType(typeName);
+    final String dictionaryName = SegmentFormat.dictionaryFileName(11, 0);
+    ColumnarStore.createBucketDir(Path.of(database.getDatabasePath()), bucket.getFileId());
+    final GlobalDictionary written = GlobalDictionary.create(bucketDir.resolve(dictionaryName));
+    written.getOrAdd(key);
+    final GlobalDictionary.DurableState durable = written.fsync();
+    written.close();
+    final ColumnarManifest manifest = manifest(1,
+        List.of(new ColumnarManifest.DictionaryEntry(11, 0, dictionaryName, durable.entries(), durable.bytes())), writeSegment(1, 1));
+    if (!exact) {
+      final JSONObject json = manifest.toJSON();
+      json.remove("exactNumberKeys");
+      ColumnarManifest.fromJSON(json).publish(bucketDir);
+    }
+    return open().isUsable();
   }
 
   @Test

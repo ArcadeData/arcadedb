@@ -69,6 +69,11 @@ public class BetweenCondition extends BooleanExpression {
         boundOperand(false).execute(currentRecord, context), context);
   }
 
+  @Override
+  public boolean keepsNoReferenceToTheRow() {
+    return first != null && second != null && third != null && first.isCheapOperand() && second.isCheapOperand() && third.isCheapOperand();
+  }
+
   /**
    * The operand a bound is evaluated through: once per execution when it is a call over constants (issue #13523).
    *
@@ -98,11 +103,8 @@ public class BetweenCondition extends BooleanExpression {
     // A bound with no defined ordering against firstValue (e.g. a non-numeric String bound on a numeric column)
     // makes the comparison undefined, not an error: report "not between" rather than let the raw conversion
     // failure (e.g. NumberFormatException) escape (#5900). That verdict is false even when the other bound is null
-    // An integer value is compared with a numeric bound as it is, as >= and <= compare it: converted to the value's class, 11.5
-    // read as 11 and 3e9 wrapped around (issue #9021). So is a number against an infinity or NaN, which a decimal has no form
-    // for: the conversion refused it and the answer was "not between" for every row (issue #12694)
-    final boolean integralValue = firstValue instanceof Integer || firstValue instanceof Long || firstValue instanceof Short
-        || firstValue instanceof Byte;
+    // A number is compared with a numeric bound as it is, as >= and <= compare it: converted to the value's class, 11.5 read as 11 and
+    // 3e9 wrapped around (issue #9021), and an infinity or NaN, which a decimal has no form for, was refused (issue #12694)
     // A DATE against a datetime bound is that day at midnight, not the bound narrowed to its day (issue #10206), so
     // each bound may see its own widening of the value
     // A number against a datetime is compared as epoch milliseconds, exactly, as >= and <= compare it (issue #10560)
@@ -114,7 +116,7 @@ public class BetweenCondition extends BooleanExpression {
     final boolean atUpper = equalsLooserThanOrder(firstValue, thirdValue);
     Object lowerValue = firstValue;
     if (secondValue != null && !atLower && lowerOrder == DateUtils.NOT_NUMBER_AND_TEMPORAL
-        && !comparedAsNumbers(firstValue, integralValue, secondValue)) {
+        && !comparedAsNumbers(firstValue, secondValue)) {
       lowerValue = DateUtils.dateAsMidnightAgainst(firstValue, secondValue);
       secondValue = ConstantOperandConversion.convertOrNull(
           ConstantOperandConversion.isStringToConvert(firstValue, secondValue) && isBoundConstant(true) ? boundConversion(context, true) : null,
@@ -124,7 +126,7 @@ public class BetweenCondition extends BooleanExpression {
     }
     Object upperValue = firstValue;
     if (thirdValue != null && !atUpper && upperOrder == DateUtils.NOT_NUMBER_AND_TEMPORAL
-        && !comparedAsNumbers(firstValue, integralValue, thirdValue)) {
+        && !comparedAsNumbers(firstValue, thirdValue)) {
       upperValue = DateUtils.dateAsMidnightAgainst(firstValue, thirdValue);
       thirdValue = ConstantOperandConversion.convertOrNull(
           ConstantOperandConversion.isStringToConvert(firstValue, thirdValue) && isBoundConstant(false) ? boundConversion(context, false) : null,
@@ -148,13 +150,12 @@ public class BetweenCondition extends BooleanExpression {
   }
 
   /**
-   * Whether a bound is read as the number it is, without being converted to the class of the value it bounds. Either side being
-   * an infinity or NaN qualifies: converted, a decimal past the double range reads as the infinity it overflows to, so an
-   * infinite value was between 0 and 1E+400, which {@code >=} and {@code <=} deny (issue #12694).
+   * Whether a bound is read as the number it is, without being converted to the class of the value it bounds: any number against a
+   * number, as {@code >=} and {@code <=} compare them. Converted, a decimal past the double range read as the infinity it overflows to,
+   * so an infinite value was between 0 and 1E+400 (issue #12694), and a LONG past 2^53 as the double it rounds to (issue #16338).
    */
-  private static boolean comparedAsNumbers(final Object value, final boolean integralValue, final Object bound) {
-    return bound instanceof Number number && (integralValue || (value instanceof Number valueNumber && (!Type.isFinite(number)
-        || !Type.isFinite(valueNumber))));
+  private static boolean comparedAsNumbers(final Object value, final Object bound) {
+    return bound instanceof Number && value instanceof Number;
   }
 
   /**

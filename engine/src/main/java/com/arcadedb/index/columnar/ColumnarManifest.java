@@ -84,6 +84,7 @@ public final class ColumnarManifest {
   private final long                  lastTransactionId;
   private final List<ConversionEntry> conversions;
   private final Set<String>           files;
+  private final boolean               exactNumberKeys;
 
   /**
    * @param ownerMapFile         the content owner map of this generation, null for none
@@ -101,6 +102,13 @@ public final class ColumnarManifest {
   public ColumnarManifest(final long generation, final int bucketFileId, final String bucketName, final int maxRecordsInPage,
       final ColumnDefinition[] columns, final List<SegmentEntry> segments, final List<DictionaryEntry> dictionaries, final String ownerMapFile,
       final String externalOwnerMapFile, final long lastTransactionId, final List<ConversionEntry> conversions) {
+    this(generation, bucketFileId, bucketName, maxRecordsInPage, columns, segments, dictionaries, ownerMapFile, externalOwnerMapFile,
+        lastTransactionId, conversions, true);
+  }
+
+  private ColumnarManifest(final long generation, final int bucketFileId, final String bucketName, final int maxRecordsInPage,
+      final ColumnDefinition[] columns, final List<SegmentEntry> segments, final List<DictionaryEntry> dictionaries, final String ownerMapFile,
+      final String externalOwnerMapFile, final long lastTransactionId, final List<ConversionEntry> conversions, final boolean exactNumberKeys) {
     this.generation = generation;
     this.bucketFileId = bucketFileId;
     this.bucketName = bucketName;
@@ -112,6 +120,7 @@ public final class ColumnarManifest {
     this.externalOwnerMapFile = externalOwnerMapFile;
     this.lastTransactionId = lastTransactionId;
     this.conversions = List.copyOf(conversions);
+    this.exactNumberKeys = exactNumberKeys;
 
     final Set<String> names = new HashSet<>();
     for (final SegmentEntry segment : this.segments) {
@@ -130,7 +139,7 @@ public final class ColumnarManifest {
 
   public ColumnarManifest withGeneration(final long next) {
     return new ColumnarManifest(next, bucketFileId, bucketName, maxRecordsInPage, columns, segments, dictionaries, ownerMapFile,
-        externalOwnerMapFile, lastTransactionId, conversions);
+        externalOwnerMapFile, lastTransactionId, conversions, exactNumberKeys);
   }
 
   public int formatVersion() {
@@ -189,6 +198,14 @@ public final class ColumnarManifest {
     return conversions;
   }
 
+  /**
+   * Whether the dictionaries key a floating point number past 2^53 as the integer it holds. False for a manifest a version before issue
+   * #16338 wrote, which keyed it as its shortest decimal, another integer.
+   */
+  boolean hasExactNumberKeys() {
+    return exactNumberKeys;
+  }
+
   /** Every file name this manifest references (segments, dead sets, dictionaries, owner maps), for {@code deleteUnreferenced}. */
   public Set<String> files() {
     return files;
@@ -228,6 +245,7 @@ public final class ColumnarManifest {
           .put("coerced", conversion.coerced()));
     // written even when empty: its absence is how a manifest of the earlier format reads
     json.put("conversions", conversionsJson);
+    json.put("exactNumberKeys", exactNumberKeys);
     return json;
   }
 
@@ -302,7 +320,7 @@ public final class ColumnarManifest {
       final ColumnarManifest manifest = new ColumnarManifest(integer(json, "generation", 0, 0, Long.MAX_VALUE),
           (int) integer(json, "bucketFileId", 0, 0, Integer.MAX_VALUE), json.getString("bucketName", null), maxRecordsInPage, columns, segments,
           dictionaries, ownerMapFile == null ? null : fileName(ownerMapFile), externalOwnerMapFile == null ? null : fileName(externalOwnerMapFile),
-          integer(json, "lastTransactionId", 0, Long.MIN_VALUE, Long.MAX_VALUE), conversions);
+          integer(json, "lastTransactionId", 0, Long.MIN_VALUE, Long.MAX_VALUE), conversions, json.getBoolean("exactNumberKeys", false));
 
       int named = dictionaries.size() + (ownerMapFile == null ? 0 : 1) + (externalOwnerMapFile == null ? 0 : 1);
       for (final SegmentEntry segment : segments)

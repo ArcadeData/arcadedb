@@ -59,15 +59,6 @@ class SchemaFilePermissionsTest {
     assertThat(permissions(path.resolve(LocalSchema.SCHEMA_PREV_FILE_NAME))).isEqualTo(normal);
   }
 
-  /** It can hold a setting that is a secret, so it is not widened. */
-  @Test
-  void databaseConfigurationFileStaysPrivate() throws IOException {
-    final Path path = createDatabase();
-
-    assertThat(permissions(path.resolve(LocalDatabase.CONFIGURATION_FILE_NAME))).isEqualTo(
-        PosixFilePermissions.fromString("rw-------"));
-  }
-
   @Test
   void aSchemaChangeKeepsThePermissionsOfTheSchemaFile() throws IOException {
     final Path path = createDatabase();
@@ -85,7 +76,7 @@ class SchemaFilePermissionsTest {
     }
   }
 
-  /** Another user cannot read the private configuration file: the read-only open must still work, on default settings. */
+  /** Another user cannot read a private configuration file (DatabaseConfigurationFilePermissionsTest): the read-only open must still work, on default settings. */
   @Test
   void readOnlyOpenWorksWithoutAccessToTheConfigurationFile() throws IOException {
     final Path path = createDatabase();

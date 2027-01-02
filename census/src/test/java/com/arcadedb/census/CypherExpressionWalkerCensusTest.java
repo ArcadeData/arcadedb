@@ -71,6 +71,11 @@ class CypherExpressionWalkerCensusTest {
       "the label filter of an expand target, built by the optimizer after the walk: it reads a vertex's type, nests nothing",//
       "com/arcadedb/query/sql/antlr/SQLASTBuilder", "wraps a SQL expression for the openCypher operators: no openCypher AST inside");
 
+  /** The named types a planner makes from a statement the walker is done with, each with who reads the names of what they nest instead. */
+  private static final Map<String, String> MADE_AFTER_THE_WALK = Map.of(//
+      "com/arcadedb/query/opencypher/traversal/QuantifiedPathConditions$Postponed",
+      "the conditions of a quantified group judged on the finished row: QuantifiedPathConditions.getNamesOfPostponed answers the names");
+
   @Test
   void everyExpressionTypeIsEitherWalkedOrDeclaredALeaf() throws Exception {
     final Map<String, byte[]> classes = CompiledClasses.ofEveryModule();
@@ -91,6 +96,8 @@ class CypherExpressionWalkerCensusTest {
         + "the walker would have to reach").isEqualTo(ANONYMOUS_EXPRESSIONS.keySet());
     assertThat(types).as("the census must reach the expression types of the openCypher AST").contains(AST + "FunctionCallExpression",
         AST + "LiteralExpression");
+    assertThat(types).as("MADE_AFTER_THE_WALK names a type that no longer exists: remove it").containsAll(MADE_AFTER_THE_WALK.keySet());
+    types.removeAll(MADE_AFTER_THE_WALK.keySet());
 
     final Set<String> walked = walkedTypes(classes);
     assertThat(walked).as("the census must read the cases of the walker").contains(AST + "PatternComprehensionExpression");

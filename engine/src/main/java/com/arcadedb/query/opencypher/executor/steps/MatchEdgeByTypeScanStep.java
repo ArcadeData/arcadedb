@@ -18,7 +18,9 @@
  */
 package com.arcadedb.query.opencypher.executor.steps;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -36,6 +38,7 @@ import com.arcadedb.query.opencypher.executor.operators.ParallelSafeExpressions;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -43,6 +46,7 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityHelper;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -94,6 +98,8 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
   private Runnable onParallelScan;
   /** The rows of the parallel scan a result set of this step is reading, null when none is open. */
   private ResultSet openParallelRows;
+  // The sequential scan in progress
+  private Iterator<Record> openRecords;
 
   /**
    * The single-hop pattern the scan binds: what the step-by-step plan and the cost-based plan's {@code EdgeTypeScan} both hand
@@ -199,6 +205,7 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
 
         while (buffer.size() < n) {
           guard.check();
+          QueryHeapBudget.checkMemoryPressure(guard);
           if (records == null || !records.hasNext()) {
             if (++typeIndex >= edgeTypes.size()) {
               finished = true;
@@ -206,6 +213,7 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
               return;
             }
             records = context.getDatabase().iterateType(edgeTypes.get(typeIndex), true);
+            openRecords = records;
             continue;
           }
 
@@ -249,6 +257,9 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
       openParallelRows = null;
       open.close();
     }
+    // A sequential scan stopped the same way gives its read-ahead back to the pool now, not when it is collected
+    ScanPressureReporter.release(openRecords);
+    openRecords = null;
     super.close();
   }
 
@@ -434,9 +445,9 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
     private boolean bindEndpoints(final ResultInternal row, final Edge edge, final boolean reversed, final CommandContext context) {
       // An endpoint of another type than the labels ask for is decided from its RID, before it is loaded: the walk from those
       // labels never reads it, so a user who may not read its type is not refused for it (and the load is saved)
-      final Schema schema = context.getDatabase().getSchema();
-      if (!canCarryLabels(schema, reversed ? edge.getIn() : edge.getOut(), sourceFilter)
-          || !canCarryLabels(schema, reversed ? edge.getOut() : edge.getIn(), targetFilter))
+      final Database database = context.getDatabase();
+      if (!canCarryLabels(database, reversed ? edge.getIn() : edge.getOut(), sourceFilter)
+          || !canCarryLabels(database, reversed ? edge.getOut() : edge.getIn(), targetFilter))
         return false;
       try {
         final Vertex source = reversed ? edge.getInVertex() : edge.getOutVertex();
@@ -454,9 +465,9 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
     }
 
     /** Whether the type of the bucket {@code vertex} is in can carry the labels of {@code filter}. */
-    private static boolean canCarryLabels(final Schema schema, final RID vertex, final EdgeIndexSeedPlanner.EndpointFilter filter) {
+    private static boolean canCarryLabels(final Database database, final RID vertex, final EdgeIndexSeedPlanner.EndpointFilter filter) {
       return filter.labels().isEmpty() || vertex == null
-          || Labels.matches(schema.getTypeByBucketId(vertex.getBucketId()), filter.labels(), filter.disjunction());
+          || Labels.matches(DatabaseLinks.typeOf(database, vertex, filter.labels()), filter.labels(), filter.disjunction());
     }
 
     private ResultInternal edgeOnlyRow(final Edge edge) {

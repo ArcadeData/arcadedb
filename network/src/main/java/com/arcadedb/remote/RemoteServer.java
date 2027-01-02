@@ -40,9 +40,10 @@ import com.arcadedb.serializer.json.JSONObject;
 public class RemoteServer extends RemoteHttpComponent {
   /**
    * Whether {@link #createApiToken} may ask a server reached over cleartext HTTP, on a host that is not
-   * loopback, to write a plaintext token back. Off by default: the token authenticates its holder and the
-   * server cannot reissue it, so the one request in this client that carries secret material back is the
-   * one request that checks how it would travel (issue #7372).
+   * loopback, to write a plaintext token back, and {@link #exportSecurity} and {@link #importSecurity} may carry the password
+   * hashes over such a connection. Off by default: the token authenticates its holder and the
+   * server cannot reissue it, so the requests in this client that carry such material are the ones that check
+   * how it would travel (issues #7372, #15716).
    * <p>
    * Volatile for the same reason {@code maxResultRows} is: this class is documented as not thread safe,
    * but a connection-wide knob an application may flip at any time has to be visible to the thread that
@@ -229,9 +230,9 @@ public class RemoteServer extends RemoteHttpComponent {
    * the clear - a {@code http://} URL to a host that is not loopback - which is the client-side half of
    * what {@code RemoteGrpcServer} refuses for the same reason (issue #7309). Use {@code https://},
    * connect to the server over loopback, or opt out explicitly with
-   * {@link #setAllowInsecureApiTokenTransport(boolean)}. The server applies a refusal of its own only
-   * when {@code arcadedb.server.apiTokenRequireSecureTransport} is on, so this guard is what protects a
-   * caller talking to a default-configured server.
+   * {@link #setAllowInsecureApiTokenTransport(boolean)}. The server applies a refusal of its own while
+   * {@code arcadedb.server.apiTokenRequireSecureTransport} is on - the default since 27.1.1 - so this
+   * guard is what protects a caller talking to an older server, or to one that set it to false.
    *
    * @param database    the database the token is scoped to, or {@code "*"}/null for every database
    * @param expiresAt   epoch millis at which the token stops working; 0 for a token that does not expire
@@ -265,6 +266,43 @@ public class RemoteServer extends RemoteHttpComponent {
       throw new IllegalArgumentException("Token hash is required");
 
     securityRequest("DELETE", "server/api-tokens?token=" + encodeQueryValue(tokenHash), null, "delete api token");
+  }
+
+  /**
+   * The users, groups and API tokens of the server as one document, through {@code GET /server/security/export} (root only, issue
+   * #15716). A database backup does not contain them. The document carries the password hashes, so it is a secret, and this call
+   * has the same guard against a cleartext connection as {@link #createApiToken}.
+   */
+  public JSONObject exportSecurity() {
+    return controlPlaneRequest("GET", "server/security/export", null, "export security", this::checkTransportCarriesSecurityDocument);
+  }
+
+  /**
+   * Installs a document {@link #exportSecurity()} returned, through {@code POST /server/security/import} (root only, issue
+   * #15716), with the guard of {@link #createApiToken} against a cleartext connection. A document that cannot be imported is
+   * refused with every reason, and changes nothing.
+   * <p>
+   * An import the server could not complete is answered 503, so it is sent again like any request during an election. When it
+   * still does not complete, the exception carries the server's message, which names what is in force. Running the same import
+   * again is safe.
+   * <p>
+   * A merge that the server's own groups cannot take, because their entry of a database of the document is not a JSON object,
+   * is answered 409 and is not sent again: nothing was changed, and the message names the databases to correct on the server.
+   *
+   * @param mode        {@code merge}: an imported entry wins over the one with the same name, the others stay. {@code replace}: only
+   *                    the imported entries stay, plus {@code root}
+   * @param includeRoot whether {@code root} is imported too, instead of being left as it is
+   *
+   * @return how many {@code users}, {@code groups} and {@code apiTokens} were imported
+   */
+  public JSONObject importSecurity(final JSONObject document, final String mode, final boolean includeRoot) {
+    if (document == null)
+      throw new IllegalArgumentException("Security document is required");
+    if (mode == null || mode.isBlank())
+      throw new IllegalArgumentException("Import mode is required");
+
+    return controlPlaneRequest("POST", "server/security/import?mode=" + encodeQueryValue(mode) + "&includeRoot=" + includeRoot,
+        document, "import security", this::checkTransportCarriesSecurityDocument, includeRoot).getJSONObject("result");
   }
 
   /**
@@ -322,11 +360,12 @@ public class RemoteServer extends RemoteHttpComponent {
   }
 
   /**
-   * Whether {@link #createApiToken} may ask for a token over a cleartext connection to a host that is
-   * not loopback. Off by default, and the only way past the client-side guard; it is the counterpart of
+   * Whether {@link #createApiToken}, {@link #exportSecurity} and {@link #importSecurity} may use a cleartext connection to a host
+   * that is not loopback. Off by default, and the only way past the client-side guard; it is the counterpart of
    * {@code RemoteGrpcServer}'s {@code allowInsecureCredentials}. Turning it on does not make the
    * transport safe - it states that something outside this process (an SSH tunnel, a VPN, a service
-   * mesh) already protects it.
+   * mesh) already protects it. For the security document the server applies the same rule itself, so there it only helps where the
+   * server sees a safe connection, such as one that a proxy it trusts vouches for.
    */
   public void setAllowInsecureApiTokenTransport(final boolean allowInsecureApiTokenTransport) {
     this.allowInsecureApiTokenTransport = allowInsecureApiTokenTransport;
@@ -343,6 +382,15 @@ public class RemoteServer extends RemoteHttpComponent {
    * reaches, and the host that receives it is the one that writes the token back.
    */
   void checkTransportCarriesSecrets(final String url) {
+    checkTransport(url, "request an API token", "the token");
+  }
+
+  /** The same guard for the security document, which carries the password hashes in either direction (issue #15716). */
+  private void checkTransportCarriesSecurityDocument(final String url) {
+    checkTransport(url, "transfer the security document", "the password hashes");
+  }
+
+  private void checkTransport(final String url, final String operation, final String secret) {
     if (allowInsecureApiTokenTransport)
       return;
 
@@ -351,8 +399,8 @@ public class RemoteServer extends RemoteHttpComponent {
       return;
 
     throw new SecurityException(
-        "Refusing to request an API token over a cleartext connection to non-loopback host '" + uri.getHost()
-            + "': the token would be readable on the wire. Use https://, connect over loopback, or opt in explicitly "
+        "Refusing to " + operation + " over a cleartext connection to non-loopback host '" + uri.getHost()
+            + "': " + secret + " would be readable on the wire. Use https://, connect over loopback, or opt in explicitly "
             + "with setAllowInsecureApiTokenTransport(true)");
   }
 

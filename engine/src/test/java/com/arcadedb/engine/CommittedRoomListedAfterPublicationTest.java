@@ -209,6 +209,49 @@ class CommittedRoomListedAfterPublicationTest extends BucketPageLayoutTestSuppor
     checkDatabase();
   }
 
+  /**
+   * Issue #15843: a merge that replays nothing on the page (its only record was created and deleted again) publishes no page, and the
+   * statistics keep the room the concurrent commit left: neither what was measured on the image the merge replaced, nor what the
+   * discarded insert claimed.
+   */
+  @Test
+  void aMergeThatChangesNothingKeepsTheRoomOfTheConcurrentCommit() {
+    // the ending of the replication layer accepts a measurement by the page version, the embedded one takes the last
+    for (final boolean replicated : new boolean[] { true, false }) {
+      database.begin();
+      final RID own = database.newDocument(TYPE).set("v", "x".repeat(200)).save().getIdentity();
+      assertThat(pageOf(own)).isZero();
+      own.asDocument().delete();
+      final int from = replicated ? 0 : DELETED / 2;
+      inAnotherThread(() -> database.transaction(() -> {
+        for (int i = from; i < from + DELETED / 2; i++)
+          rids.get(i).asDocument().delete();
+      }));
+      final int version = committedVersionOfFirstPage();
+
+      final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+      final TransactionContext.TransactionPhase1 phase1 = tx.commit1stPhase(true);
+      assertThat(phase1.modifiedPages).as("the merge left the page as it was").isEmpty();
+      if (replicated)
+        tx.concludeCommitWithoutPublishing();
+      else
+        tx.commit2ndPhase(phase1);
+
+      assertThat(committedVersionOfFirstPage()).isEqualTo(version);
+      assertThat(bucket.getFreeSpaceHintForPage(0)).as("replicated=%s", replicated).isEqualTo(committedRoomOfFirstPage());
+    }
+    checkDatabase();
+  }
+
+  private int committedVersionOfFirstPage() {
+    try {
+      return ((DatabaseInternal) database).getPageManager()
+          .getMostRecentVersionOfPage(new PageId(database, bucket.getFileId(), 0), bucket.getPageSize());
+    } catch (final Exception e) {
+      throw new AssertionError(e);
+    }
+  }
+
   private int pageOf(final RID rid) {
     return (int) (rid.getPosition() / bucket.getMaxRecordsInPage());
   }

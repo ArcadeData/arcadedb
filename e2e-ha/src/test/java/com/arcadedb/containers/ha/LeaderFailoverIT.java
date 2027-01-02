@@ -269,7 +269,6 @@ class LeaderFailoverIT extends ContainersTestTemplate {
         // rebuilt is asserted below through the snapshot_install rebuild counter, and every comparable sample met on the way was
         // checked against GROUP BY by awaitRebuildToIndex
         logger.info("The poll observed a scan or unavailable phase of the rebuild: {}", FacetDatabaseWrapper.sawNonIndexSource(sources));
-        logger.info("Facet schema served from the index on the new replica after {} ms", rejoined.awaitSchema(180));
       } finally {
         rebuilt.set(true);
       }
@@ -279,6 +278,8 @@ class LeaderFailoverIT extends ContainersTestTemplate {
       // through a survivor of a quorum that holds: the rejoin does not touch the write path
       logger.info("Mixed ops during the rejoin and rebuild: {}",
           FacetDatabaseWrapper.assertWrote(writerOutcome.get(), "writer running during the rebuild", true));
+      // only now that nobody writes: under writes the columnar index applies in batches and its lag seldom reads 0 (issue #16103)
+      logger.info("Facets at lag 0 on the new replica {} ms after the last write", rejoined.awaitSchema(180));
 
       Awaitility.await("a snapshot_install rebuild on the new replica")
           .atMost(60, TimeUnit.SECONDS)

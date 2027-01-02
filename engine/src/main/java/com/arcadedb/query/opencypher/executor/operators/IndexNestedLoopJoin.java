@@ -25,7 +25,6 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.FloatingKeyBound;
-import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.StaleIndexException;
@@ -34,8 +33,9 @@ import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
+import com.arcadedb.query.opencypher.executor.ReadFirstIndexCursor;
+import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.sql.executor.CommandContext;
-import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -45,7 +45,7 @@ import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
-import com.arcadedb.utility.RidHashSet;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -58,7 +58,9 @@ import java.util.NoSuchElementException;
  * Joins a node pattern onto the rows of the rest of the pattern by seeking an index for each row: {@code MATCH (a:T),
  * (b:T) WHERE b.y = a.x} with an index on {@code T.y} looks up, for every {@code a}, the {@code b} whose {@code y} is
  * {@code a.x}, instead of crossing every {@code a} with every {@code b} (issue #8584). Nothing is buffered: the memory
- * the join holds does not grow with either side.
+ * the join holds does not grow with either side, except for a statement that writes the key it seeks, see
+ * {@link #setStatementWritesKey}, and when several rows hold a value the index cannot be sought by, see
+ * {@link RereadLabelTable}.
  * <p>
  * The key columns cover a leading prefix of the index, each from a conjunct {@code b.p = expression}: an expression of
  * the left row, or a literal or a parameter. The rest of the WHERE is still evaluated above the join, and the
@@ -66,8 +68,8 @@ import java.util.NoSuchElementException;
  * accepts. An index converts a key to the type of its property, which the Cypher {@code =} does not: a key it could
  * convert into a value the comparison would not call equal only adds rows the WHERE drops, and a key whose equality
  * the conversion cannot follow - a number against a string property, which equals a string spelling a RID, a temporal,
- * a list - reads the whole label for that row, as a product would. A DOUBLE or a FLOAT against a DECIMAL property equals every
- * decimal that narrows to it, each under a key of its own: the keys around it are read, as a range of the ordered index (#15794).
+ * a list - reads the whole label for that row, as a product would, or the vertices of its key from the second such row on.
+ * A DOUBLE or a FLOAT against a DECIMAL property equals every decimal that narrows to it, each under a key of its own: the keys around it are read, as a range of the ordered index (#15794).
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -105,10 +107,10 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
 
   /**
    * Tells the join that the statement can write a key of the index it seeks (issue #10251, the Halloween problem): a key
-   * shorter than the index walks the entries sharing that prefix, and a write of a trailing key moves the entry ahead of
-   * the cursor, so each left row then serves each vertex once. That holds the vertices of one left row's prefix as RIDs,
-   * forgotten at the next row. The keys around a DOUBLE or FLOAT sought in a DECIMAL key are such a walk too, whole key or not
-   * (#15794). An exact whole key is answered at once and needs nothing.
+   * shorter than the index walks the entries sharing that prefix, and a write of a trailing key moves an entry ahead of
+   * the cursor, or behind it before it was reached, so the entries of each left row's prefix are read before the first is
+   * served ({@link ReadFirstIndexCursor}, issue #15815). The keys around a DOUBLE or FLOAT sought in a DECIMAL key are such
+   * a walk too, whole key or not (#15794). An exact whole key is answered at once and needs nothing.
    */
   public void setStatementWritesKey(final boolean statementWritesKey) {
     this.statementWritesKey = statementWritesKey;
@@ -141,8 +143,6 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
       private TypeIndex index;
       private boolean   inheritedIndex;
       private boolean   wholeKey;
-      // Whether the cursor of the current left row walks a range of the index, which a write of the statement can move entries along
-      private boolean   walksRange;
       private Type[]    keyTypes;
       // Per key: the indexed property's declaration, which reads a text written into it as its own type, and stores a boolean
       // written into a STRING as its text
@@ -151,16 +151,14 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
 
       private Result                         currentLeft;
       private IndexCursor                    cursor;
-      private Iterator<? extends Identifiable> scan;
-      // The vertices the range of the current left row served, when the statement writes a key of the index
-      private RidHashSet                     servedForLeftRow;
-      // ... charged to the heap budget all queries share (issue #9792), and given back at the next left row
-      private OperationHeapLimit             servedHeapLimit;
+      private Iterator<Identifiable>         scan;
       private Result                         pending;
       // The row handed on next, when the join decides its keys and so merged it to test them
       private Result                         pendingMerged;
       // The values the keys evaluated to on the current left row
-      private Object[]                       leftValues;
+      private final Object[]                 leftValues = new Object[keys.length];
+      // The label hashed by the keys, for the left rows the index cannot answer (#16132)
+      private RereadLabelTable               labelTable;
       // The last row the conjuncts on the node rejected, rebound to the next vertex instead of a new row (issue #10818)
       private ResultInternal                 rejectedRight;
 
@@ -269,13 +267,6 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
           if (cursor != null && inheritedIndex && !Labels.carriesLabel(schema, identifiable, label))
             continue;
 
-          // An entry the statement moved further along the range it walks: the vertex was served already (issue #10251)
-          if (cursor != null && servedForLeftRow != null && walksRange) {
-            if (!servedForLeftRow.add(identifiable.getIdentity()))
-              continue;
-            servedHeapLimit.charge(RidHashSet.BYTES_PER_ENTRY);
-          }
-
           final Vertex vertex;
           try {
             vertex = identifiable.asVertex();
@@ -298,13 +289,10 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
 
       private void openRight() {
         final Object[] key = new Object[keys.length];
-        if (keyComparisons != null && leftValues == null)
-          leftValues = new Object[keys.length];
         KeyUse use = KeyUse.SEEK;
         for (int i = 0; i < keys.length; i++) {
           key[i] = keys[i].evaluateLeft(currentLeft, context);
-          if (leftValues != null)
-            leftValues[i] = key[i];
+          leftValues[i] = key[i];
           key[i] = declaredKey(declared[i], key[i], context.getDatabase());
           final KeyUse keyUse = keyUse(key[i], keyTypes[i]);
           if (keyUse == KeyUse.NONE)
@@ -312,9 +300,9 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
             return;
           if (keyUse == KeyUse.SCAN)
             use = KeyUse.SCAN;
-          else if (key[i] instanceof Float f && keyTypes[i] != Type.DECIMAL)
-            // Cypher reads a float through its decimal form: the index would widen its bits instead. A DECIMAL key is sought around
-            // the float itself: the decimals that narrow to it spread wider than the ones that narrow to its double
+          else if (key[i] instanceof Float f && !FloatingKeyBound.canBeLoose(keyTypes[i]))
+            // Cypher reads a float through its decimal form: the index would widen its bits instead. A DECIMAL or a DOUBLE key is
+            // sought around the float itself: the keys that narrow to it spread wider than the ones that narrow to its double
             key[i] = Type.widenFloat(f);
         }
 
@@ -334,17 +322,23 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
               index = null;
           }
         }
-        @SuppressWarnings("unchecked")
-        final Iterator<? extends Identifiable> all = (Iterator<? extends Identifiable>) (Object) context.getDatabase()
-            .iterateType(label, true);
-        scan = all;
+        if (labelTable == null)
+          labelTable = new RereadLabelTable(context, variable, keys, this::readLabel);
+        scan = labelTable.candidates(leftValues);
+        if (scan == null)
+          scan = readLabel();
+      }
+
+      @SuppressWarnings("unchecked")
+      private Iterator<Identifiable> readLabel() {
+        return (Iterator<Identifiable>) (Object) context.getDatabase().iterateType(label, true);
       }
 
       // The index the planner chose, by name and properties: one dropped and created again with other properties since the plan
       // was made is not it
       private TypeIndex namedIndex() {
-        final Index named = schema.existsIndex(indexName) ? schema.getIndexByName(indexName) : null;
-        return named instanceof TypeIndex typeIndex && typeIndex.getPropertyNames().equals(indexProperties) ? typeIndex : null;
+        return SchemaIndexes.findByName(schema, indexName) instanceof TypeIndex typeIndex
+            && indexProperties.equals(SchemaIndexes.propertyNamesOf(typeIndex)) ? typeIndex : null;
       }
 
       // After the index went stale under the statement: whether an index of that name is ready again, a rebuilt one
@@ -361,27 +355,19 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
       // guarded readers: an index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no error otherwise
       // (issue #14062). Null when the index cannot answer the key and the label has to be read
       private IndexCursor seek(final Object[] key) {
-        // A DOUBLE or a FLOAT equals every decimal that narrows to it: the keys around it are read and the comparison keeps the equal
-        // ones (#15794). An index with no key order, one created again under the name of the one planned on, cannot read them
-        final boolean aroundDecimal = FloatingKeyBound.hasLossyDecimal(keyTypes, key);
-        if (aroundDecimal && !index.supportsOrderedIterations())
+        // A DOUBLE or a FLOAT equals every decimal that narrows to it, and a FLOAT every double (#15884): the keys around it are read and
+        // the comparison keeps the equal ones (#15794). An index with no key order, one created again under the name of the one planned on,
+        // cannot read them
+        final boolean aroundKey = FloatingKeyBound.hasLooseSlot(keyTypes, key);
+        if (aroundKey && !index.supportsOrderedIterations())
           return null;
-        walksRange = aroundDecimal || !wholeKey;
-        if (!walksRange)
+        if (wholeKey && !aroundKey)
           return ConsistentKeyLookup.getForQuery(context.getDatabase(), index, key);
-        if (statementWritesKey)
-          // Each left row walks its range afresh, so what it has served is forgotten with the row before
-          if (servedForLeftRow == null) {
-            servedForLeftRow = new RidHashSet();
-            servedHeapLimit = OperationHeapLimit.of(context, "record addresses", "IndexNestedLoopJoin");
-          } else {
-            servedForLeftRow.clear();
-            servedHeapLimit.release();
-          }
-        return aroundDecimal ?
-            index.rangeForQuery(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
-                FloatingKeyBound.widenedDecimals(keyTypes, key, true), true) :
+        final IndexCursor range = aroundKey ?
+            index.rangeForQuery(true, FloatingKeyBound.widenedKey(keyTypes, key, false), true,
+                FloatingKeyBound.widenedKey(keyTypes, key, true), true) :
             index.rangeForQuery(true, key, true, key, true);
+        return statementWritesKey ? ReadFirstIndexCursor.of(context, "IndexNestedLoopJoin", range) : range;
       }
 
       private void closeRight() {
@@ -390,6 +376,8 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
           cursor.close();
           cursor = null;
         }
+        // A LIMIT CAN STOP THE JOIN IN THE MIDDLE OF THE SCAN
+        ScanPressureReporter.release(scan);
         scan = null;
       }
 
@@ -398,11 +386,8 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
         currentLeft = null;
         rejectedRight = null;
         closeRight();
-        servedForLeftRow = null;
-        if (servedHeapLimit != null) {
-          servedHeapLimit.release();
-          servedHeapLimit = null;
-        }
+        if (labelTable != null)
+          labelTable.close();
         if (leftResults != null) {
           leftResults.close();
           leftResults = null;

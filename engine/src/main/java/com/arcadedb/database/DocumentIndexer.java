@@ -27,6 +27,7 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.IndexKeyEquality;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
@@ -575,7 +576,7 @@ public class DocumentIndexer {
   }
 
   /**
-   * The tuples as the index stores them: converted to its key types and folded where it folds ({@link IndexInternal#convertLookupKeys}),
+   * The tuples as the index stores them: converted to its key types and folded where it folds ({@link IndexInternal#convertWrittenKeys}),
    * with a DECIMAL in one scale ({@link BinaryComparator#canonicalizeForByteEquality(Object[])}), so two tuples the index reads as one
    * key compare equal. A tuple the index cannot convert is kept as it is: its put is refused as before.
    */
@@ -586,7 +587,7 @@ public class DocumentIndexer {
     for (final Object[] tuple : tuples) {
       Object[] key;
       try {
-        key = BinaryComparator.canonicalizeForByteEquality(internal.convertLookupKeys(tuple));
+        key = BinaryComparator.canonicalizeForByteEquality(internal.convertWrittenKeys(tuple));
       } catch (final IllegalArgumentException e) {
         key = tuple;
       }
@@ -642,6 +643,21 @@ public class DocumentIndexer {
    */
   private static boolean sameKeyValue(final Object a, final Object b) {
     return IndexKeyEquality.sameValue(a, b);
+  }
+
+  /**
+   * The state of {@code record} its index entries were written from, when it is not the one the record answers: the last state the
+   * transaction indexed for a record it updated, the stored image for one modified and not saved yet or one an after-read listener
+   * rewrote (#12579). Null when the record answers what the indexes hold, or when nothing tells.
+   */
+  public Document getIndexedStateIfDifferent(final Document record) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    final Document snapshot = tx != null && record.getIdentity() != null ? tx.getLastIndexedSnapshot(record.getIdentity()) : null;
+    if (snapshot != null)
+      return snapshot;
+    if (!(record instanceof final BaseRecord base) || base.getStoredBuffer() == null)
+      return null;
+    return record instanceof MutableDocument || base.isContentRewrittenByListener() ? database.getOriginalDocument(record) : null;
   }
 
   /**
@@ -800,6 +816,30 @@ public class DocumentIndexer {
             "Cannot modify the partition key " + partitionProperties + " of a record of type '" + modifiedRecord.getTypeName()
                 + "': its bucket selection is partitioned on it, so the record cannot move to another bucket. Delete it and insert it again");
     }
+  }
+
+  /** A copy of {@code document} that answers every value an index keys without reading a bucket, the endpoints of an edge included. */
+  static Document withValuesLoaded(final Document document) {
+    final Map<String, Object> values = new LinkedHashMap<>(document.propertiesAsMap());
+    if (document instanceof Edge edge) {
+      values.put("@out", edge.getOut());
+      values.put("@in", edge.getIn());
+    }
+    return new DetachedDocument(document, values);
+  }
+
+  /** Whether one of {@code indexes} reads its key from one of the root properties {@code names}. */
+  static boolean isAnyIndexed(final List<IndexInternal> indexes, final Set<String> names) {
+    if (names.isEmpty())
+      return false;
+    for (final IndexInternal index : indexes)
+      for (final String key : index.getPropertyNames())
+        for (final String name : names)
+          // THE PROPERTY ITSELF, A NESTED PATH IN IT ("a.b"), OR ONE WITH A MODIFIER ("a by item")
+          if (key.startsWith(name) && (key.length() == name.length() || key.charAt(name.length()) == '.'
+              || key.charAt(name.length()) == ' '))
+            return true;
+    return false;
   }
 
   /**
@@ -1051,10 +1091,11 @@ public class DocumentIndexer {
       updateDocumentInTransaction(tx, document, indexes);
   }
 
-  public void deleteDocument(final Document record) {
+  /** @return whether the removal of an entry, or of a document from the corpus counters of a full-text index, is in the transaction */
+  public boolean deleteDocument(final Document record) {
     if (record.getIdentity() == null)
       // RECORD IS NOT PERSISTENT
-      return;
+      return false;
 
     final int bucketId = record.getIdentity().getBucketId();
 
@@ -1062,9 +1103,10 @@ public class DocumentIndexer {
     if (type == null)
       // A BUCKET NO TYPE OWNS ANY MORE: THE INDEXES OF THE TYPE IT LEFT DROPPED THEIR SUB-INDEX OF IT, SO THERE IS NOTHING TO REMOVE
       // (ISSUE #11335)
-      return;
+      return false;
 
     final List<IndexInternal> metadata = type.getPolymorphicBucketIndexMaintainedInTransaction(bucketId);
+    final long changesBefore = indexChanges();
     if (metadata != null && !metadata.isEmpty()) {
       final List<IndexInternal> allIndexes = new ArrayList(metadata);
       for (final IndexInternal index : metadata) {
@@ -1073,33 +1115,51 @@ public class DocumentIndexer {
           allIndexes.add(assIndex);
       }
 
-      for (final IndexInternal index : allIndexes) {
-        final List<String> keyNames = index.getPropertyNames();
+      try {
+        for (final IndexInternal index : allIndexes) {
+          final List<String> keyNames = index.getPropertyNames();
 
-        // Detect a collection modifier ("by item" for LIST, "by key"/"by value" for MAP) on each property.
-        final String[] propertyNamesArray = new String[keyNames.size()];
-        final KeyExpansion[] expansions = detectExpansions(keyNames, propertyNamesArray);
-        final boolean expanded = hasExpansion(expansions);
+          // Detect a collection modifier ("by item" for LIST, "by key"/"by value" for MAP) on each property.
+          final String[] propertyNamesArray = new String[keyNames.size()];
+          final KeyExpansion[] expansions = detectExpansions(keyNames, propertyNamesArray);
+          final boolean expanded = hasExpansion(expansions);
 
-        if (isFullText(index) && expanded)
-          // Remove the per-field element unions of a full-text index over expanded properties (issues #5181, #10209), the one
-          // key the record was put with
-          index.remove(buildFullTextExpandedKey(record, propertyNamesArray, expansions), record.getIdentity());
-        else if (!expanded) {
-          // Standard deletion
-          final Object[] keyValues = new Object[keyNames.size()];
-          for (int i = 0; i < keyNames.size(); ++i)
-            keyValues[i] = indexKeyValue(record, propertyNamesArray[i]);
-          index.remove(keyValues, record.getIdentity());
-        } else
-          // Delete every entry of an index over BY ITEM / BY KEY / BY VALUE properties: the keys the insert put
-          forEachExpandedKey(record, propertyNamesArray, expansions, keyValues -> index.remove(keyValues, record.getIdentity()));
+          if (isFullText(index) && expanded)
+            // Remove the per-field element unions of a full-text index over expanded properties (issues #5181, #10209), the one
+            // key the record was put with
+            index.remove(buildFullTextExpandedKey(record, propertyNamesArray, expansions), record.getIdentity());
+          else if (!expanded) {
+            // Standard deletion
+            final Object[] keyValues = new Object[keyNames.size()];
+            for (int i = 0; i < keyNames.size(); ++i)
+              keyValues[i] = indexKeyValue(record, propertyNamesArray[i]);
+            index.remove(keyValues, record.getIdentity());
+          } else
+            // Delete every entry of an index over BY ITEM / BY KEY / BY VALUE properties: the keys the insert put
+            forEachExpandedKey(record, propertyNamesArray, expansions, keyValues -> index.remove(keyValues, record.getIdentity()));
+        }
+      } catch (final RuntimeException | Error e) {
+        // the entries removed before the failure are gone: a part of the delete is in the transaction
+        if (indexChanges() != changesBefore)
+          database.getTransaction().countCompletedRecordWrite();
+        throw e;
       }
 
       // Reset dirty flag AFTER properties have been read for index deletion
       if (record instanceof RecordInternal internal)
         internal.unsetDirty();
     }
+    return indexChanges() != changesBefore;
+  }
+
+  /**
+   * Only grows. The corpus counters count too: a BM25 index over an empty BY ITEM list has no posting to remove, yet the removal of the
+   * document is counted, and the commit would apply it.
+   */
+  private long indexChanges() {
+    final TransactionContext tx = database.getTransaction();
+    final FullTextCorpusDeltas deltas = FullTextCorpusDeltas.peek(tx);
+    return tx.getIndexChanges().getQueuedOperations() + (deltas != null ? deltas.getRecorded() : 0L);
   }
 
   /**

@@ -287,8 +287,8 @@ class VectorExhaustiveSearchTest extends TestHelper {
     delta.add(new LSMVectorIndex.DeltaVectorEntry(102, rid, VTS.createFloatVector(new float[DIMENSIONS])));
     delta.add(new LSMVectorIndex.DeltaVectorEntry(TransactionVectorOverlay.PENDING_VECTOR_ID, rid, VTS.createFloatVector(new float[DIMENSIONS])));
 
-    assertThat(index.countDeltaOnlyRows(delta, ordinalMap, null)).isEqualTo(3);
-    assertThat(index.countDeltaOnlyRows(List.of(), ordinalMap, null)).isZero();
+    assertThat(index.search().countDeltaOnlyRows(delta, ordinalMap, null)).isEqualTo(3);
+    assertThat(index.search().countDeltaOnlyRows(List.of(), ordinalMap, null)).isZero();
   }
 
   // Regression: #13128

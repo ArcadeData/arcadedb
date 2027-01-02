@@ -216,16 +216,19 @@ public final class InPlaceIndexRebuild {
       LogManager.instance().log(InPlaceIndexRebuild.class, Level.INFO, "Rebuilt index '%s': %d of %d bucket indexes (%,d entries so far)",
           typeIndex.getName(), i + 1, toRebuild, indexed.get());
     }
+    if (filledMissing)
+      // the files these bucket indexes replace, when it is a lost first page that left them out (issue #16253)
+      database.getSchema().getEmbedded().unavailableIndexReplaced(typeIndex);
     if (toRebuild > 0)
       strategy.afterTypeIndexRebuilt(database, typeIndex, filledMissing);
-    if (typeIndex.isUnique() && onBuckets.length > 1 && toRebuild > 0)
+    if (typeIndex.isUnique() && toRebuild > 0 && (onBuckets.length > 1 || typeIndex.mayHoldEqualNumbersApart()))
       verifyUniqueAcrossBuckets(database, typeIndex, maxAttempts);
   }
 
   /**
    * What a rebuild of bucket indexes one by one (not through their type index) leaves to do for the type index they belong to,
    * once all of them are rebuilt: the work of the kind that is type-wide (the corpus statistics of a full-text index) and, for a
-   * UNIQUE index of more than one bucket, the check for a key two buckets share. {@code REBUILD INDEX *} and
+   * UNIQUE index of more than one bucket, or that can hold equal numbers under two keys, the check for the keys that are one. {@code REBUILD INDEX *} and
    * {@code CHECK DATABASE FIX} call it once per type index.
    */
   public static void completeBucketRebuilds(final DatabaseInternal database, final TypeIndex typeIndex, final int maxAttempts) {
@@ -238,7 +241,7 @@ public final class InPlaceIndexRebuild {
     try (final CommittedReadScope outsideCallerTransaction = CommittedReadScope.open(database)) {
       strategy.afterTypeIndexRebuilt(database, typeIndex, false);
     }
-    if (typeIndex.isUnique() && onBuckets.length > 1)
+    if (typeIndex.isUnique() && (onBuckets.length > 1 || typeIndex.mayHoldEqualNumbersApart()))
       verifyUniqueAcrossBuckets(database, typeIndex, maxAttempts);
   }
 
@@ -324,7 +327,7 @@ public final class InPlaceIndexRebuild {
           }, false, maxAttempts, null, null);
         }
         return null;
-      });
+      }, () -> SchemaDocumentSize.ofIndex(typeIndex.getMetadata(), missing.size()));
     } finally {
       type.endIndexConstruction(propertyNames, family);
     }

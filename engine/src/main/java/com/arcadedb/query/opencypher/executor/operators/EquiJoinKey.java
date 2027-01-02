@@ -134,6 +134,19 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
     return unhashable ? UNHASHABLE : Arrays.asList(values);
   }
 
+  /**
+   * Whether a value of the right side may equal a value of the left one, whose canonical value is {@code leftKey}: false only when it
+   * does not. Two integers are told apart by their value, which spares the key of every other one, unless a FLOAT declaration reads
+   * them: two of them can then round to the same float.
+   */
+  boolean mayEqual(final Object left, final Object leftKey, final Object right) {
+    if (floatReading == FloatReading.NONE && (right instanceof Integer || right instanceof Long)
+        && (left instanceof Integer || left instanceof Long))
+      return ((Number) left).longValue() == ((Number) right).longValue();
+    final Object rightKey = canonicalValue(right, floatReading);
+    return rightKey == UNHASHABLE || rightKey != NO_MATCH && rightKey.equals(leftKey);
+  }
+
   /** {@link #canonicalKey} of values the keys of one side already evaluated to, in key order. */
   public static Object canonicalKeyOf(final EquiJoinKey[] keys, final Object[] values) {
     if (values.length == 1)
@@ -240,13 +253,19 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
     return integerKey(number.doubleValue(), number.floatValue(), reading == FloatReading.DECLARED);
   }
 
-  /** The key of an integer of value {@code d} that narrows to {@code f}: exact, or the decimal form of {@code f} under DECLARED. */
+  /**
+   * The key of an integer of value {@code d} that narrows to {@code f}: exact, or the decimal form of {@code f} under DECLARED, where
+   * an integer next to the midpoint of two floats, which its double falls on, and one past the range of a float are
+   * {@link #UNHASHABLE}.
+   */
   private static Object integerKey(final double d, final float f, final boolean declared) {
     if (d == 0.0)
       return 0.0;
     if (!declared || Math.abs(d) <= EXACT_FLOAT_INTEGER)
       return d;
-    return floatKey(f);
+    // Past 2^53 the integer can narrow to another float than the double it equals does, which rounds twice. Past the range of a float
+    // it equals its double, and its text the infinity a FLOAT declaration reads it as (#16132)
+    return f == (float) d && !Float.isInfinite(f) ? floatKey(f) : UNHASHABLE;
   }
 
   /**
@@ -346,8 +365,13 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
     return integerKey(d, f, reading == FloatReading.DECLARED);
   }
 
-  /** The key of the text of a double that is no integer's text: its double's key, or {@link #UNHASHABLE} on a float midpoint. */
+  /**
+   * The key of the text of a double that is no integer's text: its double's key, or {@link #UNHASHABLE} on a float midpoint, and under
+   * {@link FloatReading#DECLARED} past the range of a float, where a FLOAT declaration reads an infinity and a DOUBLE one the double.
+   */
   private static Object doubleTextKey(final double d, final FloatReading reading) {
+    if (reading == FloatReading.DECLARED && Float.isInfinite((float) d) && !Double.isInfinite(d))
+      return UNHASHABLE;
     // Float.parseFloat of the text can round the other way than the narrowing of its double
     return isFloatMidpoint(d) ? UNHASHABLE : doubleKey(d, reading == FloatReading.DECLARED);
   }

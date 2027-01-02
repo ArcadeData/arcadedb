@@ -99,7 +99,7 @@ function globalPrompt(title, bodyHtml, confirmText, callback) {
   function onConfirm() {
     confirmed = true;
     // Capture input values before hiding the modal
-    var inputs = body.querySelectorAll('input, textarea');
+    var inputs = body.querySelectorAll('input, textarea, select');
     for (var i = 0; i < inputs.length; i++)
       if (inputs[i].id) inputValues[inputs[i].id] = inputs[i].value;
     modal.hide();
@@ -190,6 +190,23 @@ function encodeDatabaseName(database) {
  */
 function quoteSqlName(name) {
   return "`" + String(name).replace(/[\\`]/g, "\\$&") + "`";
+}
+
+/**
+ * The value `object` holds under `key` as an own property, or undefined. Used for maps keyed by a type or property name, which is
+ * free-form: on a plain object `map["constructor"]` or `map["toString"]` answers a function that is not an entry.
+ */
+function ownProperty(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined;
+}
+
+/**
+ * Wraps a value in single quotes so it can be embedded in a SQL command as a string literal. A backslash is the escape
+ * character inside the literal, so both the backslash and the quote are escaped with one (`\d+` becomes `'\\d+'`, `it's`
+ * becomes `'it\'s'`); a quote doubled the way ANSI SQL does it is not read as an escaped quote by this parser.
+ */
+function quoteSqlString(value) {
+  return "'" + String(value).replace(/[\\']/g, "\\$&") + "'";
 }
 
 /**
@@ -492,3 +509,16 @@ function studioParseJson(text) {
 }
 
 if (typeof $ !== "undefined" && $.ajaxSetup) $.ajaxSetup({ converters: { "text json": studioParseJson } });
+
+// Studio reads the RIDs of linked databases, #<link>:<bucket>:<position>: the server refuses an answer that holds one to a client that
+// does not say so (issue #15819). Never sent to another site, where a header of ours would only cost a CORS preflight.
+function declareLinkedRids(options, originalOptions, jqXHR) {
+  if (!options.crossDomain) jqXHR.setRequestHeader("X-ArcadeDB-Linked-RIDs", "true");
+}
+
+if (typeof $ !== "undefined" && $.ajaxPrefilter) $.ajaxPrefilter(declareLinkedRids);
+
+// Whether a RID, or the element id of a lightweight edge, is of a record of a linked database. Such a record is read-only from here.
+function isLinkedRid(rid) {
+  return /^#\d+:\d+:-?\d+/.test(String(rid));
+}

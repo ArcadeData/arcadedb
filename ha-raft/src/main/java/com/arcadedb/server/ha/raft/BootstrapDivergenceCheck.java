@@ -302,6 +302,17 @@ final class BootstrapDivergenceCheck {
       if (local == null)
         continue; // not a LocalDatabase: nothing to fingerprint, leave the mark alone
 
+      if (!local.settled() || !leaderState.settled()) {
+        // Issue #15924: one of the two fingerprints was computed over files that may miss a committed page, so equal
+        // ones do not prove the copies match and different ones do not prove they diverged. Neither verdict is given:
+        // the mark stays and the next check asks again.
+        LogManager.instance().log(sm, Level.INFO,
+            "Bootstrap divergence of '%s' could not be verified: the %s copy still misses at least one committed page on "
+                + "disk (a page write failed, or the page flush did not drain). The divergence stays reported and the "
+                + "check is retried in the next window", dbName, local.settled() ? "leader's" : "local");
+        continue;
+      }
+
       if (leaderState.fingerprint() != null && leaderState.fingerprint().equals(local.fingerprint())) {
         sm.baselines.clearBootstrapUnreconciled(dbName);
         LogManager.instance().log(sm, Level.INFO,

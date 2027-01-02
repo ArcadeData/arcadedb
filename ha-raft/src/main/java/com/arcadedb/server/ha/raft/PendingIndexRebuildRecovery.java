@@ -52,6 +52,11 @@ import java.util.logging.Level;
  * that the database is open and not being replaced with a peer's copy: a run that lost any of them builds no more, and the next
  * leader, or the next open, takes over. A definition a truncate running on this node claimed is left to that truncate.
  * <p>
+ * Never on a node that is shutting down (issue #15797): it hands its leadership off, and an index built meanwhile is a schema change
+ * applied here whose entry the cluster refuses, which quarantines the database and costs a full resync. The definitions stay for the
+ * next leader. An index already being built when the shutdown is requested is waited for, for a short while, before the hand-off
+ * ({@link #awaitRunningBuild}), and never interrupted for it: an interrupt in the middle of its commit leaves the same unpublished change.
+ * <p>
  * Where: one daemon thread of its own, created when there is work and ended after {@link #IDLE_SECONDS} without. Not the state
  * machine's {@code lifecycleExecutor}: a build is as long as the type is large, and the snapshot downloads queued there would wait
  * for it. Not a {@code DedicatedThreadPool} either, whose caller-runs saturation would run a build on the Ratis callback thread or on
@@ -76,6 +81,9 @@ final class PendingIndexRebuildRecovery {
   private final AtomicLong  coalesced = new AtomicLong();
   private final AtomicLong  runs      = new AtomicLong();
   private volatile Thread   worker;
+
+  /** Open while a run is creating indexes, null otherwise: what the shutdown hand-off waits for. */
+  private volatile CountDownLatch building;
 
   /**
    * A stand-in for a peer of the previous release, which keeps the definitions and passes them on but does not act on them: set by
@@ -122,6 +130,8 @@ final class PendingIndexRebuildRecovery {
         if (server == null)
           return;
         for (final String dbName : MaterializedViewRecovery.openDatabaseNames(server)) {
+          if (sm.isNodeShuttingDown())
+            return;
           if (ArcadeDBServer.isReservedDatabaseName(dbName))
             continue;
           try {
@@ -170,6 +180,28 @@ final class PendingIndexRebuildRecovery {
   /** A dropped database: a database created later under the same name is not taken for one whose run is still queued. */
   void forget(final String dbName) {
     queued.remove(dbName);
+  }
+
+  /**
+   * Waits for the indexes being created now, at most {@code timeoutMs} (issue #15797). Called once the shutdown is requested, so no
+   * other index is started: a run that has not read the request yet has opened {@link #building} already, and is waited for here.
+   *
+   * @return false when a build is still running, or the caller was interrupted
+   */
+  boolean awaitRunningBuild(final long timeoutMs) {
+    final CountDownLatch running = building;
+    if (running == null)
+      return true;
+    try {
+      if (running.await(timeoutMs, TimeUnit.MILLISECONDS))
+        return true;
+      LogManager.instance().log(sm, Level.WARNING,
+          "An index a truncate dropped is still being created again after %d ms: the leadership is handed off without waiting for it. "
+              + "If its creation cannot be published any more, the database is resynced from the new leader", timeoutMs);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    return false;
   }
 
   /** Interrupts the run in progress and drops the queued ones; {@link #awaitTermination} waits for the run. */
@@ -247,10 +279,15 @@ final class PendingIndexRebuildRecovery {
 
     final String path = local.getDatabasePath();
     final boolean contextInstalledHere = DatabaseContext.INSTANCE.getContextIfExists(path) == null;
+    final CountDownLatch ended = new CountDownLatch(1);
+    // Before the shutdown is asked about in the predicate, so a shutdown requested in between finds the build to wait for
+    building = ended;
     try {
-      schema.rebuildPendingIndexesAsLeader(definition -> !Thread.currentThread().isInterrupted() && local.isOpen()
-          && !sm.replacement.databasesBeingReplaced.containsKey(dbName) && served.getLeadershipTerm() == term);
+      schema.rebuildPendingIndexesAsLeader(definition -> !Thread.currentThread().isInterrupted() && !sm.isNodeShuttingDown()
+          && local.isOpen() && !sm.replacement.databasesBeingReplaced.containsKey(dbName) && served.getLeadershipTerm() == term);
     } finally {
+      building = null;
+      ended.countDown();
       if (contextInstalledHere)
         DatabaseContext.INSTANCE.removeContext(path);
     }
@@ -258,20 +295,21 @@ final class PendingIndexRebuildRecovery {
 
   /**
    * Waits for this node to be the READY leader, one quorum timeout after the other, as long as it leads in {@code term} (issue
-   * #14339). False when it no longer does, and the run of the next leadership takes over, or when the wait is interrupted (the state
-   * machine closes) while it still leads: then nothing would run it again, and a WARNING says what to run.
+   * #14339). False when it no longer does, and the run of the next leadership takes over, or when the node is shutting down or the
+   * wait is interrupted (the state machine closes) while it still leads: then nothing would run it again, and a WARNING says what to
+   * run.
    */
   private boolean awaitReadyWhileLeading(final RaftHAServer raftHA, final long term, final String what) {
     if (term < 0)
       return false;
     while (true) {
-      if (readinessWait.test(raftHA))
+      if (!sm.isNodeShuttingDown() && readinessWait.test(raftHA) && !sm.isNodeShuttingDown())
         return true;
-      if (Thread.currentThread().isInterrupted() || executor.isShutdown()) {
+      if (Thread.currentThread().isInterrupted() || executor.isShutdown() || sm.isNodeShuttingDown()) {
         if (leadingTerm(raftHA) == term)
           LogManager.instance().log(sm, Level.WARNING,
-              "The indexes a truncate dropped in %s are not created again: this leader stopped waiting to be ready (its state machine "
-                  + "closes). The next leader creates them, REBUILD INDEX creates one now", null, what);
+              "The indexes a truncate dropped in %s are not created again: this leader stopped waiting to be ready (it is "
+                  + "shutting down, or its state machine closes). The next leader creates them, REBUILD INDEX creates one now", null, what);
         return false;
       }
       if (leadingTerm(raftHA) != term)
@@ -281,10 +319,14 @@ final class PendingIndexRebuildRecovery {
     }
   }
 
-  /** Waits for this node to be the READY leader, for one quorum timeout ({@link #readyWaitMillis}). False when it is not ready by then. */
+  /**
+   * Waits for this node to be the READY leader, for one quorum timeout ({@link #readyWaitMillis}). False when it is not ready by then,
+   * or as soon as its shutdown is requested.
+   */
   static boolean awaitLeaderReady(final RaftHAServer raftHA) {
     try {
-      return raftHA.awaitApplied(raftHA::isLeaderReady, readyWaitMillis(raftHA.getQuorumTimeout()));
+      return raftHA.awaitApplied(() -> raftHA.isShutdownRequested() || raftHA.isLeaderReady(),
+          readyWaitMillis(raftHA.getQuorumTimeout())) && !raftHA.isShutdownRequested();
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
       return false;

@@ -693,12 +693,42 @@ public class FileUtils {
     return atomicWriteFile(file, content.getBytes(StandardCharsets.UTF_8), true, true, Access.SHARED, null);
   }
 
+  /**
+   * Gives {@code file} the permissions any new file gets ({@code rw-rw-rw-} less the umask), whatever they were, by
+   * atomically replacing it with a copy of the same bytes. For a file created with {@link #createOwnerOnlyFile} whose content
+   * turned out to hold no secret.
+   */
+  public static void atomicShareFile(final File file) throws IOException {
+    atomicWriteFile(file, Files.readAllBytes(file.toPath()), true, true, Access.NEW_FILE, null);
+  }
+
+  /**
+   * Creates an empty file that, on a POSIX file system, only its owner can open from the moment it exists. Narrowing a file
+   * after creating it is not the same: whoever opened it before keeps reading what is written later.
+   *
+   * @return {@code false} when the file already exists, which is left as it is
+   */
+  public static boolean createOwnerOnlyFile(final File file) throws IOException {
+    final Path path = file.toPath();
+    try {
+      if (path.getFileSystem().supportedFileAttributeViews().contains("posix"))
+        Files.createFile(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+      else
+        Files.createFile(path);
+      return true;
+    } catch (final FileAlreadyExistsException e) {
+      return false;
+    }
+  }
+
   /** Who can read a file {@link #atomicWriteFile} publishes. */
   private enum Access {
     /** The owner only. */
     PRIVATE,
     /** The permissions of the replaced file, or those of any new file. */
     SHARED,
+    /** The permissions of any new file, whatever those of the replaced one. */
+    NEW_FILE,
     /** The permissions of the file being copied. */
     AS_SOURCE
   }
@@ -713,7 +743,7 @@ public class FileUtils {
     createDirectoriesDurably(dir);
 
     final Set<PosixFilePermission> permissions = switch (access) {
-      case PRIVATE -> null;
+      case PRIVATE, NEW_FILE -> null;
       case SHARED -> posixPermissionsOf(target);
       case AS_SOURCE -> posixPermissionsOf(source);
     };
@@ -722,7 +752,8 @@ public class FileUtils {
     final String prefix = file.getName() + ".";
     // Without explicit attributes the temporary file is owner-only, and the rename keeps that mode. Asking for
     // rw-rw-rw- at creation is what lets the kernel apply the umask, which Java cannot read
-    final Path tmp = access == Access.SHARED && permissions == null && dir.getFileSystem().supportedFileAttributeViews().contains("posix") ?
+    final boolean asAnyNewFile = access == Access.NEW_FILE || access == Access.SHARED && permissions == null;
+    final Path tmp = asAnyNewFile && dir.getFileSystem().supportedFileAttributeViews().contains("posix") ?
         Files.createTempFile(dir, prefix, TEMP_FILE_SUFFIX, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-rw-rw-"))) :
         Files.createTempFile(dir, prefix, TEMP_FILE_SUFFIX);
     try {
@@ -1333,5 +1364,14 @@ public class FileUtils {
     }
 
     return new File(".");
+  }
+
+  /** Whether the two paths lead to the same file or directory, also when one is relative or goes through a link. */
+  public static boolean isSameFile(final File one, final File other) {
+    try {
+      return Files.isSameFile(one.toPath(), other.toPath());
+    } catch (final IOException e) {
+      return one.getAbsoluteFile().equals(other.getAbsoluteFile());
+    }
   }
 }

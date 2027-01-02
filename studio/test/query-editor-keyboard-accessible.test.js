@@ -41,6 +41,7 @@ const STATIC_DIR = path.join(__dirname, "..", "src", "main", "resources", "stati
 const querySrc = fs.readFileSync(path.join(STATIC_DIR, "js", "studio-query.js"), "utf8");
 const queryHtml = fs.readFileSync(path.join(STATIC_DIR, "query.html"), "utf8");
 const css = fs.readFileSync(path.join(STATIC_DIR, "css", "studio.css"), "utf8");
+const tokensCss = fs.readFileSync(path.join(STATIC_DIR, "css", "arcadedb-tokens.css"), "utf8");
 
 function extractFn(source, name) {
   const start = source.indexOf("function " + name + "(");
@@ -244,19 +245,31 @@ function contrast(a, b) {
   return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
 }
 
-function token(scope, name) {
-  const start = css.indexOf(scope + " {");
-  assert.ok(start >= 0, "studio.css defines " + scope);
-  const block = css.substring(start, css.indexOf("}", start));
-  const m = new RegExp(name + ":\\s*(#[0-9a-fA-F]{6})").exec(block);
-  assert.ok(m, scope + " defines " + name + " as a 6-digit colour");
-  return m[1];
+// The value the block of a scope gives to a custom property, or null.
+function declared(source, scope, name) {
+  const start = source.indexOf(scope + " {");
+  assert.ok(start >= 0, "the stylesheet defines " + scope);
+  const m = new RegExp("(?:^|[\\s;{])" + name + ":\\s*([^;]+);").exec(source.substring(start, source.indexOf("}", start)));
+  return m ? m[1].trim() : null;
+}
+
+// The colour of a token in a theme. The names of Studio point at the shared --adb-* tokens (issue #15936), so var() is followed.
+function token(theme, name) {
+  const value =
+    (theme === "dark" ? declared(css, '[data-theme="dark"]', name) : null) ||
+    declared(css, ":root", name) ||
+    declared(tokensCss, theme === "dark" ? ':root[data-theme="dark"]' : ":root", name);
+  assert.ok(value, theme + " theme defines " + name);
+  const reference = /^var\((--[\w-]+)\)$/.exec(value);
+  if (reference) return token(theme, reference[1]);
+  assert.match(value, /^#[0-9a-fA-F]{6}$/, theme + " theme defines " + name + " as a 6-digit colour");
+  return value;
 }
 
 test("the ring keeps 3:1 contrast against the card background in both themes", () => {
-  for (const scope of [":root", '[data-theme="dark"]']) {
-    const ring = token(scope, "--color-brand-border");
-    const background = scope === ":root" ? "#ffffff" : token(scope, "--bg-card");
-    assert.ok(contrast(ring, background) >= 3, scope + " ring " + ring + " on " + background + " is " + contrast(ring, background).toFixed(2) + ":1");
+  for (const theme of ["light", "dark"]) {
+    const ring = token(theme, "--color-brand-border");
+    const background = token(theme, "--bg-card");
+    assert.ok(contrast(ring, background) >= 3, theme + " ring " + ring + " on " + background + " is " + contrast(ring, background).toFixed(2) + ":1");
   }
 });

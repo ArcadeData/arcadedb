@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.function.graph.IdFunction;
+import com.arcadedb.index.IntegralKeyBound;
 import com.arcadedb.schema.Type;
 
 /**
@@ -36,7 +37,7 @@ public final class RidTextKeys {
    * @param keyType the type of the index column the value is sought in; null when unknown, which keeps the value
    *
    * @return the id the value encodes when it is the text of a RID and the column holds numbers; the value otherwise, a RID no id can
-   * encode included: {@code =} reads it as a text, which equals no number, and the index holds no such key (issue #15795)
+   * encode included, or a FLOAT an integral column would convert to another number than the one it is compared as: {@code =} reads it as a text, which equals no number, and the index holds no such key (issue #15795)
    */
   public static Object keyFor(final Object value, final Type keyType) {
     if (value instanceof String text && keyType != null && isNumeric(keyType)) {
@@ -44,7 +45,8 @@ public final class RidTextKeys {
       if (id != null)
         return id;
     }
-    return value;
+    // Cypher reads a float through its decimal form: an integral key is sought as that number
+    return value instanceof Float && keyType != null ? IntegralKeyBound.asCompared(keyType.getBinaryType(), value) : value;
   }
 
   /** {@link #keyFor} for column {@code column} of an index with {@code keyTypes}, which may be shorter or null. */

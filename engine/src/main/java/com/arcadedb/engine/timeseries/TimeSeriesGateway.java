@@ -533,7 +533,19 @@ public final class TimeSeriesGateway {
    */
   public static Object[] latest(final TimeSeriesEngine engine, final TagFilter tagFilter,
       final AggregationMetrics metrics) throws IOException {
-    final List<Object[]> newest = engine.queryDescending(Long.MIN_VALUE, Long.MAX_VALUE, null, tagFilter, 1, metrics);
+    return latest(engine, tagFilter, metrics, null);
+  }
+
+  /**
+   * Same as above, held to {@code bounds}: {@code null} too when the groups of the user let no row be answered.
+   *
+   * @param bounds may be {@code null}, see {@link TimeSeriesReadBounds}
+   */
+  public static Object[] latest(final TimeSeriesEngine engine, final TagFilter tagFilter, final AggregationMetrics metrics,
+      final TimeSeriesReadBounds bounds) throws IOException {
+    if (bounds != null && bounds.getRowLimit() == 0)
+      return null;
+    final List<Object[]> newest = engine.queryDescending(Long.MIN_VALUE, Long.MAX_VALUE, null, tagFilter, 1, metrics, bounds);
     return newest.isEmpty() ? null : newest.getFirst();
   }
 
@@ -768,21 +780,27 @@ public final class TimeSeriesGateway {
 
   /**
    * Holds a caller-stated aggregation to the one reading every wire protocol agrees on: it must name at least
-   * one aggregation to compute (issue #7675).
+   * one aggregation to compute (issue #7675), and at most as many as the type has different ones, which is every
+   * {@link AggregationType} over every column. A repeated aggregation is accepted, and counts.
    * <p>
    * An empty list is not an aggregation of nothing - it is a request that cannot be answered. gRPC refused it
    * from the start; both HTTP endpoints used to answer {@code 200} with a bucket per interval whose
    * {@code values} array was empty, which is a shape no client has anything to do with.
    *
    * @param requestCount how many aggregations the request named
+   * @param columns      the columns of the type
    * @param member       the member's name as the CALLER spells it on this protocol. See
    *                     {@link #requireBucketInterval}
    *
-   * @throws IllegalArgumentException if {@code requestCount} is not positive
+   * @throws IllegalArgumentException if {@code requestCount} is not positive, or is more than the type has aggregations
    */
-  public static void requireAggregationRequests(final int requestCount, final String member) {
+  public static void requireAggregationRequests(final int requestCount, final List<ColumnDefinition> columns, final String member) {
     if (requestCount <= 0)
       throw new IllegalArgumentException("'" + member + "' must name at least one aggregation to compute");
+    final int maximum = columns.size() * AggregationType.values().length;
+    if (requestCount > maximum)
+      throw new IllegalArgumentException("'" + member + "' must name at most " + maximum
+          + " aggregations, one of each kind per column of the type: received " + requestCount);
   }
 
   /**

@@ -61,6 +61,7 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("modifiedRecordsCache", JOURNALED);
     CLASSIFICATION.put("updatedRecords", JOURNALED);
     CLASSIFICATION.put("updatedRecordsIndexSnapshot", JOURNALED);
+    CLASSIFICATION.put("updatesOfTriggerBodies", JOURNALED);
     CLASSIFICATION.put("offPageFingerprints", JOURNALED);
     CLASSIFICATION.put("deletedRecordsInTx", JOURNALED);
     CLASSIFICATION.put("modifiedPages", JOURNALED);
@@ -75,12 +76,17 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("scannedBuckets", CAPTURED);
     CLASSIFICATION.put("newRecords", MARKED);
     CLASSIFICATION.put("afterCommitCallbacks", MARKED);
+    // Issue #15819: what the commit owes to the linked databases, in the order the statements asked for it
+    CLASSIFICATION.put("linkedChanges", MARKED);
     // the match-or-create relationships of issue #11482: arrays grown in place, put back by their counts
     CLASSIFICATION.put("mergedEdgeChecked", MARKED);
     CLASSIFICATION.put("mergedEdgeMarked", MARKED);
     CLASSIFICATION.put("insertReservationBuckets", MARKED);
     CLASSIFICATION.put("insertReservationPages", MARKED);
     CLASSIFICATION.put("insertReservationSlots", MARKED);
+    // The heap the transaction is accounted for: one count, cut back to what it was when the statement began. What a record is accounted
+    // for on its own is journaled with the record
+    CLASSIFICATION.put("heap", MARKED);
     CLASSIFICATION.put("immutableRecordsCache", REBUILT);
     CLASSIFICATION.put("newRecordRIDs", REBUILT);
     CLASSIFICATION.put("unidirectionalEdgeChanges", REBUILT);
@@ -106,10 +112,10 @@ class TransactionContextStatementStateTest {
     // taken back recorded stays recorded, as the slot reads of #11590 do, which costs at most a retry
     CLASSIFICATION.put("outHeadsReadFromOwnImage", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("inHeadsReadFromOwnImage", NOT_STATEMENT_STATE);
-    // Issue #15007: the vertices a label write named by a RID it read and re-created a relationship to, which the commit refuses,
-    // retryably, when one was deleted since the transaction began. A note a statement taken back left only refuses a transaction that
-    // read a vertex a concurrent commit deleted: like the reads of #11590 and #12320 it costs at most a retry, never a wrong write
-    CLASSIFICATION.put("verticesReadByRid", NOT_STATEMENT_STATE);
+    // Issue #15007 and #15840: the vertices a label write named by a RID it read, and the ones an edge was appended to. The commit
+    // refuses, retryably, when one was deleted since the transaction began, so one only a statement taken back named must go with it
+    CLASSIFICATION.put("verticesReadByRid", JOURNALED);
+    CLASSIFICATION.put("edgeListOwners", JOURNALED);
     // Issue #12472: the records written to their page at once, filled only by the immediate writes of the asynchronous executor,
     // which run in the worker's transaction and in no statement. A note a taken-back statement left could only exempt from the delete
     // refusal a record whose slot the page restore put back as it was
@@ -158,6 +164,8 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("requester", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("statement", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("pooledStatement", NOT_STATEMENT_STATE);
+    // Only where an appending transaction looks for room first: the page is read before it is used, see LocalBucket.findAvailableSpace
+    CLASSIFICATION.put("lastAppendedPage", NOT_STATEMENT_STATE);
     // The array of the page image a commit-time rebase just dropped, set and cleared inside that rebase: it exists only while the commit
     // runs, when no statement is open (a rebase with one open leaves it null), so a statement taken back never meets it
     CLASSIFICATION.put("spareBuffer", NOT_STATEMENT_STATE);
@@ -171,6 +179,8 @@ class TransactionContextStatementStateTest {
     // statement taken back does not undo, and a build that fails drops its index, so a stale name matches no index
     CLASSIFICATION.put("bucketFirstWriteSequences", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("indexesReconciled", NOT_STATEMENT_STATE);
+    // Issue #16118: filled only by the commit, once no statement can be taken back, and emptied when the transaction ends
+    CLASSIFICATION.put("misplacedIn", NOT_STATEMENT_STATE);
     // Issue #11234: where a walk goes on past an edge-list segment the transaction deleted. An entry is followed only while
     // deletedRecordsInTx (journaled) holds its segment, so the entry of a delete taken back is inert, and a later delete of the same
     // segment writes its own entry over it

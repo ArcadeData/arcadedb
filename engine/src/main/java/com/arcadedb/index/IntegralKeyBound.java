@@ -49,8 +49,21 @@ import java.util.Arrays;
 public final class IntegralKeyBound {
   /** 2^53: below it a {@code double} holds every integer exactly, and its decimal reading has the same integral part. */
   private static final double EXACT_DOUBLE_LIMIT = 0x1p53;
+  /** 2^24: up to it a {@code float} reads as the integer its bits hold. */
+  private static final float  EXACT_FLOAT_LIMIT  = 0x1p24f;
 
   private IntegralKeyBound() {
+  }
+
+  /**
+   * The value to look an integral key up with: for a FLOAT the number it is compared as ({@link Type#widenFloat}), which past 2^24 is not
+   * the integer its bits hold, the one the index would convert it to: 33554448f reads as 33554450 (issue #16338). Any other value is
+   * answered as it is. For the lookups of the query languages, not for the conversion of the index: the writes share that one, and an
+   * entry stays under the key it has always had.
+   */
+  public static Object asCompared(final byte keyType, final Object value) {
+    return value instanceof Float f && (keyType == BinaryTypes.TYPE_LONG || keyType == BinaryTypes.TYPE_INT) && Math.abs(f) > EXACT_FLOAT_LIMIT
+        && Float.isFinite(f) ? (Object) Type.widenFloat(f) : value;
   }
 
   /**
@@ -324,7 +337,7 @@ public final class IntegralKeyBound {
     if (number instanceof BigInteger integer)
       return new BigDecimal(integer);
     if (number instanceof Double || number instanceof Float)
-      // the decimal reading the scan compares (BinaryComparator, Type.castComparableNumber)
+      // the number the scan compares (BinaryComparator, Type.castComparableNumber)
       return Type.floatingToBigDecimal(number);
     if (number instanceof Byte || number instanceof Short || number instanceof Integer || number instanceof Long)
       return BigDecimal.valueOf(number.longValue());

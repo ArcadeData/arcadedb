@@ -178,6 +178,8 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * (issue #8329). Assigned in the constructor before the first state machine is built and handed this instance.
    */
   private final    RuntimeJoinDetector     runtimeJoinDetector;
+  /** Whether this node may send requests to the other servers in the name of a user. */
+  private final    ForwardingEligibility   forwardingEligibility;
   /**
    * The drops this node's own verb is waiting on (issue #8035). Held here rather than by the state machine so a
    * Ratis restart that rebuilds the state machine mid-drop does not lose the registration.
@@ -318,6 +320,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   // catches the RejectedExecutionException and decides what a drop means for it) instead of running on the caller,
   // so it can never stall replica classification - the invariant the off-thread move buys.
   final ThreadPoolExecutor        channelRecoveryExecutor = createChannelRecoveryExecutor();
+  /** Which outbound channels point at an address their peer no longer has (issue #15637). */
+  private final StalePeerChannelDetector stalePeerChannels = new StalePeerChannelDetector();
+  /** Whether a look at the outbound channels is queued or running on {@link #channelRecoveryExecutor}. */
+  private final AtomicBoolean            outboundChannelRefreshInFlight = new AtomicBoolean();
   // Issue #10299: runs the self-dial probes. Deliberately NOT the channel-recovery worker: a probe blocks for up to the Raft
   // request timeout (10 s) when the member does not answer, and any sender can cause one per member and interval by
   // writing this node's id, so on the shared worker a black-holed member plus a flood of claims would hold back every
@@ -583,6 +589,8 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     }
 
     this.runtimeJoinDetector = createRuntimeJoinDetector();
+    this.forwardingEligibility = new ForwardingEligibility(this::isRemovedFromConfiguration, runtimeJoinDetector,
+        () -> configuration.getValueAsLong(GlobalConfiguration.HA_SECURITY_CONVERGENCE_READINESS_TIMEOUT));
     this.stateMachine = createStateMachine();
 
     final long stalledResyncDurationMs = configuration.getValueAsLong(
@@ -620,6 +628,26 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    */
   public String getClusterToken() {
     return tokenProvider != null ? tokenProvider.getClusterToken() : null;
+  }
+
+  /** Whether this node accepts its own cluster token from a peer, see {@link ClusterTokenProvider#isTokenInForce()}. */
+  public boolean isClusterTokenInForce() {
+    final ClusterTokenProvider p = tokenProvider;
+    return p == null || p.isTokenInForce();
+  }
+
+  /**
+   * Tells the token provider what the last capability round learnt about {@link PeerCapabilities#DERIVED_TOKEN_CHECK}, and
+   * has it report a derived token that no longer matches the root user. Called after every scheduled round, in every role.
+   */
+  void reviewClusterToken() {
+    final ClusterTokenProvider p = tokenProvider;
+    if (p == null)
+      return;
+    final List<String> peerIds = otherConfiguredPeerIds();
+    final boolean here = advertisedCapabilities.contains(PeerCapabilities.DERIVED_TOKEN_CHECK);
+    p.review(here && peerCapabilities.peersMissingFramedSection(peerIds, PeerCapabilities.DERIVED_TOKEN_CHECK).isEmpty(),
+        !here || peerCapabilities.anyPeerKnownWithout(peerIds, PeerCapabilities.DERIVED_TOKEN_CHECK));
   }
 
   /**
@@ -1102,11 +1130,16 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     // Persistent mode (HA_RAFT_PERSIST_STORAGE=true) is used in tests that restart nodes
     // within a single test run, so the Raft log survives across stop/start calls.
     final boolean persistStorage = RaftStorageFiles.resolvePersistStorage(configuration);
+    // This start formats the storage (see startupOption below): the applied positions kept beside the databases may be of
+    // another log (issue #16213). Before the storage is discarded
+    if (!persistStorage || !storageFiles.hasExistingRaftStorage())
+      stateMachine.appliedIndexes.raftStorageFormatted();
     if (!persistStorage)
       RaftStorageFiles.discardNonPersistentRaftStorage(storageDir);
     RaftServerConfigKeys.setStorageDir(properties, Collections.singletonList(storageDir));
 
-    this.tokenProvider = new ClusterTokenProvider(configuration);
+    this.tokenProvider = new ClusterTokenProvider(configuration, arcadeServer::getSecurity,
+        persistStorage ? RaftStorageFiles.derivedTokenCheckFile(storageDir) : null);
     this.tokenProvider.initClusterToken();
     // A token derived from the root password, inline or from a file, is held to the one this node last ran with (issues
     // #10601, #10924): a password rotated in place would otherwise move this node to a token its peers do not hold,
@@ -2281,6 +2314,12 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    */
   static final long SHUTDOWN_HAND_OFF_TARGET_GRACE_MS = 2_000L;
 
+  /**
+   * How long the shutdown hand-off waits for the index this leader is creating again after a truncate (issue #15797), so its schema
+   * entry is published while this node still leads. Taken out of the hand-off budget, at most a quarter of it.
+   */
+  static final long SHUTDOWN_INDEX_BUILD_GRACE_MS = 2_000L;
+
   /** What the hand-off of the last {@link #stop()} did; {@code null} before the first stop. Package-private for tests. */
   ShutdownHandOff getShutdownHandOff() {
     return shutdownHandOff;
@@ -2370,11 +2409,14 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   }
 
   /**
-   * The body of {@link #handOffLeadershipOnShutdown()}: waits for an eligible follower when this leader is too fresh to
-   * have one, then runs the targeted transfer with what is left of the budget.
+   * The body of {@link #handOffLeadershipOnShutdown()}: waits for the index this leader is creating again, if any (issue #15797), and
+   * for an eligible follower when this leader is too fresh to have one, then runs the targeted transfer with what is left of the budget.
    */
   private boolean handOffToEligibleFollower(final long budgetMs) {
     final long start = System.nanoTime();
+    final ArcadeStateMachine sm = stateMachine;
+    if (sm != null)
+      sm.indexRecovery.awaitRunningBuild(Math.min(budgetMs / 4, SHUTDOWN_INDEX_BUILD_GRACE_MS));
     if (!clusterManager.awaitStepDownTarget(Math.min(budgetMs / 2, SHUTDOWN_HAND_OFF_TARGET_GRACE_MS)))
       // Leadership can also have moved on its own meanwhile, which is all the hand-off is for once it settled
       return !isLeader() && leadershipMovedAway();
@@ -3244,6 +3286,19 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     }
   }
 
+  /**
+   * Why this node cannot send a request to another server in the name of a user, or {@code null} when it can: it is not a member of
+   * the cluster, or was added back and has not received the user list since. See {@link ForwardingEligibility}.
+   */
+  public String getForwardRefusal() {
+    return forwardingEligibility.refusal();
+  }
+
+  @Override
+  public void observeMembership() {
+    forwardingEligibility.refusal();
+  }
+
   // PeerAdmission holds the implementation of these; they stay here for the callers outside this class.
 
   boolean recordAdmittedPeerHttpAddress(final RaftPeerId peerId, final String httpAddress) {
@@ -3977,8 +4032,12 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     return builder.build();
   }
 
+  /**
+   * Transfers leadership to {@code targetPeerId}, which must be a follower this leader has proof it reaches (issue
+   * #15637): see {@link RaftClusterManager#transferLeadershipToNamedPeer(String, long)}.
+   */
   public void transferLeadership(final String targetPeerId, final long timeoutMs) {
-    clusterManager.transferLeadership(targetPeerId, timeoutMs);
+    clusterManager.transferLeadershipToNamedPeer(targetPeerId, timeoutMs);
   }
 
   /**
@@ -4725,10 +4784,6 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     capabilityMonitor.invalidateFixedWidthFloatArraysCapability();
   }
 
-  void invalidateDownsampledGranularityCapability() {
-    capabilityMonitor.invalidateDownsampledGranularityCapability();
-  }
-
   public boolean canWriteDownsampledGranularity() {
     return capabilityMonitor.canWriteDownsampledGranularity();
   }
@@ -4874,10 +4929,6 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   final TxPreparedAtCapabilityCache fixedWidthFloatArraysCapability = new TxPreparedAtCapabilityCache(
       () -> capabilityMonitor.allPeersSupportOnceAsked(PeerCapabilities.FIXED_WIDTH_FLOAT_ARRAYS, false), System::currentTimeMillis, 1_000L);
 
-  // Asked for each downsampled block a rewrite of a sealed TimeSeries file writes (issue #12669)
-  final TxPreparedAtCapabilityCache downsampledGranularityCapability = new TxPreparedAtCapabilityCache(
-      () -> capabilityMonitor.allPeersSupportOnceAsked(PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY, false), System::currentTimeMillis, 1_000L);
-
   /** Whether this node states the index a transaction was prepared at on the entries it replicates (issue #8686). */
   public boolean isTxSchemaCheckEnabled() {
     return configuration.getValueAsBoolean(GlobalConfiguration.HA_TX_SCHEMA_CHECK);
@@ -4958,5 +5009,59 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     transport.reconcileAllowlistMembership(getCommittedPeersOrNull());
 
     filter.proactiveRefresh();
+  }
+
+  /**
+   * Rebuilds this node's outbound Raft channel to every peer whose host stopped resolving to any address it had (issue
+   * #15637). Invoked from the health monitor tick on every node; see {@link StalePeerChannelDetector} for why a node
+   * that does not lead needs it, and why a leader is left to {@link PeerChannelRecovery#resetPeerReplicationChannel}.
+   * <p>
+   * The membership is read here and the rest runs on {@link #channelRecoveryExecutor}: a name lookup and the close of a
+   * channel both block, and the caller is the health tick. One look at a time, so a name server that does not answer
+   * holds one queued task rather than one per tick; a saturated worker drops the look, and the next tick asks again.
+   */
+  @Override
+  public void refreshOutboundPeerChannels() {
+    if (raftServer == null || shutdownRequested)
+      return;
+    // Below WARNING: refreshPeerAllowlist() has just reported, on this same tick, a configuration that cannot be read.
+    final Collection<RaftPeer> peers = readCommittedPeers(Level.FINE);
+    if (peers == null || peers.size() < 2 || !outboundChannelRefreshInFlight.compareAndSet(false, true))
+      return;
+    try {
+      channelRecoveryExecutor.execute(() -> {
+        try {
+          rebuildChannelsToReplacedPeers(peers, stalePeerChannels);
+        } finally {
+          outboundChannelRefreshInFlight.set(false);
+        }
+      });
+    } catch (final RejectedExecutionException e) {
+      outboundChannelRefreshInFlight.set(false);
+    }
+  }
+
+  /**
+   * Rebuilds the channel to every peer {@code detector} reports. Package-private, and the detector a parameter, so a
+   * test can drive it on a live cluster with a resolver of its own.
+   *
+   * @return how many channels were rebuilt
+   */
+  int rebuildChannelsToReplacedPeers(final Collection<RaftPeer> peers, final StalePeerChannelDetector detector) {
+    int rebuilt = 0;
+    for (final RaftPeerId peerId : detector.peersWithReplacedAddress(peers, localPeerId, isLeader())) {
+      final RaftServer server = raftServer;
+      if (server == null || shutdownRequested)
+        break;
+      final boolean reset = resetPeerAppenderChannel(server.getServerRpc(), peerId);
+      if (reset)
+        rebuilt++;
+      LogManager.instance().log(this, Level.INFO,
+          "The address of peer '%s' changed (it now resolves to %s): %s (issue #15637)", peerId,
+          detector.addressesOf(peerId),
+          reset ? "rebuilt this node's Raft channel to it, so a request to it does not wait on the address it had"
+              : "the Raft server RPC is not proxy-based, so this node's channel to it could not be rebuilt");
+    }
+    return rebuilt;
   }
 }

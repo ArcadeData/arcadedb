@@ -162,6 +162,16 @@ public class OrBlock extends BooleanExpression {
     return true;
   }
 
+  @Override
+  public boolean keepsNoReferenceToTheRow() {
+    if (subBlocks == null || subBlocks.isEmpty())
+      return false;
+    for (final BooleanExpression arm : subBlocks)
+      if (arm == null || !arm.keepsNoReferenceToTheRow())
+        return false;
+    return true;
+  }
+
   public List<BooleanExpression> getSubBlocks() {
     return subBlocks;
   }

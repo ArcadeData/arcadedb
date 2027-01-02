@@ -22,7 +22,6 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.NeedRetryException;
-import com.arcadedb.index.Index;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.utility.FailPoints;
 import org.awaitility.Awaitility;
@@ -121,17 +120,7 @@ class TruncateTypeLeaderChangeHATest extends BaseRaftHATest {
     }
     // the refusal of the rebuild on the node that no longer leads is retryable and marks nothing: the new leader rebuilds the index
     // over the records left, and the creation reaches every node
-    for (int i = 0; i < getServerCount(); i++) {
-      final int server = i;
-      Awaitility.await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(200)).untilAsserted(() -> {
-        final Database node = getServerDatabase(server, getDatabaseName());
-        assertThat(((LocalSchema) node.getSchema().getEmbedded()).getPendingIndexRebuilds()).as("no definition left on server %d",
-            server).isEmpty();
-        assertThat(node.getSchema().existsIndex(UNIQUE)).as("the index is rebuilt on server %d", server).isTrue();
-        assertThat(node.getSchema().getIndexByName(UNIQUE).countEntries()).as("over the records left on server %d", server)
-            .isEqualTo(RECORDS - BATCH);
-      });
-    }
+    awaitTheIndexRebuiltOnEveryServer(RECORDS - BATCH);
   }
 
   /**
@@ -164,6 +153,7 @@ class TruncateTypeLeaderChangeHATest extends BaseRaftHATest {
     for (int i = 0; i < getServerCount(); i++)
       assertThat(getServerDatabase(i, getDatabaseName()).countType(TYPE, false))
           .as("no record of the partial batch is deleted on server %d", i).isEqualTo(partial);
+    awaitTheIndexRebuiltOnEveryServer(partial);
   }
 
   /**
@@ -225,13 +215,10 @@ class TruncateTypeLeaderChangeHATest extends BaseRaftHATest {
     assertThat(termAfter.get()).as("in another term").isGreaterThan(termBefore.get());
     assertThat(batches.get()).as("no batch may be committed once the leadership was lost").isEqualTo(1);
     waitForAllServers();
-    for (int i = 0; i < getServerCount(); i++) {
-      final Database node = getServerDatabase(i, getDatabaseName());
-      assertThat(node.countType(TYPE, false)).as("records left on server %d", i).isEqualTo(RECORDS - BATCH);
-      final Index index = node.getSchema().getIndexByName(UNIQUE);
-      assertThat(index.countEntries()).as("the index rebuilt over the records left, on server %d", i).isEqualTo(RECORDS - BATCH);
-      assertThat(((LocalSchema) node.getSchema().getEmbedded()).getPendingIndexRebuilds()).isEmpty();
-    }
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(getServerDatabase(i, getDatabaseName()).countType(TYPE, false)).as("records left on server %d", i)
+          .isEqualTo(RECORDS - BATCH);
+    awaitTheIndexRebuiltOnEveryServer(RECORDS - BATCH);
   }
 
   /**
@@ -271,6 +258,9 @@ class TruncateTypeLeaderChangeHATest extends BaseRaftHATest {
       assertThat(droppedWhenHeld).as("the held commit is a batch: the indexes are dropped").isTrue();
 
       moveLeadership(leader, next);
+      // the new leader creates the dropped index in the background: a batch released meanwhile meets the refusal of a leader running a
+      // schema change instead, retryable too but not the one under test
+      awaitTheIndexRebuiltOnEveryServer(RECORDS);
       getServerDatabase(next, getDatabaseName()).command("sql", "CREATE INDEX ON " + TYPE + " (v) NOTUNIQUE").close();
       release.countDown();
 
@@ -289,6 +279,26 @@ class TruncateTypeLeaderChangeHATest extends BaseRaftHATest {
       assertThat(records).as("no record of the refused batch is deleted on server %d", i).isEqualTo(RECORDS);
       assertThat(node.getSchema().getIndexByName(TYPE + "[v]").countEntries()).as("index and records agree on server %d", i)
           .isEqualTo(records);
+    }
+    awaitTheIndexRebuiltOnEveryServer(RECORDS);
+  }
+
+  /**
+   * Waits until every server has the {@link #UNIQUE} index again, over {@code records} records, and no definition left to rebuild.
+   * The leader creates the index in the background, so {@link #waitForAllServers()} cannot wait for it: the creation may not be in the
+   * log yet. A test that ends before it is replicated has its databases compared while only some of them have the index (issue #15845).
+   */
+  private void awaitTheIndexRebuiltOnEveryServer(final long records) {
+    for (int i = 0; i < getServerCount(); i++) {
+      final int server = i;
+      Awaitility.await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(200)).untilAsserted(() -> {
+        final Database node = getServerDatabase(server, getDatabaseName());
+        assertThat(((LocalSchema) node.getSchema().getEmbedded()).getPendingIndexRebuilds()).as("no definition left on server %d",
+            server).isEmpty();
+        assertThat(node.getSchema().existsIndex(UNIQUE)).as("the index is rebuilt on server %d", server).isTrue();
+        assertThat(node.getSchema().getIndexByName(UNIQUE).countEntries()).as("over the records left on server %d", server)
+            .isEqualTo(records);
+      });
     }
   }
 

@@ -26,7 +26,6 @@ import io.micrometer.core.instrument.Metrics;
 
 import java.io.IOException;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Semaphore;
 import java.util.logging.Level;
 
 /**
@@ -41,14 +40,23 @@ import java.util.logging.Level;
  * session (logout, restart) revokes the copy at the next renewal; an issuer that cannot be reached keeps the copy
  * alive for at most the idle timeout, after which the copy is dropped rather than served on trust.
  * <p>
- * Bounded on purpose: an unauthenticated caller can make this node dial a peer by presenting a made-up token, so
- * at most {@link #MAX_CONCURRENT_LOOKUPS} lookups are in flight at once (past that a miss is refused without
- * dialling), and a token a peer refused is remembered for {@link #REFUSAL_CACHE_TTL_MS} so a repeat costs nothing.
+ * Bounded on purpose: first lookups in flight are limited in total ({@link #MAX_CONCURRENT_LOOKUPS}), per issuer, per
+ * client address and per client address and issuer. A token that finds no room is not judged: it is answered with a
+ * {@link RetryLaterException} (503 with {@code Retry-After}), never as an invalid one. Renewals of the copies this node
+ * holds have limits of their own, so first lookups cannot take their place. A token a peer refused is remembered for
+ * {@link #REFUSAL_CACHE_TTL_MS} so a repeat costs nothing.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class ClusterAuthSessionResolver {
   static final int  MAX_CONCURRENT_LOOKUPS = 16;
+  /** A share of the total, so that the lookups addressed to other issuers keep some room. */
+  static final int  MAX_LOOKUPS_PER_ISSUER = 8;
+  static final int  MAX_LOOKUPS_PER_CLIENT = 8;
+  /** A share of the two above. */
+  static final int  MAX_LOOKUPS_PER_CLIENT_AND_ISSUER = 4;
+  static final long BUSY_RETRY_AFTER_SECONDS = 1L;
+  static final String BUSY_MESSAGE = "The authentication token cannot be verified right now, please retry";
   static final long REFUSAL_CACHE_TTL_MS   = 5_000L;
   static final int  REFUSAL_CACHE_MAX      = 4_096;
   /** The issuer is asked once more when a session was removed while its answer was on the way. */
@@ -56,7 +64,10 @@ public class ClusterAuthSessionResolver {
 
   private final ArcadeDBServer                server;
   private final HttpAuthSessionManager        sessions;
-  private final Semaphore                     inFlight = new Semaphore(MAX_CONCURRENT_LOOKUPS);
+  private final PeerLookupLimits              lookups  = new PeerLookupLimits(MAX_CONCURRENT_LOOKUPS,
+      MAX_LOOKUPS_PER_ISSUER, MAX_LOOKUPS_PER_CLIENT, MAX_LOOKUPS_PER_CLIENT_AND_ISSUER);
+  private final PeerLookupLimits              renewals = new PeerLookupLimits(MAX_CONCURRENT_LOOKUPS,
+      MAX_LOOKUPS_PER_ISSUER, MAX_CONCURRENT_LOOKUPS, MAX_CONCURRENT_LOOKUPS);
   private final ConcurrentHashMap<String, Long> refused  = new ConcurrentHashMap<>();
 
   public ClusterAuthSessionResolver(final ArcadeDBServer server, final HttpAuthSessionManager sessions) {
@@ -77,9 +88,22 @@ public class ClusterAuthSessionResolver {
    *                   {@link #renew(HttpAuthSession, boolean)}
    */
   public HttpAuthSession sessionFor(final String token, final boolean mayResolve, final boolean mayDial) {
+    return sessionFor(token, mayResolve, mayDial, null);
+  }
+
+  /**
+   * As {@link #sessionFor(String, boolean, boolean)}, for a transport that knows who is asking.
+   *
+   * @param client what identifies the caller (its network address), to limit the lookups one caller has in flight;
+   *               {@code null} when unknown
+   *
+   * @throws RetryLaterException when the token could not be verified now (see {@link #resolve(String, boolean, Object)})
+   */
+  public HttpAuthSession sessionFor(final String token, final boolean mayResolve, final boolean mayDial,
+      final Object client) {
     HttpAuthSession session = sessions.getSessionByToken(token);
     if (session == null && mayResolve)
-      session = resolve(token, mayDial);
+      session = resolve(token, mayDial, client);
     return session != null && renew(session, mayDial) ? session : null;
   }
 
@@ -101,13 +125,23 @@ public class ClusterAuthSessionResolver {
    * As {@link #resolve(String)}, for a caller that may be on a thread which must not wait on a peer (issue #9864).
    *
    * @param mayDial {@code false} when the calling thread must not block on the network - an Undertow IO thread. A
-   *                token the issuer would have to be asked about is then refused without asking and without being
+   *                token the issuer would have to be asked about is then not judged: it is neither asked about nor
    *                remembered as refused, exactly as when the lookups are saturated. The HTTP layer hands such a
    *                request to a worker thread before it gets here (see {@link #wouldDial(String)}), so this only
    *                decides the request whose answer changed between that check and this call: a refusal that
    *                expired from the cache, or a session removed in that instant
    */
   public HttpAuthSession resolve(final String token, final boolean mayDial) {
+    return resolve(token, mayDial, null);
+  }
+
+  /**
+   * As {@link #resolve(String, boolean)}, on behalf of {@code client}.
+   *
+   * @throws RetryLaterException when the issuer was not asked because this node has no room for one more lookup, or
+   *                             the calling thread may not dial: the token is neither accepted nor refused
+   */
+  public HttpAuthSession resolve(final String token, final boolean mayDial, final Object client) {
     final String issuer = peerIssuerOf(token);
     if (issuer == null)
       return null;
@@ -120,18 +154,18 @@ public class ClusterAuthSessionResolver {
       return null;
     }
     if (!mayDial)
-      return null;
+      throw busy();
 
+    final String issuerKey = issuerKey(ha, issuer);
     // The issuer's answer is given before whatever this node does while waiting for it. When a session was removed in the
     // meantime (the principal's, or this token) the answer is not installed, and the issuer is asked once more: its second
     // answer reflects the removal, or says the session is still valid.
     for (int attempt = 1; attempt <= MAX_LOOKUP_ATTEMPTS; attempt++) {
-      if (!inFlight.tryAcquire()) {
+      if (!lookups.tryAcquire(issuerKey, client)) {
         count("saturated");
         LogManager.instance().log(this, Level.FINE,
-            "Refused to resolve authentication token issued by '%s': %d lookups already in flight", issuer,
-            MAX_CONCURRENT_LOOKUPS);
-        return null;
+            "Not resolving authentication token issued by '%s': too many lookups already in flight", issuer);
+        throw busy();
       }
       // Started before the issuer is asked, closed once the answer is used
       try (final HttpAuthSessionManager.PeerLookup lookup = sessions.beginPeerLookup(token)) {
@@ -145,7 +179,7 @@ public class ClusterAuthSessionResolver {
               e.getMessage());
           return null;
         } finally {
-          inFlight.release();
+          lookups.release(issuerKey, client);
         }
 
         if (peerSession == null) {
@@ -200,10 +234,15 @@ public class ClusterAuthSessionResolver {
     final HAServerPlugin ha = server.getHA();
     if (ha == null)
       return true;
-    if (!inFlight.tryAcquire())
-      // Saturated: the lease is served as it stands and the next request tries again. Renewal is a background
-      // concern of a session already vouched for, unlike a first lookup, which is the abuse surface.
-      return true;
+    final String issuerKey = issuerKey(ha, session.getIssuer());
+    if (!renewals.tryAcquire(issuerKey, null)) {
+      // Saturated: the lease is served as it stands and the next request tries again, within the same bound as an
+      // issuer that cannot be reached: not being able to ask is not a confirmation. The copy is kept either way.
+      if (session.elapsedFromConfirmation() <= sessions.getSessionTimeoutInMs())
+        return true;
+      count("saturated");
+      throw busy();
+    }
     final HAServerPlugin.PeerAuthSession peerSession;
     try {
       peerSession = ha.lookupAuthSession(session.getIssuer(), session.token);
@@ -217,7 +256,7 @@ public class ClusterAuthSessionResolver {
       sessions.removeSession(session.token);
       return false;
     } finally {
-      inFlight.release();
+      renewals.release(issuerKey, null);
     }
     if (peerSession == null) {
       count("revoked");
@@ -240,8 +279,8 @@ public class ClusterAuthSessionResolver {
    * a server that is not clustered. It is built from the very guards {@code resolve} and {@code renew} open with,
    * so the two cannot drift apart. It is a question and not a use of the session: the session is read without being
    * touched, so asking does not extend it, and one past its idle limit counts as not held. It errs towards
-   * {@code true} in one case it cannot see: with {@link #MAX_CONCURRENT_LOOKUPS} lookups already in flight the call
-   * would be skipped, which only costs the hand-off.
+   * {@code true} in one case it cannot see: with too many lookups already in flight the call would be skipped, which
+   * only costs the hand-off.
    */
   public boolean wouldDial(final String token) {
     if (server.getHA() == null)
@@ -270,12 +309,37 @@ public class ClusterAuthSessionResolver {
   }
 
   /**
-   * Called on logout, after the local session is gone: tells every other node to drop its copy.
+   * Logout: drops the session on this node and on the others. A session another node issued is dropped here only once
+   * that node confirmed it dropped its own: until then this node keeps the copy, so that the client can repeat the
+   * logout with the same token.
+   *
+   * @return {@code false} when the node that issued the session did not confirm, i.e. the logout is not complete
    */
-  public void revoke(final String token) {
+  public boolean revoke(final String token) {
     final HAServerPlugin ha = server.getHA();
-    if (ha != null && HttpAuthSessionManager.issuerOf(token) != null)
-      ha.revokeAuthSession(token);
+    final boolean clustered = ha != null && HttpAuthSessionManager.issuerOf(token) != null;
+    if (!clustered || peerIssuerOf(token) == null) {
+      // Issued here: gone at its source before the others are told, so none of them can fetch it again
+      sessions.removeSession(token);
+      if (clustered)
+        ha.revokeAuthSession(token);
+      return true;
+    }
+    if (!ha.revokeAuthSession(token)) {
+      count("revocation_unconfirmed");
+      return false;
+    }
+    sessions.removeSession(token);
+    return true;
+  }
+
+  private static String issuerKey(final HAServerPlugin ha, final String issuer) {
+    final String key = ha.authSessionIssuerKey(issuer);
+    return key != null ? key : issuer;
+  }
+
+  private static RetryLaterException busy() {
+    return new RetryLaterException(BUSY_MESSAGE, BUSY_RETRY_AFTER_SECONDS);
   }
 
   /**
@@ -284,8 +348,8 @@ public class ClusterAuthSessionResolver {
    */
   private void recordRefusal(final String token) {
     if (refused.size() >= REFUSAL_CACHE_MAX)
-      // Flooded with distinct made-up tokens: forget them all rather than grow. The in-flight cap, not this
-      // cache, is what bounds the cost of a flood; the cache only makes a REPEATED token free.
+      // Flooded with distinct made-up tokens: forget them all rather than grow. The in-flight caps, not this
+      // cache, are what bound the cost of a flood; the cache only makes a REPEATED token free.
       refused.clear();
     refused.put(token, System.currentTimeMillis() + REFUSAL_CACHE_TTL_MS);
   }

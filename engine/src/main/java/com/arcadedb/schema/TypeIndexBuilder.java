@@ -35,6 +35,8 @@ import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.ValidationException;
+import com.arcadedb.index.EqualNumberKeys;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexBuildTestHooks;
@@ -99,6 +101,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
   private PendingIndexRebuild pendingDefinition;
   // Whether the request puts back an index the type itself declared and that was just dropped, see withReplayOfOwnIndex()
   private boolean        replayOfOwnIndex;
+  // The index the last create() took away to build its own, see getReplacedIndex()
+  private PendingIndexRebuild replacedIndex;
 
   protected TypeIndexBuilder(final DatabaseInternal database, final String typeName, final String[] propertyNames) {
     super(database, TypeIndex.class);
@@ -419,6 +423,15 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     return builtInCallerTransaction;
   }
 
+  /**
+   * The definition of the index the last {@link #create()} replaced with the one it built ({@link #withReplaceIfIncompatible}), to
+   * create it again when what replaced it is dropped (issue #16374). Null when it replaced none, or when the build failed, which puts
+   * the replaced index back by itself.
+   */
+  public PendingIndexRebuild getReplacedIndex() {
+    return replacedIndex;
+  }
+
   @Override
   public TypeIndex create() {
     // withType(COLUMNAR) records the type on this builder too (a caller may ignore the builder it returns): the COLUMNAR checks of
@@ -428,6 +441,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
 
     built = false;
     builtInCallerTransaction = false;
+    replacedIndex = null;
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
     // Checked before the existing-index lookup below, which needs the requested index type to decide whether an index
@@ -617,7 +631,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     //
     // Only an explicit withReplaceIfIncompatible reaches here, so nothing is exposed to this window without asking.
     // Set once the replaced index has been dropped: the definition to put back if the new index cannot be built.
-    final ReplacedIndexDefinition[] replaced = new ReplacedIndexDefinition[1];
+    final PendingIndexRebuild[] replaced = new PendingIndexRebuild[1];
 
     // Asked here because below this line there is ALWAYS a transaction, and the answer is about the one that was
     // already there (issue #6324, item 1), and about the buckets this build scans (issue #10450). See
@@ -696,7 +710,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
         }
         if (current != null) {
           // Recorded only once dropped: a refused drop takes nothing away, so there is nothing to put back
-          final ReplacedIndexDefinition definition = ReplacedIndexDefinition.of(current);
+          final PendingIndexRebuild definition = PendingIndexRebuild.of(current);
           current.drop();
           replaced[0] = definition;
         }
@@ -789,11 +803,13 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
         // THE DEFINITION A TRUNCATE KEPT FOR THIS INDEX, OR FOR ONE OF ITS FAMILY ON THESE PROPERTIES, IS REPLACED BY IT: REMOVED IN THE
         // SAVE THAT PUBLISHES THE INDEX, SO NO schema.json HOLDS BOTH (issue #14339)
         final TypeIndex built = type.getIndexByProperties(metadata.propertyNames, indexType);
-        if (built != null)
+        if (built != null) {
           schema.pendingIndexCreated(built);
+          schema.unavailableIndexReplaced(built);
+        }
 
         return null;
-      })), sortedBuild);
+      })), sortedBuild, () -> documentGrowth(schema, type, replacing ? existingTypeIndex : null));
       // The build was refused and the session ended with the replaced index already back (issue #10569): the failure goes out
       // through the arms below, which find nothing left to clean up or to restore
       if (refusedWithReplacedRestored[0] != null)
@@ -829,14 +845,16 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       if (builtConcurrently[0] == null && refusedOverConcurrent[0] == null) {
         created = type.getIndexByProperties(metadata.propertyNames, indexType);
         built = true;
+        replacedIndex = replaced[0];
         // A sorted build writes its pages outside any transaction (see the sortedBuild branch above), so nothing of it
         // is left queued on the caller's even when the caller had pending writes
         builtInCallerTransaction = sharesCallerTransaction && !sortedBuild;
       } else
         created = null;
-    } catch (final NeedRetryException | DatabaseIsReadOnlyException e) {
+    } catch (final NeedRetryException | DatabaseIsReadOnlyException | ValidationException e) {
       // The refusal of a database open in read-only mode reaches the caller as it is, like the one of every other schema
-      // change (issue #14360): wrapped in an IndexException below, a caller could not tell it from a failed build
+      // change (issue #14360): wrapped in an IndexException below, a caller could not tell it from a failed build. So does a build
+      // refused over a stored value the declared type cannot read (issue #15035), which HTTP answers 400 only unwrapped
       if (cleanedUp(cleanedInSession[0], schema, indexes, e)
           && (recoveryMarker[0] == null || recoveryMarker[0].baselineRestored(database)))
         clearRecoveryMarker(recoveryMarker[0], e);
@@ -857,9 +875,10 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       // check, such as an analyzer class that cannot be instantiated) or of a stored key (a null one under NULL_STRATEGY ERROR) is
       // not a failed build. Both are dedicated types, so they are looked for in the whole cause chain: a wrapper added between the
       // factory and this catch cannot turn the refusal back into a server fault. Any other IllegalArgumentException under the
-      // build may be an invariant of the build and keeps the plain IndexException
+      // build may be an invariant of the build and keeps the plain IndexException. A refusal a factory raises as such (a key type
+      // the index kind cannot hold, issue #15439) stays one too
       final boolean refused = CauseChain.find(e, InvalidIndexDefinitionException.class) != null
-          || CauseChain.find(e, NullIndexKeyException.class) != null;
+          || CauseChain.find(e, NullIndexKeyException.class) != null || CauseChain.find(e, IndexBuildRefusedException.class) != null;
       throw refused ? new IndexBuildRefusedException(failure, e) : new IndexException(failure, e);
     } finally {
       // A build that failed holds the deferral still (a finished one gave it back under the lock): the index it was filling is
@@ -930,6 +949,15 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
   private TypeIndex findIndexOnProperties(final LocalDocumentType type) {
     final TypeIndex own = type.getIndexByProperties(metadata.propertyNames, indexType);
     return own != null || replayOfOwnIndex ? own : type.getPolymorphicIndexByProperties(metadata.propertyNames, indexType);
+  }
+
+  /** What the index adds to the schema document: nothing when it was just dropped, or a definition of it is kept, and it is put back. */
+  private long documentGrowth(final LocalSchema schema, final LocalDocumentType type, final TypeIndex replaced) {
+    if (puttingBack || replayOfOwnIndex || pendingDefinition != null)
+      return 0L;
+    return SchemaDocumentSize.ofIndex(metadata, type.getBuckets(true).size()) - (replaced != null ?
+        schema.sizeOfIndexes(List.of(replaced.getName())) :
+        0L);
   }
 
   /**
@@ -1026,35 +1054,6 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
   }
 
   /**
-   * The definition of an index dropped to make room for a replacement, kept so it can be rebuilt if the replacement
-   * fails. Enough to reproduce it: the kind, the uniqueness, the null strategy, the page size, the properties, and the
-   * metadata that carries the collations plus whatever settings the index type keeps of its own (analyzers,
-   * geospatial precision, vector dimensions, ...).
-   */
-  private record ReplacedIndexDefinition(Schema.INDEX_TYPE indexType, boolean unique,
-                                         LSMTreeIndexAbstract.NULL_STRATEGY nullStrategy, int pageSize, String typeName,
-                                         String[] propertyNames, IndexMetadata metadata) {
-
-    static ReplacedIndexDefinition of(final TypeIndex index) {
-      final IndexInternal[] onBuckets = index.getIndexesOnBuckets();
-
-      // Templated off a BUCKET-level metadata rather than built fresh, deliberately: only its concrete subclass knows
-      // the settings of that index type (analyzers, geospatial precision, vector dimensions), and there is no generic
-      // way to copy them onto a new instance. It is read as a TEMPLATE, exactly like the one the normal path builds:
-      // LocalSchema.createBucketIndex takes the collations and the TypeIndex name off it and leaves the rest to the
-      // per-bucket index it creates, so the bucket id it happens to carry never reaches the restored index. Nothing
-      // else reads it either - the index it belongs to is dropped before the restore can run.
-      final IndexMetadata metadata = onBuckets.length > 0 ? onBuckets[0].getMetadata() : null;
-
-      // getPageSizeForNewFile(), not getPageSize(): the value goes back through the creation path, which validates it,
-      // and an index whose current page size is not one creation would accept answers with a legal one instead. Asking
-      // for the raw current size could make the restore fail on exactly the index the restore exists to save (#5713).
-      return new ReplacedIndexDefinition(index.getType(), index.isUnique(), index.getNullStrategy(),
-          index.getPageSizeForNewFile(), index.getTypeName(), index.getPropertyNames().toArray(new String[0]), metadata);
-    }
-  }
-
-  /**
    * Renders why a build failed as the suffix of the reported message: {@code ": <message>"} for the failure and each cause
    * under it that says something the text so far does not, so a wrapper that only names the step ("Cannot build sorted
    * index") cannot hide the reason sitting below it. A cause whose message is already contained in the text, as for a
@@ -1082,27 +1081,19 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
    * A failure to restore is attached to the original error rather than raised: what the caller has to act on is why the
    * new index could not be built, and hiding that behind the second failure would leave them with neither answer.
    */
-  private void restoreReplacedIndex(final ReplacedIndexDefinition replaced, final Throwable failure) {
+  private void restoreReplacedIndex(final PendingIndexRebuild replaced, final Throwable failure) {
     if (replaced == null)
       return;
 
     try {
-      final TypeIndexBuilder restore = database.getSchema().getEmbedded()
-          .buildTypeIndex(replaced.typeName(), replaced.propertyNames()).withType(replaced.indexType());
       // the type's own index, which an index of a super type on the same properties must not refuse (issue #15279)
-      restore.withReplayOfOwnIndex(true);
-      restore.withUnique(replaced.unique());
-      restore.withNullStrategy(replaced.nullStrategy());
-      restore.withPageSize(replaced.pageSize());
-      if (replaced.metadata() != null)
-        restore.withMetadata(replaced.metadata());
-      restore.create();
+      replaced.create(database.getSchema().getEmbedded(), restore -> restore.withReplayOfOwnIndex(true));
     } catch (final Throwable restoreError) {
       failure.addSuppressed(restoreError);
       LogManager.instance().log(this, Level.SEVERE,
           "Cannot restore the index on type '%s' properties %s that was replaced by a failed CREATE INDEX. The type is "
               + "left without an index on those properties", restoreError, replaced.typeName(),
-          Arrays.asList(replaced.propertyNames()));
+          replaced.propertyNames());
     }
   }
 
@@ -1246,6 +1237,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     try (final CommittedReadScope committedOnly = CommittedReadScope.open(database)) {
       database.transaction(() -> {
         try (final IndexCursor cursor = index.iterator(true)) {
+          // an integer past 2^53 and the FLOAT holding the same number can be under two keys that are not next to each other (issue #16337)
+          final boolean equalNumbersApart = index.mayHoldEqualNumbersApart();
           Object[] previousKeys = null;
           RID previousRid = null;
           while (cursor.hasNext()) {
@@ -1257,6 +1250,11 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
                 && LSMTreeIndexAbstract.compareKeys(cursor.getComparator(), cursor.getBinaryKeyTypes(), previousKeys, keys) == 0
                 && (!confirmWithLookup || isKeyHeldByMoreThanOneRecord(index, keys)))
               throw new DuplicatedKeyException(indexName, Arrays.toString(keys), previousRid);
+            if (equalNumbersApart && EqualNumberKeys.mayHaveEqualText(keys)) {
+              final RID holder = index.findHolderOfEqualNumber(rid, keys);
+              if (holder != null)
+                throw new DuplicatedKeyException(indexName, Arrays.toString(keys), holder);
+            }
             previousKeys = keys;
             previousRid = rid;
           }
@@ -1346,6 +1344,13 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       logicalEntries = bulkLoader.size();
       stageMetrics = bulkLoader.getStageMetrics();
       publishIndexes(indexes);
+      if (unique && bulkLoader.hasLargeIntegerKeys()) {
+        // THE SORT PUTS TWO EQUAL KEYS NEXT TO EACH OTHER, NOT THE TWO TEXTS OF ONE NUMBER (ISSUE #16337): READ ONCE MORE, ONLY WHEN A KEY
+        // CAN HAVE TWO
+        final TypeIndex built = type.getIndexByProperties(metadata.propertyNames);
+        if (built != null && built.mayHoldEqualNumbersApart())
+          verifyUniqueKeys(built);
+      }
     }
 
     LogManager.instance().log(this, Level.INFO,
@@ -1419,7 +1424,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
    * still there, and publishing them is not the answer), for an {@link Error}, and for the sorted build, which never runs on
    * a replicated database and writes outside any transaction.
    */
-  private Callable<Object> restoringReplacedIndexOnFailure(final LocalDocumentType type, final ReplacedIndexDefinition[] replaced,
+  private Callable<Object> restoringReplacedIndexOnFailure(final LocalDocumentType type, final PendingIndexRebuild[] replaced,
       final Boolean[] cleanedInSession, final boolean[] deferralHeld, final boolean sortedBuild, final Throwable[] refusal,
       final Callable<Object> build) {
     return () -> {

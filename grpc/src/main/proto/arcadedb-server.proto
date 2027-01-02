@@ -1169,6 +1169,11 @@ service ArcadeDbAdminService {
   rpc CreateApiToken (CreateApiTokenRequest) returns (CreateApiTokenResponse);
   rpc DeleteApiToken (DeleteApiTokenRequest) returns (DeleteApiTokenResponse);
 
+  // Users, groups and API tokens as one document, password hashes included (issue #15716). A database backup does not
+  // contain them. Root only, leader only, and refused like CreateApiToken on a transport that does not protect it.
+  rpc ExportSecurity (ExportSecurityRequest) returns (ExportSecurityResponse);
+  rpc ImportSecurity (ImportSecurityRequest) returns (ImportSecurityResponse);
+
   // settings
   rpc SetServerSetting   (SetServerSettingRequest)   returns (SetServerSettingResponse);
   rpc SetDatabaseSetting (SetDatabaseSettingRequest) returns (SetDatabaseSettingResponse);
@@ -1508,7 +1513,7 @@ message CreateApiTokenRequest {
   string permissions_json = 5;
 }
 
-// THE ONLY MESSAGE IN THIS FILE THAT CARRIES SECRET MATERIAL.
+// CARRIES SECRET MATERIAL, as ExportSecurityResponse and ImportSecurityRequest do.
 //
 // 'token' is the plaintext token, returned exactly once - the server keeps only its SHA-256 and can
 // never produce it again. Two consequences the rest of the control plane does not have:
@@ -1525,6 +1530,37 @@ message CreateApiTokenResponse {
   string token = 1;
   // Everything about the token that is safe to keep, including the hash needed to revoke it.
   ApiTokenInfo info = 2;
+}
+
+message ExportSecurityRequest {
+  DatabaseCredentials credentials = 1;
+}
+// The answer of GET /server/security/export. The document carries password and token hashes: it is a secret.
+message ExportSecurityResponse {
+  string document_json = 1;
+}
+
+// A request of the admin service is limited to 1 MiB decoded: a larger one is refused with RESOURCE_EXHAUSTED, and such
+// a document is imported through POST /server/security/import, which is bound by arcadedb.server.httpBodyContentMaxSize.
+message ImportSecurityRequest {
+  DatabaseCredentials credentials = 1;
+  // What ExportSecurity returned.
+  string document_json = 2;
+  // "merge": an imported entry wins over the one with the same name, the others stay. "replace": only the imported
+  // entries stay, plus root. Required.
+  string mode = 3;
+  // Whether root is imported too, instead of being left as it is.
+  bool include_root = 4;
+}
+// How many of each were imported. An import that did not reach its end is UNAVAILABLE, naming what was applied: the same
+// request completes it. When a node of the cluster has not proved it can read the first change, it is FAILED_PRECONDITION, as for
+// SaveGroup, and nothing was changed. A merge is FAILED_PRECONDITION too when the groups in force on the server hold, for a
+// database of the document, an entry that is not a JSON object: nothing was changed, the description names the databases,
+// and the same request fails again until the entry is corrected.
+message ImportSecurityResponse {
+  int32 users = 1;
+  int32 groups = 2;
+  int32 api_tokens = 3;
 }
 
 // Revokes a token by its HASH. The plaintext token is deliberately not accepted: it would then

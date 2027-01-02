@@ -22,6 +22,8 @@ import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.query.OperationType;
+import com.arcadedb.query.opencypher.LoadCSVRowContext;
+import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
@@ -61,11 +63,16 @@ public class SimpleCypherStatement implements CypherStatement {
   private final boolean            hasUnresolvedFunctionCall;
   private final boolean            readOnly;
   private final boolean            hasVariableLengthPath;
+  private final List<NodePattern> nodesWithRowIndependentLabels;
+  private final boolean labelsOfTheRun;
   private final boolean            hasUnwindBeforeMatch;
   private final boolean            hasWithBeforeMatch;
   private final boolean            hasSubquery;
   private final boolean            hasWriteBeforeMatch;
   private final boolean            hasFinishClause;
+
+  // Set by the parser before the statement is handed out, see getTextLength()
+  private int textLength;
 
   private volatile CypherReferencedVariables referencedVariables;
   private volatile CypherStatement           countPushDownForm;
@@ -171,12 +178,89 @@ public class SimpleCypherStatement implements CypherStatement {
 
     // Pre-compute flags used by CypherExecutionPlan.execute() to avoid repeated clause scanning
     this.hasVariableLengthPath = computeHasVariableLengthPath();
+    this.nodesWithRowIndependentLabels = computeNodesWithRowIndependentLabels();
+    this.labelsOfTheRun = computeHasLabelsOfTheRun();
     this.hasUnwindBeforeMatch = computeHasClauseBeforeMatch(ClauseEntry.ClauseType.UNWIND);
     this.hasWithBeforeMatch = computeHasClauseBeforeMatch(ClauseEntry.ClauseType.WITH);
     this.hasSubquery = computeHasSubquery();
     this.hasWriteBeforeMatch = computeHasWriteBeforeMatch();
     this.hasFinishClause = this.clausesInOrder.stream()
         .anyMatch(c -> c.getType() == ClauseEntry.ClauseType.FINISH);
+  }
+
+  private List<NodePattern> computeNodesWithRowIndependentLabels() {
+    List<NodePattern> found = null;
+    for (final MatchClause matchClause : matchClauses)
+      if (matchClause.hasPathPatterns())
+        for (final PathPattern path : matchClause.getPathPatterns())
+          for (final NodePattern node : path.getNodes())
+            if (node.hasDynamicLabels() && hasRowIndependentLabels(node)) {
+              if (found == null)
+                found = new ArrayList<>(2);
+              found.add(node);
+            }
+    return found == null ? List.of() : found;
+  }
+
+  private static boolean hasRowIndependentLabels(final NodePattern node) {
+    for (final Expression label : node.getDynamicLabels())
+      if (!readsNoVariable(label) || !RowIndependentValues.isDeterministic(label) || callsUnresolvedFunction(label)
+          || readsTheClock(label) || LoadCSVRowContext.isReadBy(label))
+        return false;
+    return true;
+  }
+
+  private boolean computeHasLabelsOfTheRun() {
+    for (final MatchClause matchClause : matchClauses)
+      if (matchClause.hasPathPatterns())
+        for (final PathPattern path : matchClause.getPathPatterns())
+          for (final NodePattern node : path.getNodes())
+            if (node.hasDynamicLabels() && !hasRowIndependentLabels(node) && node.getDynamicLabels().stream()
+                .allMatch(SimpleCypherStatement::readsNoVariable))
+              return true;
+    return false;
+  }
+
+  /** Whether the expression reads no variable of the row: a name that a comprehension or a reduce() inside it binds is its own. */
+  private static boolean readsNoVariable(final Expression expression) {
+    final CypherReferencedVariables read = CypherReferencedVariables.freeOf(expression);
+    return read.isComplete() && read.getNames().isEmpty();
+  }
+
+  /**
+   * Whether the expression may read the clock of the statement, which starts when the statement runs and not when it is planned. The
+   * temporal functions do when a part of the instant is not given, so a call of any of them counts.
+   */
+  private static boolean readsTheClock(final Expression expression) {
+    final boolean[] found = new boolean[1];
+    CypherExpressionWalker.walk(expression, new CypherExpressionWalker.Visitor() {
+      @Override
+      public void visit(final Expression node) {
+        if (node instanceof FunctionCallExpression call)
+          found[0] |= isTemporalFunction(call.getFunctionName());
+      }
+    });
+    return found[0];
+  }
+
+  private static boolean isTemporalFunction(final String functionName) {
+    final String name = functionName.toLowerCase(Locale.ROOT);
+    final int dot = name.indexOf('.');
+    return switch (dot < 0 ? name : name.substring(0, dot)) {
+      case "date", "time", "zoned_time", "localtime", "local_time", "datetime", "zoned_datetime", "localdatetime", "local_datetime",
+          "timestamp" -> true;
+      default -> false;
+    };
+  }
+
+  @Override
+  public boolean hasLabelsOfTheRun() {
+    return labelsOfTheRun;
+  }
+
+  @Override
+  public List<NodePattern> getNodesWithRowIndependentLabels() {
+    return nodesWithRowIndependentLabels;
   }
 
   private boolean computeHasWriteBeforeMatch() {
@@ -678,5 +762,16 @@ public class SimpleCypherStatement implements CypherStatement {
 
   public String getOriginalQuery() {
     return originalQuery;
+  }
+
+  /** The characters of the text this statement was parsed from, the part of the query it is when it is a subquery body. */
+  public int getTextLength() {
+    return textLength > 0 ? textLength : originalQuery != null ? originalQuery.length() : 0;
+  }
+
+  /** Records {@link #getTextLength()}. Called while the statement is built only. */
+  public SimpleCypherStatement withTextLength(final int textLength) {
+    this.textLength = textLength;
+    return this;
   }
 }
