@@ -257,7 +257,9 @@ public class MaterializedViewChangeListener
       final RID rid = record.getIdentity();
       if (overflow || rid == null || changes.containsKey(rid))
         return;
-      if (changes.size() >= maxDelta) {
+      // A record this transaction wrote to its page before the view took its state (a create, changed again by a listener that runs
+      // ahead of this one): neither its image nor its page hold what the view has to take out of its groups (issue #16240)
+      if (changes.size() >= maxDelta || database.getTransaction().isSlotWrittenInTransaction(rid)) {
         overflow();
         return;
       }

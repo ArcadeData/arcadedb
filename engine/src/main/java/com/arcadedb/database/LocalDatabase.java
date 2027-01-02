@@ -1281,7 +1281,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     executeInReadLock(() -> {
       boolean success = false;
-      final boolean implicitTransaction = checkTransactionIsActive(autoTransaction);
+      final int implicitLevel = beginImplicitTransaction();
       try {
         final DocumentType type = schema.getType(typeName);
 
@@ -1320,11 +1320,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         success = true;
 
       } finally {
-        if (implicitTransaction)
-          if (success)
-            wrappedDatabaseInstance.commit();
-          else
-            wrappedDatabaseInstance.rollback();
+        endImplicitTransaction(implicitLevel, success);
       }
       return null;
     });
@@ -1933,7 +1929,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       ((LocalDocumentType) doc.getType()).applyDerivedProperties(doc);
 
     boolean success = false;
-    final boolean implicitTransaction = checkTransactionIsActive(autoTransaction);
+    final int implicitLevel = beginImplicitTransaction();
     try {
       final LocalBucket bucket;
 
@@ -1996,7 +1992,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       ((RecordInternal) record).unsetDirty();
 
-      success = true;
       countCreatedRecord(record);
       transaction.countCompletedRecordWrite();
       if (DeferredExistenceChecks.anyScopeArmed())
@@ -2013,13 +2008,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         resumeEdgeAppendAfterListeners(edgeAppendAfter);
       }
 
+      // after the listeners: one that throws rolls back the implicit transaction (#16240)
+      success = true;
+
     } finally {
-      if (implicitTransaction) {
-        if (success)
-          wrappedDatabaseInstance.commit();
-        else
-          wrappedDatabaseInstance.rollback();
-      }
+      endImplicitTransaction(implicitLevel, success);
     }
     return true;
   }
@@ -2132,7 +2125,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // through. The only visible difference is that with autoTransaction a RESTORE that fails validation opens and
       // rolls back an empty implicit transaction where the equivalent INSERT would not have opened one, which costs
       // nothing - a rollback with no modified page is a no-op.
-      final boolean implicitTransaction = checkTransactionIsActive(autoTransaction);
+      final int implicitLevel = beginImplicitTransaction();
       try {
         useCurrentTypeOf(record);
 
@@ -2179,7 +2172,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           ((LocalDocumentType) doc.getType()).applyDerivedProperties(doc);
 
         final RID restoredRid = restoreRecordInTransaction(record, bucket, position);
-        success = true;
         countCreatedRecord(record);
         getTransaction().countCompletedRecordWrite();
 
@@ -2188,14 +2180,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         if (record instanceof Document doc)
           ((LocalDocumentType) doc.getType()).fireAfterCreate(record);
 
+        success = true;
         return restoredRid;
       } finally {
-        if (implicitTransaction) {
-          if (success)
-            wrappedDatabaseInstance.commit();
-          else
-            wrappedDatabaseInstance.rollback();
-        }
+        endImplicitTransaction(implicitLevel, success);
       }
     });
   }
@@ -2386,8 +2374,44 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   /**
    * The write half of {@link #updateRecord(Record, boolean, boolean, boolean)}, after the before-update listeners let it through.
+   * With no transaction open, the implicit one covers the AFTER UPDATE listeners too, so one that throws rolls the write back
+   * (issue #16240).
    */
   private boolean applyUpdate(final Record record, final boolean writeNow, final boolean discardRecordAfter,
+      final boolean fireEvents) {
+    if (isTransactionActive())
+      return applyUpdateInTransaction(record, writeNow, discardRecordAfter, fireEvents);
+
+    final Binary readImage = ((RecordInternal) record).getBuffer();
+    try {
+      boolean success = false;
+      final int implicitLevel = beginImplicitTransaction();
+      try {
+        checkRecordIsStillTheOneRead(record);
+        if (fireEvents && record instanceof Document document)
+          ((LocalDocumentType) document.getType()).captureBeforeUpdate(record);
+        // written now, as an update with no transaction open always was: nothing would flush a deferred write before the AFTER UPDATE
+        // listeners run. updateRecordNoLock() finds this transaction active and opens none of its own
+        final boolean updated = applyUpdateInTransaction(record, true, discardRecordAfter, fireEvents);
+        success = true;
+        return updated;
+      } finally {
+        endImplicitTransaction(implicitLevel, success);
+      }
+    } catch (final RuntimeException | Error e) {
+      // The write handed the record its new content. The rollback reloads the records the transaction cached, which this one may not be
+      // (no read-your-writes, a listener deleted it): saved again, it would be refused as changed by a concurrent transaction
+      if (((RecordInternal) record).getBuffer() != readImage)
+        try {
+          record.reload();
+        } catch (final RuntimeException fromReload) {
+          e.addSuppressed(fromReload);
+        }
+      throw e;
+    }
+  }
+
+  private boolean applyUpdateInTransaction(final Record record, final boolean writeNow, final boolean discardRecordAfter,
       final boolean fireEvents) {
     deriveProperties(record, fireEvents);
 
@@ -2399,7 +2423,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final boolean structural = isEdgeListWriteOnly(record);
     // read before addUpdatedRecord() below, which clears the flag it is told by
     final boolean headOnly = isEdgeListHeadOnlyWrite(record);
-    final boolean deferred = !writeNow && isTransactionActive();
+    final boolean deferred = !writeNow;
     // An update that writes now hands the record the new content before the AFTER UPDATE listeners run: what it replaces is read here
     final boolean announceContent = announcesContentToAfterUpdateTriggers(record, fireEvents && !deferred && !discardRecordAfter);
     final Binary contentBeforeWrite = announceContent ? ((BaseRecord) record).getBuffer() : null;
@@ -2647,11 +2671,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * <p>
    * <b>The #6950 MVCC guard lives on the two paths INTO this method, not inside it.</b> A caller already holding a
    * transaction gets it from {@code TransactionContext.addUpdatedRecord}, which pins the record's page and checks the
-   * image the moment the record is taken for update; a caller with no transaction gets it from the implicit-transaction
-   * branch below. Everything that reaches this method with a transaction someone ELSE opened - the edge-append rebase
-   * and the commit-time {@code updatedRecords} flush - is deliberately unguarded here, because the check already ran
-   * once for it. A NEW direct caller that opens its own transaction and then calls this is therefore the one shape
-   * that would slip through both: route it through {@link #updateRecord(Record)} instead of adding a third bypass.
+   * image the moment the record is taken for update; a caller with no transaction gets it where the implicit one is
+   * opened: in {@code applyUpdate}, or in the branch below for a direct caller of this method. Everything that reaches this
+   * method with a transaction someone ELSE opened - the edge-append rebase and the commit-time {@code updatedRecords} flush -
+   * is deliberately unguarded here, because the check already ran once for it. A NEW direct caller that opens its own
+   * transaction and then calls this is therefore the one shape that would slip through both: route it through
+   * {@link #updateRecord(Record)} instead of adding a third bypass.
    * <p>
    * <b>Indexes are not maintained while the transaction is in {@code COMMIT_1ST_PHASE} (#8983).</b> The only caller there
    * is the flush of deferred updates, whose index changes {@code updateRecord()} queued at save time; indexing again would
@@ -2664,23 +2689,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   public void updateRecordNoLock(final Record record, final boolean discardRecordAfter) {
     markModified();
     boolean success = false;
-    final boolean implicitTransaction = checkTransactionIsActive(autoTransaction);
+    final int implicitLevel = beginImplicitTransaction();
 
     try {
-      if (implicitTransaction) {
-        // #6950: the transaction was opened by THIS call, so the record was read before it existed and nothing has
-        // put its page under the MVCC check yet. Pin it and verify it still holds the image this update is diffed
-        // against: a concurrent commit that landed in between would otherwise be overwritten silently, since the
-        // page loaded here is already the newer one and the commit-time version check has nothing to refuse. The
-        // transactional path does the same at the moment the record is taken for update (addUpdatedRecord).
-        final RID rid = record.getIdentity();
-        final LocalBucket bucket = (LocalBucket) schema.getBucketById(rid.getBucketId());
-        try {
-          TransactionContext.checkRecordIsStillTheOneRead(bucket, rid, bucket.fetchPageInTransaction(rid), record);
-        } catch (final IOException e) {
-          throw new DatabaseOperationException("Error on update the record " + rid, e);
-        }
-      }
+      if (implicitLevel > 0)
+        checkRecordIsStillTheOneRead(record);
 
       // #8983: the commit-time flush of a deferred update runs in COMMIT_1ST_PHASE, and the index changes of that update
       // were already queued by updateRecord() when it was saved. Indexing again here diffs against the committed buffer
@@ -2708,7 +2721,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       final TransactionContext tx = getTransaction();
       tx.updateRecordInCache(record);
-      if (!implicitTransaction)
+      if (implicitLevel == 0)
         // #12472: A DELETE LATER IN THIS TRANSACTION FINDS THIS WRITE IN THE SLOT, AND MUST KNOW IT AS ITS OWN (THE COMMIT'S OWN
         // WRITES ARE NOT TRACKED, SEE trackImmediateWrite)
         tx.trackImmediateWrite(record.getIdentity());
@@ -2717,12 +2730,24 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       success = true;
 
     } finally {
-      if (implicitTransaction) {
-        if (success)
-          wrappedDatabaseInstance.commit();
-        else
-          wrappedDatabaseInstance.rollback();
-      }
+      endImplicitTransaction(implicitLevel, success);
+    }
+  }
+
+  /**
+   * #6950: the transaction was opened for this one update, so the record was read before it existed and nothing has put its page
+   * under the MVCC check yet. Pin it and verify it still holds the image this update is diffed against: a concurrent commit that
+   * landed in between would otherwise be overwritten silently, since the page loaded here is already the newer one and the
+   * commit-time version check has nothing to refuse. The transactional path does the same at the moment the record is taken for
+   * update (addUpdatedRecord).
+   */
+  private void checkRecordIsStillTheOneRead(final Record record) {
+    final RID rid = record.getIdentity();
+    final LocalBucket bucket = (LocalBucket) schema.getBucketById(rid.getBucketId());
+    try {
+      TransactionContext.checkRecordIsStillTheOneRead(bucket, rid, bucket.fetchPageInTransaction(rid), record);
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Error on update the record " + rid, e);
     }
   }
 
@@ -2853,7 +2878,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         return false;
 
     boolean success = false;
-    final boolean implicitTransaction = checkTransactionIsActive(autoTransaction);
+    final int implicitLevel = beginImplicitTransaction();
 
     try {
       final LocalBucket bucket = schema.getBucketById(record.getIdentity().getBucketId());
@@ -2994,7 +3019,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         throw e;
       }
 
-      success = true;
       stats.deleteRecord.incrementAndGet();
 
       // COUNTED BEFORE THE LISTENERS THAT RUN ONCE THE DELETE IS APPLIED, as a create and an update are: a listener that fails leaves a
@@ -3014,13 +3038,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       if (record instanceof Document document && document.getType() instanceof LocalDocumentType type)
         type.fireAfterDelete(record);
 
+      success = true;
+
     } finally {
-      if (implicitTransaction) {
-        if (success)
-          wrappedDatabaseInstance.commit();
-        else
-          wrappedDatabaseInstance.rollback();
-      }
+      endImplicitTransaction(implicitLevel, success);
     }
     return true;
   }
@@ -3402,6 +3423,51 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // the error callback was told about each failed attempt in the retry arm above, the last one included: telling it again here
     // reported the last failure twice
     throw lastException;
+  }
+
+  /**
+   * Opens the transaction of a single operation when the caller has none and the database is in auto-transaction mode.
+   *
+   * @return the level of the transaction opened, to hand to {@link #endImplicitTransaction}, or 0 when the operation joins the caller's
+   */
+  private int beginImplicitTransaction() {
+    return checkTransactionIsActive(autoTransaction) ? activeTransactionLevels() : 0;
+  }
+
+  /**
+   * Ends the transaction {@link #beginImplicitTransaction()} opened, and leaves none of it on the thread whatever a listener did
+   * (issue #16240). A level a listener began and never ended is rolled back, as nobody committed it: {@link #commit()} ends the
+   * innermost level only, so it would be the one committed, and the write left pending in a transaction its caller knows nothing of.
+   * A commit refused before it starts (a transaction marked rollback-only) leaves the transaction active for its owner, which is this
+   * method, to roll back: the next write of the thread would join it otherwise.
+   *
+   * @param implicitLevel what {@link #beginImplicitTransaction()} returned. Nothing is done for 0
+   */
+  private void endImplicitTransaction(final int implicitLevel, final boolean success) {
+    if (implicitLevel == 0)
+      return;
+
+    if (!success) {
+      rollbackLevelsAbove(implicitLevel - 1);
+      return;
+    }
+
+    if (activeTransactionLevels() > implicitLevel) {
+      LogManager.instance().log(this, Level.WARNING,
+          "A listener or a scan callback began a transaction on database '%s' and did not end it: it is rolled back", null, name);
+      rollbackLevelsAbove(implicitLevel);
+    }
+
+    try {
+      wrappedDatabaseInstance.commit();
+    } catch (final RuntimeException | Error e) {
+      try {
+        rollbackLevelsAbove(implicitLevel - 1);
+      } catch (final RuntimeException | Error fromRollback) {
+        e.addSuppressed(fromRollback);
+      }
+      throw e;
+    }
   }
 
   /**

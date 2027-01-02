@@ -210,16 +210,24 @@ public class Statement extends SimpleNode {
 
   /**
    * Closes the implicit transaction {@link #beginImplicitTransaction} opened: committed when the statement completed,
-   * rolled back when it threw. Call from a {@code finally}. A no-op when {@code implicitTransaction} is false.
+   * rolled back when it threw, or when its commit is refused before it starts (a transaction marked rollback-only), which leaves it
+   * active for its owner to roll back (issue #16240). Call from a {@code finally}. A no-op when {@code implicitTransaction} is false.
    */
   protected static void endImplicitTransaction(final Database database, final boolean implicitTransaction,
       final boolean success) {
     if (!implicitTransaction)
       return;
-    if (success)
-      database.commit();
-    else
+    if (!success) {
       database.rollback();
+      return;
+    }
+    try {
+      database.commit();
+    } catch (final RuntimeException | Error e) {
+      if (database.isTransactionActive())
+        database.rollback();
+      throw e;
+    }
   }
 
   @Override

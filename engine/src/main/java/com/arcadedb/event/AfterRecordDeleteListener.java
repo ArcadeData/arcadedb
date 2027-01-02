@@ -26,6 +26,10 @@ import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
  * <p>
  * NOTE: the callback is invoked synchronously. For this reason the execution should be as fast as possible. Even with a fast implementation, using this
  * callback may cause a sensible slowdown of delete operations.
+ * <p>
+ * The callback runs inside the transaction of the operation, before its commit. In auto-transaction mode, with no transaction open, that is the implicit
+ * transaction of this one operation: what the callback writes is committed with it, and an exception thrown by the callback rolls it back. A transaction the
+ * callback begins must be ended by the callback.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  **/

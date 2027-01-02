@@ -359,6 +359,17 @@ public class RecordEventsRegistry implements RecordEvents {
     return true;
   }
 
+  /**
+   * Hands a record about to be updated to the captures of the materialized views, and to no other listener. They take the state before
+   * the update for the transaction it is part of, and skip one made with none active: an update that opens its own transaction does so
+   * after the BEFORE UPDATE listeners ran (issue #16240). One that already took the record ignores it.
+   */
+  public void captureBeforeUpdate(final Record record) {
+    for (final BeforeRecordUpdateListener listener : beforeUpdateListeners)
+      if (listener instanceof MaterializedViewChangeListener view)
+        view.onBeforeUpdate(record);
+  }
+
   public boolean onBeforeDelete(final Record record) {
     if (beforeDeleteListeners.isEmpty() || !isListenedRecord(record))
       return true;
