@@ -20,6 +20,7 @@ package com.arcadedb.server.http.handler;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import org.junit.jupiter.api.Test;
@@ -33,6 +34,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -211,6 +214,22 @@ class PostServerCommandHandlerIT extends BaseGraphServerTest {
   void databaseSettingCommandsCaseSensitivity(String command) throws Exception {
     HttpResponse<String> response = executeServerCommand(command);
     assertThat(response.statusCode()).isEqualTo(200);
+  }
+
+  /**
+   * Issue #15541: a setting no database reads was stored in the database's configuration.json, passwords included. Refused as
+   * ALTER DATABASE refuses it, whatever the spelling of the key.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "`arcadedb.ssl.keyStorePassword`", "SSL.keystorepassword", "arcadedb.server.name", "arcadedb.profile" })
+  void databaseSettingRefusesASettingOfAnotherScope(final String key) throws Exception {
+    final HttpResponse<String> response = executeServerCommand("set database setting graph " + key + " value15541");
+
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+    assertThat(response.body()).contains("cannot be set per database").doesNotContain("value15541");
+    final Database database = getServer(0).getDatabaseForOperator("graph");
+    assertThat(database.getConfiguration().hasValue(key.replace("`", ""))).isFalse();
+    assertThat(Files.readString(Path.of(database.getDatabasePath(), "configuration.json"))).doesNotContain("value15541");
   }
 
   /**

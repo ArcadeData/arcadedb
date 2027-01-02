@@ -484,6 +484,8 @@ public class TransactionIndexContext {
     final List<LSMTreeIndex> withLegacyKeys = indexesWithLegacyKeys(index);
     if (withLegacyKeys != null)
       checkUniqueLegacyKeys((LSMTreeIndex) index, key, withLegacyKeys);
+    if (searched instanceof final TypeIndex checked && checked.mayHoldEqualNumbersApart())
+      checkUniqueEqualNumbers(checked, null, key);
   }
 
   /**
@@ -690,6 +692,14 @@ public class TransactionIndexContext {
    */
   private boolean laneIndexStillExists(final String laneName) {
     return database.getSchema().existsIndex(laneIndexName(laneName));
+  }
+
+  /**
+   * How many operations {@link #addIndexKeyLock} has queued: only the difference across a call is read, to tell whether the call queued
+   * any. Not {@link #getTotalEntries()}, which stays the same when an operation takes the place of another one of its key.
+   */
+  int getQueuedOperations() {
+    return sequence;
   }
 
   public int getTotalEntries() {
@@ -1024,11 +1034,16 @@ public class TransactionIndexContext {
     return new HashMap<>(2);
   }
 
-  public void addIndexKeyLock(final IndexInternal index, IndexKey.IndexKeyOperation operation, final Object[] keysValues,
+  /**
+   * Queues an index change for the commit.
+   *
+   * @return whether the lanes hold one entry more: false when the change took the place of one queued earlier, or needs none
+   */
+  public boolean addIndexKeyLock(final IndexInternal index, IndexKey.IndexKeyOperation operation, final Object[] keysValues,
       final RID rid) {
     if (index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.SKIP && LSMTreeIndexAbstract.isKeyNull(keysValues))
       // NULL VALUES AND SKIP NUL VALUES
-      return;
+      return false;
 
     final String indexName = index.getName();
 
@@ -1050,7 +1065,7 @@ public class TransactionIndexContext {
       lane.add(new IndexKey(false, operation, keysValues, rid, sequence++));
       ++laneVersion;
       journalAppend(indexName, lane);
-      return;
+      return true;
     }
 
     TreeMap<ComparableKey, Map<IndexKey, IndexKey>> keys = indexEntries.get(indexName);
@@ -1183,6 +1198,7 @@ public class TransactionIndexContext {
     final IndexKey displaced = values.put(v, v);
     ++laneVersion;
     journalPut(indexName, keys, k, values, v, displaced);
+    return displaced == null;
   }
 
   /**
@@ -1682,6 +1698,46 @@ public class TransactionIndexContext {
   }
 
   /**
+   * The uniqueness of a number past 2^53 on a property nothing declares (issue #16337): an integer and the FLOAT holding the same number
+   * are one value, and the index can keep them under two texts, so the check on the key alone let both in. The other text is read in the
+   * committed index and in the entries this transaction queued, and a record found there is a duplicate only when the number it holds is
+   * the same: that text is also the one of another integer. A record this transaction deleted or changed no longer holds it.
+   * <p>
+   * Costs a look at the length of each key; one more lookup for the few numbers that have two texts, and the load of the two records
+   * when the other text has an entry.
+   *
+   * @param probe answers cheaply that the committed index has no entry for a key, null to ask the index itself
+   */
+  private void checkUniqueEqualNumbers(final TypeIndex index, final TypeIndex.KeyProbe probe, final IndexKey key) {
+    final List<Object[]> otherKeys = index.equalNumberStoredKeys(key.keyValues);
+    if (otherKeys == null)
+      return;
+    for (int i = 0; i < otherKeys.size(); i++) {
+      final Object[] otherKey = otherKeys.get(i);
+      if (probe == null || !probe.holdsNoEntryFor(otherKey))
+        try (final IndexCursor found = index.get(otherKey, -1)) {
+          while (found.hasNext())
+            refuseEqualNumber(index, key, otherKey, found.next().getIdentity());
+        }
+
+      final ComparableKey comparableKey = new ComparableKey(otherKey);
+      for (final Map.Entry<String, TreeMap<ComparableKey, Map<IndexKey, IndexKey>>> lane : indexEntries.entrySet()) {
+        final Map<IndexKey, IndexKey> pending = lane.getValue().get(comparableKey);
+        if (pending == null || uniquenessScopeOf(resolveIndex(lane.getKey())) != index)
+          continue;
+        for (final IndexKey entry : pending.values())
+          if (entry.operation != IndexKey.IndexKeyOperation.REMOVE)
+            refuseEqualNumber(index, key, otherKey, entry.rid);
+      }
+    }
+  }
+
+  private static void refuseEqualNumber(final TypeIndex index, final IndexKey key, final Object[] otherKey, final RID holder) {
+    if (!holder.equals(key.rid) && index.holdEqualNumbers(key.rid, key.keyValues, holder, otherKey))
+      throw new DuplicatedKeyException(index.getName(), Arrays.toString(key.keyValues), holder);
+  }
+
+  /**
    * Checks unique indexes integrity. Since a type index is composed by multiple bucket indexes, the deleted keys are first collected across all the indexes.
    * <p>
    * The check reads the committed state, whatever the isolation level of {@code tx} ({@link TransactionContext#releaseSnapshot()}),
@@ -1707,6 +1763,10 @@ public class TransactionIndexContext {
         final List<LSMTreeIndex> withLegacyKeys = indexesWithLegacyKeys(index);
         // once per index and commit, not per key: the lookup of the type and its index by properties
         final Index uniqueCheckIndex = uniqueCheckIndexOf(index, typeIndex);
+        // once per index and commit: null, and no cost per key, unless the index keys a property nothing declares
+        final TypeIndex equalNumbersIndex = uniqueCheckIndex instanceof final TypeIndex checked && checked.mayHoldEqualNumbersApart() ?
+            checked :
+            null;
         TypeIndex.KeyProbe probe = null;
         if (probing && uniqueCheckIndex instanceof final TypeIndex uniqueCheckTypeIndex)
           probe = probes.computeIfAbsent(uniqueCheckIndex, k -> uniqueCheckTypeIndex.newKeyProbe());
@@ -1727,6 +1787,8 @@ public class TransactionIndexContext {
               }
               if (withLegacyKeys != null)
                 checkUniqueLegacyKeys((LSMTreeIndex) index, entry, withLegacyKeys);
+              if (equalNumbersIndex != null)
+                checkUniqueEqualNumbers(equalNumbersIndex, probe, entry);
             }
           }
         }

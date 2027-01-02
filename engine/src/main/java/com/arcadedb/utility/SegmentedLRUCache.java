@@ -21,6 +21,7 @@ package com.arcadedb.utility;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.ToIntFunction;
 
 /**
  * Scan-resistant LRU cache (segmented LRU). A new entry enters a probationary segment and is promoted to the protected segment
@@ -28,7 +29,12 @@ import java.util.Map;
  * evicts other one-off keys instead of the entries the application keeps coming back to. The protected segment holds up to
  * {@value #PROTECTED_PERCENT}% of the capacity; a promotion that overflows it demotes its least recently used entry back to
  * probation. An entry needs a second hit to be protected, so one hit twice within a burst of more than the probation window (about
- * 20% of the capacity) of other new keys is still evicted. A capacity of 0 caches nothing. Null values are not cached (a null answer means a miss). Not thread safe: wrap access in a synchronized block.
+ * 20% of the capacity) of other new keys is still evicted. A capacity of 0 caches nothing. Null values are not cached (a null answer
+ * means a miss). Not thread safe: wrap access in a synchronized block.
+ * <p>
+ * The entries can be bounded by their total weight too, read off the key when an entry comes in, moves between the segments or
+ * leaves, never on a hit of a protected entry. The weight is split like the capacity: an entry heavier than the share of the
+ * protected segment stays in probation, and one that does not fit next to the protected entries is not cached and evicts nothing.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -37,10 +43,28 @@ public class SegmentedLRUCache<K, V> {
 
   private int                       capacity;
   private int                       protectedCapacity;
+  private final ToIntFunction<K>    weigher;
+  private final long                maxWeight;
+  private final long                protectedMaxWeight;
+  private long                      probationWeight;
+  private long                      protectedWeight;
   private final LinkedHashMap<K, V> probation;
   private final LinkedHashMap<K, V> protectedSegment;
 
+  /** A cache bounded by its number of entries only. */
   public SegmentedLRUCache(final int capacity) {
+    this(capacity, Long.MAX_VALUE, key -> 0);
+  }
+
+  /**
+   * @param capacity  the most entries to hold
+   * @param maxWeight the most the weights of the entries add up to
+   * @param weigher   the weight of an entry by its key: not negative, and always the same for equal keys
+   */
+  public SegmentedLRUCache(final int capacity, final long maxWeight, final ToIntFunction<K> weigher) {
+    this.weigher = weigher;
+    this.maxWeight = Math.max(0, maxWeight);
+    this.protectedMaxWeight = this.maxWeight / 100 * PROTECTED_PERCENT + this.maxWeight % 100 * PROTECTED_PERCENT / 100;
     setCapacity(capacity);
     this.probation = new LinkedHashMap<>(Math.max(16, (int) ((this.capacity - protectedCapacity) / 0.75) + 1), 0.75f, true);
     this.protectedSegment = new LinkedHashMap<>(Math.max(16, (int) (protectedCapacity / 0.75) + 1), 0.75f, true);
@@ -52,7 +76,8 @@ public class SegmentedLRUCache<K, V> {
     if (value != null)
       return value;
 
-    if (protectedCapacity == 0)
+    final int weight = weigher.applyAsInt(key);
+    if (protectedCapacity == 0 || weight > protectedMaxWeight)
       return probation.get(key);
 
     final V probationary = probation.remove(key);
@@ -60,11 +85,17 @@ public class SegmentedLRUCache<K, V> {
       return null;
 
     protectedSegment.put(key, probationary);
-    if (protectedSegment.size() > protectedCapacity) {
+    probationWeight -= weight;
+    protectedWeight += weight;
+    // ends before the entry just promoted, the last one: alone it fits
+    while (protectedSegment.size() > protectedCapacity || protectedWeight > protectedMaxWeight) {
       final Iterator<Map.Entry<K, V>> eldest = protectedSegment.entrySet().iterator();
       final Map.Entry<K, V> demoted = eldest.next();
+      final int demotedWeight = weigher.applyAsInt(demoted.getKey());
       probation.put(demoted.getKey(), demoted.getValue());
       eldest.remove();
+      protectedWeight -= demotedWeight;
+      probationWeight += demotedWeight;
     }
     return probationary;
   }
@@ -73,14 +104,26 @@ public class SegmentedLRUCache<K, V> {
     if (capacity == 0)
       return;
 
-    if (protectedSegment.containsKey(key))
+    // an entry replaced weighs the same: nothing has to leave
+    if (protectedSegment.containsKey(key)) {
       protectedSegment.put(key, value);
-    else
+      return;
+    }
+    if (probation.containsKey(key)) {
       probation.put(key, value);
+      return;
+    }
 
-    while (probation.size() + protectedSegment.size() > capacity) {
-      final Iterator<K> eldest = (probation.isEmpty() ? protectedSegment : probation).keySet().iterator();
-      eldest.next();
+    final int weight = weigher.applyAsInt(key);
+    if (weight > maxWeight - protectedWeight)
+      return;
+    probation.put(key, value);
+    probationWeight += weight;
+
+    // The protected segment never holds the whole capacity, so the eldest is always one of probation, and never the new entry
+    while (size() > capacity || probationWeight + protectedWeight > maxWeight) {
+      final Iterator<K> eldest = probation.keySet().iterator();
+      probationWeight -= weigher.applyAsInt(eldest.next());
       eldest.remove();
     }
   }
@@ -90,17 +133,31 @@ public class SegmentedLRUCache<K, V> {
   }
 
   public V remove(final K key) {
-    final V value = protectedSegment.remove(key);
-    return value != null ? value : probation.remove(key);
+    V value = protectedSegment.remove(key);
+    if (value != null)
+      protectedWeight -= weigher.applyAsInt(key);
+    else {
+      value = probation.remove(key);
+      if (value != null)
+        probationWeight -= weigher.applyAsInt(key);
+    }
+    return value;
   }
 
   public int size() {
     return probation.size() + protectedSegment.size();
   }
 
+  /** What the weights of the entries add up to, 0 for a cache bounded by its number of entries only. */
+  public long weight() {
+    return probationWeight + protectedWeight;
+  }
+
   public void clear() {
     probation.clear();
     protectedSegment.clear();
+    probationWeight = 0;
+    protectedWeight = 0;
   }
 
   /**

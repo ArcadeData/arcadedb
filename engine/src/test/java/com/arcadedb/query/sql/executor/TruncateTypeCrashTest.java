@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
@@ -90,6 +91,21 @@ class TruncateTypeCrashTest extends TestHelper {
     assertThat(CrashImages.scanCount(database, "Doc")).isZero();
     assertThat(definitions(database)).isEqualTo(before);
     assertThat(schema(database).getExtension(LocalSchema.PENDING_INDEX_REBUILD)).isNull();
+  }
+
+  /** Issue #16249: the death comes before the flush thread wrote any page of the indexes created again, which only the WAL holds. */
+  @Test
+  void everyImageOpensWithAllItsIndexesWhenOnlyTheWalHoldsTheirPages() throws Exception {
+    createIndexedType(database, "Doc");
+    final Map<String, Map<String, Object>> before = definitions(database);
+
+    final List<Image> images = new ArrayList<>();
+    ((DatabaseInternal) database).getPageManager()
+        .suspendFlushAndExecute(database, () -> images.addAll(truncateTakingImages("TRUNCATE TYPE Doc", RECORDS)));
+
+    assertThat(images).hasSize(1 + RECORDS / BATCH + 3);
+    for (final Image image : images)
+      assertOpensWithEveryIndex(image, before, "Doc");
   }
 
   @Test

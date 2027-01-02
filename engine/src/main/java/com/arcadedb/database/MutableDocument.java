@@ -25,6 +25,7 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Property;
@@ -77,6 +78,8 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   // #10955: set when the properties were loaded from stored content that did not fully decode, so the map lacks what could not be
   // read. Saving such a record would rewrite it without that data: the update is refused instead. Null when nothing was lost
   private   String              undecodableContent;
+  // What the running transaction accounts this record for, see TransactionHeap: it means nothing once that transaction ended
+  int                           transactionHeap;
 
   protected MutableDocument(final Database database, final DocumentType type, final RID rid) {
     super(database, type, rid, null);
@@ -550,12 +553,15 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   private void putProperty(final String name, final Object value) {
     if (isReservedName(name))
       setMetadata(name, value);
-    else
+    else {
+      // the value is converted to the type the property is declared as now (issue #16329)
+      useCurrentType();
       // a primitive array nested in a list or a map (what the HTTP params parser leaves at any depth) is stored as the list it
       // stands for, like the same value written as a literal or from Java (issue #10488); a query Result, as the value or nested
       // in it, as the record or the map it stands for, before the schema conversion sees it, so a declared property takes what an
       // undeclared one takes (issue #10737)
       map.put(name, convertValueToSchemaType(name, setTransformValue(Type.toRecordValue(value), name), type));
+    }
   }
 
   /**
@@ -724,6 +730,35 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     return this;
   }
 
+  /**
+   * This record as it is now, in an immutable record of the same identity that no later change of this one reaches: for who has to
+   * answer the content of this moment while the transaction goes on writing its working copy (issue #16124). The values of the EXTERNAL
+   * properties are in it too, not in a record of the paired bucket a later write can rewrite.
+   * <p>
+   * It is the same record to whoever compares identities, reads its edges or writes to it: {@link #modify()} on it answers the working
+   * copy of the transaction, and never builds on this content, which its bucket may never have held. It is neither cached by the
+   * transaction nor saved.
+   */
+  public ImmutableDocument snapshot() {
+    final boolean dirtyBefore = dirty;
+    final Binary content;
+    try {
+      if (type instanceof LocalDocumentType localType && localType.hasExternalProperties()) {
+        // The buffer names the records of the paired bucket: rendering the decoded properties writes the values instead
+        checkForLazyLoadingProperties();
+        dirty = true;
+      }
+      content = database.getSerializer().serializeForRead(database, this).getNotReusable();
+    } finally {
+      dirty = dirtyBefore;
+    }
+    content.rewind();
+    final ImmutableDocument snapshot = (ImmutableDocument) database.getRecordFactory()
+        .newImmutableRecord(database, type, rid, ListenerRewrittenBinary.of(content, null), null);
+    snapshot.markNotStoredContent();
+    return snapshot;
+  }
+
   @Override
   public void reload() {
     dirty = false;
@@ -777,8 +812,11 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * @param readBuffer     the buffer the record held when the snapshot was taken, null if it held none
    * @param dirtyBefore    whether the record was dirty then
    * @param assignedBefore whether a property had been assigned or removed then
+   * @param assignedAfterSaveBefore whether that had happened since the last save. One that had not is as its save left it, and so are the
+   *                                indexes, which the statement gave back: the commit has nothing to compare
    */
-  void restoreQueuedContent(final Binary snapshot, final Binary readBuffer, final boolean dirtyBefore, final boolean assignedBefore) {
+  void restoreQueuedContent(final Binary snapshot, final Binary readBuffer, final boolean dirtyBefore, final boolean assignedBefore,
+      final boolean assignedAfterSaveBefore) {
     // The prefix (the heads of a vertex, the endpoints of an edge) and the properties are read from the snapshot
     restoreContent(snapshot, dirtyBefore, assignedBefore);
     if (readBuffer == null)
@@ -794,8 +832,10 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       map = null;
       return;
     }
-    if (map != null && undecodableContent == null)
+    if (map != null && undecodableContent == null) {
       buffer = readBuffer;
+      assignedAfterSave = assignedAfterSaveBefore;
+    }
   }
 
   protected void checkForLazyLoadingProperties() {
@@ -922,6 +962,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * declared type (issue #14979). Only the written element is converted, never the rest of the collection.
    */
   public Object convertCollectionElement(final String name, final Object element) {
+    useCurrentType();
     final Property property = type != null ? type.getPolymorphicPropertyIfExists(name) : null;
     if (element == null || property == null || property.getOfType() == null)
       return element;

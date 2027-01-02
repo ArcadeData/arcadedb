@@ -18,8 +18,13 @@
  */
 package com.arcadedb.query.opencypher.executor;
 
+import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.query.opencypher.LinkedPatterns;
 import com.arcadedb.query.opencypher.planner.GatelessPlan;
 import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
+import com.arcadedb.query.opencypher.executor.steps.OptimizedOptionalStep;
+import com.arcadedb.query.opencypher.executor.steps.OptimizedSegmentStep;
+import com.arcadedb.query.opencypher.planner.SubqueryBodyPlanner;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
@@ -28,6 +33,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.log.LogManager;
@@ -54,6 +60,7 @@ import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
+import com.arcadedb.query.opencypher.executor.operators.EdgeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.EdgeTypeScan;
 import com.arcadedb.query.opencypher.executor.operators.GAVExpandAll;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
@@ -121,10 +128,12 @@ import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.StatementDeadlineScope;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.parser.ExplainResultSet;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -171,7 +180,8 @@ public class CypherExecutionPlan {
       MatchNodeStep.class, MatchRelationshipStep.class, ZeroLengthPathStep.class, AcyclicPathCheckStep.class,
       OptionalMatchStep.class, FilterPropertiesStep.class, UnwindStep.class, WithStep.class, ProjectReturnStep.class,
       VariableProjectionStep.class, AggregationStep.class, GroupByAggregationStep.class, OrderByStep.class, SkipStep.class,
-      LimitStep.class, FinalProjectionStep.class, SeededBindingsStep.class);
+      LimitStep.class, FinalProjectionStep.class, SeededBindingsStep.class, OptimizedSegmentStep.class,
+      OptimizedOptionalStep.class);
 
   /**
    * How much smaller than its label an index seek's estimated rows must be for a count to be left to the ordinary plan rather than
@@ -233,6 +243,35 @@ public class CypherExecutionPlan {
     return this;
   }
 
+  /** Who plans the subquery bodies of the statement when this plan is the one of the whole statement (#15593). */
+  private SubqueryBodyPlanner bodyPlanner = SubqueryBodyPlanner.DEFAULT;
+
+  /**
+   * Whether this plan counts a part of a disconnected pattern, which runs with a seed row as a body does and is none: its statement is
+   * made again for each execution, so planning it would cost each of them and leave a plan in the cache nothing finds again.
+   */
+  private boolean countPart;
+
+  /**
+   * Sets who plans the subquery bodies of the statement, before the plan is run.
+   *
+   * @return this plan
+   */
+  public CypherExecutionPlan withBodyPlanner(final SubqueryBodyPlanner planner) {
+    this.bodyPlanner = planner;
+    return this;
+  }
+
+  /**
+   * The plans of the runs of MATCH clauses of this body, for a seed row of the names {@link #seededPlanNames} (#15593). Set only under
+   * {@link SubqueryPlans}, like {@link #seededChain}.
+   */
+  private PhysicalPlan seededPlan;
+  private Set<String>  seededPlanNames;
+  /** Whether {@link #seededPlan} was made with no Graph Analytical View to read, and the epoch of the plan cache it was made in. */
+  private boolean      seededPlanWithoutViews;
+  private long         seededPlanEpoch;
+
   /** False when the steps of this plan, and of the plans nested in it, take no node from a Graph Analytical View (issue #15997). */
   private boolean viewNodes = true;
 
@@ -249,25 +288,30 @@ public class CypherExecutionPlan {
 
   /**
    * The step chain the last seeded run of this body built, kept to run the next outer row of the same statement execution on
-   * (issue #12136). Set only under {@link SubqueryPlans}, so only for a statement that cannot write, and only for a chain
+   * (issue #12136). Set only where {@link SubqueryPlans#runsChainsAgain}, so for a statement that cannot write, and only for a chain
    * {@link #canRunAgain} accepts. Read and written by the thread the statement runs on.
    */
   private SeededChain seededChain;
   /**
    * The seed names for which {@link #tryCountRowsPushDown} found no push-down, so the next outer row skips asking again
-   * (issue #12136). Under {@link SubqueryPlans} only, like {@link #seededChain}.
+   * (issue #12136). For a statement that cannot write only, like {@link #seededChain}.
    */
   private Set<String> countRowsPushDownDeclinedFor;
   /** The branch plans of a UNION body, built on its first seeded run and run again for every later one (issue #12136). */
   private List<CypherExecutionPlan> seededBranchPlans;
+  /**
+   * Built with {@link #seededBranchPlans}: the queries of branch {@code i} are the ones from {@code [i]} to {@code [i + 1]}
+   * (excluded) of {@link UnionStatement#getLeafQueries}, more than one when the branch is a braced UNION (issue #16026).
+   */
+  private int[] seededBranchLeaves;
   /**
    * For the body of a {@code CALL { }}: the predicates of the enclosing statement in force where the body starts, which selected
    * the records a write of the body targets (issue #12593). Null for a statement of its own.
    */
   private SelectionPredicates enclosingSelection;
   /**
-   * For a UNION body whose branches import different outer variables: the enclosing predicates branch {@code i} sees, in place of
-   * {@link #enclosingSelection} (issue #14991). Null otherwise.
+   * For a UNION body whose branches import different outer variables: the enclosing predicates query {@code i} of
+   * {@link UnionStatement#getLeafQueries} sees, in place of {@link #enclosingSelection} (issue #14991). Null otherwise.
    */
   private SelectionPredicates[] branchEnclosingSelections;
 
@@ -461,16 +505,15 @@ public class CypherExecutionPlan {
   /**
    * The columns this statement declares, in order, by the rule Bolt and HTTP announce them with ({@link ReturnScope#declaredColumns}):
    * its RETURN items, or the fields a standalone CALL yields. {@code null} when they are not known before it runs (a write with no
-   * RETURN, a {@code RETURN *} over a scope only the run knows, a CALL of a procedure not known without an explicit YIELD) and for a
-   * {@code UNION}, whose branches answer for themselves. Read from the statement once, on the first call: a plan a cache keeps
-   * and runs again does not walk the statement on every run.
+   * RETURN, a {@code RETURN *} over a scope only the run knows, a CALL of a procedure not known without an explicit YIELD). A
+   * {@code UNION}, which can be a branch of another one, declares those of its first branch, the order it answers its rows in. Read
+   * from the statement once, on the first call: a plan a cache keeps and runs again does not walk the statement on every run.
    */
   @SuppressWarnings("unchecked")
   public List<String> declaredColumns() {
     Object columns = declaredColumns;
     if (columns == null) {
-      final List<String> declared =
-          statement == null || statement instanceof UnionStatement ? null : ReturnScope.declaredColumns(statement);
+      final List<String> declared = statement == null ? null : ReturnScope.declaredColumns(statement);
       columns = declared != null ? List.copyOf(declared) : NO_DECLARED_COLUMNS;
       declaredColumns = columns;
     }
@@ -595,7 +638,7 @@ public class CypherExecutionPlan {
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
     inheritGraphViewPins(context, outerContext);
-    SubqueryPlans.install(context, outerContext, statement);
+    SubqueryPlans.install(context, outerContext, statement, bodyPlanner);
     // A branch of a write UNION shares the label replacements of the whole statement: a later branch's label write deletes
     // the records the rows of an earlier branch hold, and the UNION redirects them with that map (issue #10614)
     if (outerContext != null && !statement.isReadOnly() && LabelReplacements.existing(outerContext) != null)
@@ -636,6 +679,18 @@ public class CypherExecutionPlan {
       return new IteratorResultSet(new ArrayList<ResultInternal>().iterator());
     }
 
+    final StatementDeadlineScope.Scope outerScope = StatementDeadlineScope.enter(context);
+    final ResultSet rows;
+    try {
+      rows = runSteps(rootStep, context);
+    } finally {
+      StatementDeadlineScope.exit(outerScope);
+    }
+    // The rows of a write are held already, those of a read are produced while they are iterated
+    return statement.isReadOnly() ? StatementDeadlineScope.bind(context, rows) : rows;
+  }
+
+  private ResultSet runSteps(final AbstractExecutionStep rootStep, final BasicCommandContext context) {
     // Execute the step chain
     final ResultSet resultSet;
     try {
@@ -792,18 +847,23 @@ public class CypherExecutionPlan {
   /**
    * Makes a nested plan read the graph views through the pins of the statement it is part of, and a top-level plan open that
    * statement's scope (issue #10415): every operator of the statement, the nested plans' included, then reads one snapshot of
-   * each view however many times it is rebuilt meanwhile. A plan that takes no node from a view narrows the scope for itself and
-   * the plans nested in it (issue #15997).
+   * each view however many times it is rebuilt meanwhile, until the statement itself commits (issue #15593). A plan that takes
+   * no node from a view narrows the scope for itself and the plans nested in it (issue #15997).
    */
   private void inheritGraphViewPins(final BasicCommandContext context, final CommandContext outerContext) {
     final GraphViewPins outerPins = outerContext != null ? outerContext.getGraphViewPins() : null;
-    final GraphViewPins pins = outerPins != null ? outerPins : new GraphViewPins();
+    final GraphViewPins pins = outerPins != null ? outerPins.forBody() : new GraphViewPins();
     context.setGraphViewPins(viewNodes ? pins : pins.withholdingNodes());
   }
 
   /** Whether the plan holds the optimizer's plans of runs of MATCH clauses, which steps of the chain run (#15769). */
   private boolean hasSegmentPlans() {
     return physicalPlan != null && physicalPlan.hasSegments();
+  }
+
+  /** Whether the statement runs on {@link #getPhysicalPlan}, all of it or some of its runs of MATCH clauses. */
+  public boolean runsPhysicalPlan() {
+    return hasSegmentPlans() || canUseOptimizedPhysicalPlan();
   }
 
   private boolean canUseOptimizedPhysicalPlan() {
@@ -838,8 +898,9 @@ public class CypherExecutionPlan {
   }
 
   /**
-   * {@link #setEnclosingSelection}, for a UNION body whose branches see different outer variables: branch {@code i} checks its
-   * writes against {@code perBranch[i]}, the enclosing predicates on the variables that branch imports (issue #14991).
+   * {@link #setEnclosingSelection}, for a UNION body whose branches see different outer variables: query {@code i} of
+   * {@link UnionStatement#getLeafQueries} checks its writes against {@code perBranch[i]}, the enclosing predicates on the variables
+   * that query imports (issue #14991).
    */
   public void setBranchEnclosingSelections(final SelectionPredicates[] perBranch) {
     this.branchEnclosingSelections = perBranch;
@@ -860,11 +921,25 @@ public class CypherExecutionPlan {
 
   /**
    * {@link #executeWithSeedRow(Result, CommandContext, int)} for a UNION body whose branches each see their own outer
-   * variables: branch {@code i} runs seeded with {@code branchSeedRows[i]}. A {@code CALL { }} with implicit scope imports
-   * into a branch only what that branch's own importing {@code WITH} names (issue #14991).
+   * variables: query {@code i} of {@link UnionStatement#getLeafQueries} runs seeded with {@code branchSeedRows[i]}. A
+   * {@code CALL { }} with implicit scope imports into a branch only what that branch's own importing {@code WITH} names
+   * (issue #14991).
    */
   public ResultSet executeWithBranchSeedRows(final Result[] branchSeedRows, final CommandContext outerContext, final int batchSize) {
     return executeWithSeedRows(branchSeedRows[0], branchSeedRows, outerContext, batchSize);
+  }
+
+  /** Runs one branch of a UNION body, handing a braced UNION the seed rows of the queries it combines (issue #16026). */
+  private ResultSet executeSeededBranch(final int branch, final Result seedRow, final Result[] branchSeedRows,
+      final CommandContext outerContext, final int batchSize) {
+    final CypherExecutionPlan plan = seededBranchPlans.get(branch);
+    if (branchSeedRows == null)
+      return plan.executeWithSeedRow(seedRow, outerContext, batchSize);
+    final int from = seededBranchLeaves[branch];
+    if (plan.statement instanceof UnionStatement)
+      return plan.executeWithBranchSeedRows(Arrays.copyOfRange(branchSeedRows, from, seededBranchLeaves[branch + 1]), outerContext,
+          batchSize);
+    return plan.executeWithSeedRow(branchSeedRows[from], outerContext, batchSize);
   }
 
   private ResultSet executeWithSeedRows(final Result seedRow, final Result[] branchSeedRows, final CommandContext outerContext,
@@ -874,14 +949,23 @@ public class CypherExecutionPlan {
       if (seededBranchPlans == null) {
         final List<CypherStatement> branches = unionStmt.getQueries();
         final List<CypherExecutionPlan> plans = new ArrayList<>(branches.size());
+        final int[] leaves = new int[branches.size() + 1];
         for (int i = 0; i < branches.size(); i++) {
+          leaves[i + 1] = leaves[i] + (branches.get(i) instanceof UnionStatement nested ? nested.getLeafQueries().size() : 1);
           final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branches.get(i), parameters, configuration, null,
               expressionEvaluator).withSeedGlobalToBody(seedGlobalToBody)
               .withViewNodes(viewNodes && !unionStmt.anotherBranchWrites(branches.get(i)));
-          CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.SEEDED_UNION_BRANCH, branches.get(i));
-          branchPlan.setEnclosingSelection(branchEnclosingSelections != null ? branchEnclosingSelections[i] : enclosingSelection);
+          if (SubqueryPlans.of(outerContext) == null)
+            CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.SEEDED_UNION_BRANCH, branches.get(i));
+          if (branchEnclosingSelections == null)
+            branchPlan.setEnclosingSelection(enclosingSelection);
+          else if (branches.get(i) instanceof UnionStatement)
+            branchPlan.setBranchEnclosingSelections(Arrays.copyOfRange(branchEnclosingSelections, leaves[i], leaves[i + 1]));
+          else
+            branchPlan.setEnclosingSelection(branchEnclosingSelections[leaves[i]]);
           plans.add(branchPlan);
         }
+        seededBranchLeaves = leaves;
         seededBranchPlans = plans;
       }
       final List<CypherExecutionPlan> branchPlans = seededBranchPlans;
@@ -909,18 +993,23 @@ public class CypherExecutionPlan {
         // ...and the nodes and relationships the statement created, which its outer clauses may still write (issue #14551)
         CreatedReadonlyRecords.inherit(ctx, outerContext);
       }
-      final UnionStep unionStep = new UnionStep(branchPlans, removeDuplicates,
-          i -> branchPlans.get(i).executeWithSeedRow(branchSeedRows == null ? seedRow : branchSeedRows[i], outerContext, batchSize), ctx);
+      // The body runs again for the next outer row: a branch that writes then writes after the rows of every branch of this run
+      final int branchesToLoad = statement.isReadOnly() ? 0 : branchPlans.size();
+      final UnionStep unionStep = new UnionStep(branchPlans, removeDuplicates, branchesToLoad,
+          i -> executeSeededBranch(i, seedRow, branchSeedRows, outerContext, batchSize), ctx);
       return unionStep.syncPull(ctx, batchSize);
     }
 
     final Set<String> seedNames = seedRow.getPropertyNames();
     // The chain an earlier outer row of this statement built, run again for this one (issue #12136)
-    final SubqueryPlans subqueryPlans = statement.isReadOnly() ? SubqueryPlans.of(outerContext) : null;
+    final SubqueryPlans plans = SubqueryPlans.of(outerContext);
+    final SubqueryPlans subqueryPlans = plans != null && plans.runsChainsAgain() ? plans : null;
     final SeededChain reusable = seededChain;
     if (subqueryPlans != null && reusable != null && reusable.serves(seedNames, outerContext)) {
       subqueryPlans.chainReused();
       reusable.seedStep.seed(seedRow);
+      if (!statement.isReadOnly())
+        MatchedContent.of(reusable.context).bodyRuns(statement.getClausesInOrder());
       return reusable.rootStep.syncPull(reusable.context, batchSize);
     }
 
@@ -946,14 +1035,18 @@ public class CypherExecutionPlan {
       HeldCollectionRefresher.inherit(context, outerContext);
       // ...and the record of what the statement created, which the body and the outer clauses write alike (issue #14551)
       CreatedReadonlyRecords.inherit(context, outerContext);
+      // ...and what the records the statement writes held before, which selected the rows of the outer clauses (issue #16158)
+      MatchedContent.inherit(context, outerContext);
+      MatchedContent.of(context).bodyRuns(statement.getClausesInOrder());
     }
     inheritCommandDeadline(context, outerContext);
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
     inheritGraphViewPins(context, outerContext);
-    SubqueryPlans.install(context, outerContext, statement);
+    SubqueryPlans.install(context, outerContext, statement, bodyPlanner);
     // A CALL { ... } IN TRANSACTIONS in a body that a batch runs is not the statement's outermost one (issue #13872)
     SubqueryStep.inheritInsideBatch(context, outerContext);
+    CommittedContent.inherit(context, outerContext);
 
     final SeedRowStep seedStep = new SeedRowStep(context);
     seedStep.seed(seedRow);
@@ -964,7 +1057,8 @@ public class CypherExecutionPlan {
     final AbstractExecutionStep rootStep;
     if (clausesInOrder != null && !clausesInOrder.isEmpty())
       rootStep = stepBuilder.buildExecutionStepsWithOrder(context, clausesInOrder, seedStep, correlation, seedNames,
-          seedGlobalToBody ? seedStep::currentSeed : null);
+          seedGlobalToBody ? seedStep::currentSeed : null,
+          plans != null && !countPart ? () -> seededPlan(plans, seedNames, context) : null);
     else
       rootStep = seedStep; // Fallback: just return the seed
 
@@ -978,6 +1072,29 @@ public class CypherExecutionPlan {
     }
 
     return rootStep.syncPull(context, batchSize);
+  }
+
+  /**
+   * The plans of the runs of MATCH clauses of this body for the outer row at hand. What a statement writes for one outer row can end the
+   * plan of the row before (#15593): its transaction holds changes, which no view shows, or a CREATE made the type the body reads.
+   */
+  private PhysicalPlan seededPlan(final SubqueryPlans plans, final Set<String> seedNames, final CommandContext context) {
+    // Of a branch of a UNION next to one that writes, and of what is nested in it, no hop reads a view (#15961)
+    final boolean readsViews = !GraphViewPins.withholdsNodes(context);
+    if (seededPlan != null && seedNames.equals(seededPlanNames) && (plans.runsChainsAgain()
+        || seededPlanEpoch == database.getCypherPlanCache().getInvalidationEpoch()
+        && seededPlanWithoutViews == (!readsViews || GraphTraversalProviderRegistry.isAnyProviderWithheld(database))
+        && !seededPlan.readsAnUnavailableView()))
+      return seededPlan;
+
+    // Read before the body is planned: what changes meanwhile ends the plan
+    final long epoch = database.getCypherPlanCache().getInvalidationEpoch();
+    final boolean withoutViews = !readsViews || GraphTraversalProviderRegistry.isAnyProviderWithheld(database);
+    seededPlan = plans.getBodyPlanner().plan(database, statement, parameters, seedNames, seedGlobalToBody, readsViews);
+    seededPlanNames = Set.copyOf(seedNames);
+    seededPlanEpoch = epoch;
+    seededPlanWithoutViews = withoutViews;
+    return seededPlan;
   }
 
   /** Whether every step from {@code rootStep} down to the seed is one {@link #RE_RUNNABLE_STEPS} names. */
@@ -1110,7 +1227,8 @@ public class CypherExecutionPlan {
       return null;
 
     // Declined for an earlier outer row with the same names, and the values cannot change that (issue #12136)
-    final SubqueryPlans subqueryPlans = SubqueryPlans.of(outerContext);
+    final SubqueryPlans plans = SubqueryPlans.of(outerContext);
+    final SubqueryPlans subqueryPlans = plans != null && plans.runsChainsAgain() ? plans : null;
     if (subqueryPlans != null && seedRow != null && seedRow.getPropertyNames().equals(countRowsPushDownDeclinedFor))
       return null;
 
@@ -1266,10 +1384,9 @@ public class CypherExecutionPlan {
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
     inheritGraphViewPins(context, outerContext);
-    SubqueryPlans.install(context, outerContext, statement);
+    SubqueryPlans.install(context, outerContext, statement, bodyPlanner);
 
-    final UnionStep unionStep =
-        new UnionStep(unionSubqueryPlans, unionRemoveDuplicates, context);
+    final UnionStep unionStep = newUnionStep(context);
 
     if (profile != null) {
       profile.rootStep = unionStep;
@@ -1301,6 +1418,12 @@ public class CypherExecutionPlan {
     // mirroring the non-union write path above.
     rows.setStatistics(unionStep.getAggregatedStatistics());
     return rows;
+  }
+
+  /** The step that runs the branches of this statement-level UNION. */
+  private UnionStep newUnionStep(final CommandContext context) {
+    final int branchesToLoad = statement instanceof UnionStatement union ? union.lastWritingBranch() : 0;
+    return new UnionStep(unionSubqueryPlans, unionRemoveDuplicates, branchesToLoad, context);
   }
 
   /**
@@ -1664,9 +1787,10 @@ public class CypherExecutionPlan {
     installCommandDeadline(context, null);
     context.setProfiling(true);
     context.openGraphViewPins();
-    SubqueryPlans.install(context, null, statement);
+    SubqueryPlans.install(context, null, statement, bodyPlanner);
 
     final HeldRows results = new HeldRows(OperationHeapLimit.of(context, "PROFILE result"));
+    final StatementDeadlineScope.Scope outerScope = StatementDeadlineScope.enter(context);
     try {
       AbstractExecutionStep rootStep = null;
       boolean countPushedDown = false;
@@ -1679,8 +1803,7 @@ public class CypherExecutionPlan {
       // around the statement rolls back what was written before it. It used to be caught into the profile text, which
       // answered a failed write with no rows and no error and let its writes commit (issue #10252); Neo4j's PROFILE fails too
       if (unionSubqueryPlans != null && !unionSubqueryPlans.isEmpty()) {
-        final UnionStep unionStep =
-            new UnionStep(unionSubqueryPlans, unionRemoveDuplicates, context);
+        final UnionStep unionStep = newUnionStep(context);
         if (!statement.isReadOnly())
           shareLabelReplacementsWithBranches(context, null);
         try (final ResultSet resultSet = unionStep.syncPull(context, AbstractExecutionStep.DEFAULT_FETCH_RECORDS_PER_PULL)) {
@@ -1738,6 +1861,8 @@ public class CypherExecutionPlan {
       // The rows kept so far are not answered to anyone: their heap goes back now, not when the garbage collector finds the context
       results.close();
       throw e;
+    } finally {
+      StatementDeadlineScope.exit(outerScope);
     }
   }
 
@@ -2020,6 +2145,8 @@ public class CypherExecutionPlan {
         return scan.getVariable();
       if (root instanceof EdgeTypeScan scan)
         return scan.parallelVariable();
+      if (root instanceof EdgeIndexSeek seek)
+        return seek.parallelVariable();
       // An adaptive range scan that may give way to a label scan, which then runs in the workers (issue #11873)
       return root instanceof NodeIndexRangeScan rangeScan && rangeScan.mayServeInParallel() ? rangeScan.getVariable() : null;
     }
@@ -2036,6 +2163,8 @@ public class CypherExecutionPlan {
         return scan.newStep(ctx).planParallelRows(ctx, filters);
       // A range read to decide and then served sequentially hands this step the rows that serve it, so the range is read
       // once (issue #13761); close() closes them whether or not they were pulled
+      if (root instanceof EdgeIndexSeek seek)
+        return seek.planParallelRows(ctx, filters, rows -> operatorResults = rows);
       return root instanceof NodeIndexRangeScan rangeScan ?
           rangeScan.planParallelRows(ctx, filters, skipInScan, rows -> operatorResults = rows) : null;
     }
@@ -2064,6 +2193,9 @@ public class CypherExecutionPlan {
   boolean isAnyEdgeTypeUnidirectional(final List<String> edgeTypeNames) {
     if (edgeTypeNames == null || edgeTypeNames.isEmpty())
       return false;
+    if (DatabaseLinks.hasLinks(database))
+      // ONE A LINKED DATABASE STORES IS KNOWN HERE BY THE VERTEX IT ENDS IN
+      return !LinkedPatterns.areStoredElsewhere(database.getSchema(), edgeTypeNames);
     for (final String typeName : edgeTypeNames)
       if (database.getSchema().existsType(typeName)
           && database.getSchema().getType(typeName) instanceof EdgeType et
@@ -2439,6 +2571,9 @@ public class CypherExecutionPlan {
     final String alias = countPushDownAlias(countRowsMode);
     if (alias == null || !isMatchReturnOnlyStatement())
       return null;
+    if (DatabaseLinks.hasLinks(database))
+      // The operators below count from the buckets and the statistics of this database, and an edge can end in a linked one
+      return null;
     final List<CypherStatement> parts = DisconnectedCountParts.split(statement, hopEdges::hopsCanMatchTheSameEdge);
     if (parts == null)
       return null;
@@ -2447,6 +2582,7 @@ public class CypherExecutionPlan {
     for (final CypherStatement part : parts) {
       final CypherExecutionPlan partPlan = new CypherExecutionPlan(database, part, parameters, configuration, null,
           expressionEvaluator);
+      partPlan.countPart = true;
       CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.DISCONNECTED_COUNT_PART, part);
       counted.add(new ProductCountStep.Part() {
         @Override
@@ -2613,6 +2749,9 @@ public class CypherExecutionPlan {
       final SeedCorrelation correlation) {
     final String alias = countPushDownAlias(countRowsMode);
     if (alias == null || !isMatchReturnOnlyStatement())
+      return null;
+    if (DatabaseLinks.hasLinks(database))
+      // The operators below count from the buckets and the statistics of this database, and an edge can end in a linked one
       return null;
 
     // Every operator below counts walks over edges: the edge count takes one hop, the chain at least one, the anti-join
@@ -2866,6 +3005,8 @@ public class CypherExecutionPlan {
    */
   private static boolean typeIsProvablyEmpty(final Database db, final String name) {
     final Schema schema = db.getSchema();
+    if (DatabaseLinks.hasLinks(schema))
+      return false;
     if (!schema.existsType(name))
       return true;
 

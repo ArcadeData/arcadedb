@@ -23,9 +23,11 @@ import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IteratorResultSet;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
 
@@ -42,6 +44,12 @@ import java.util.NoSuchElementException;
  * {@link #execute} takes them from there.
  */
 public class InputRows extends AbstractPhysicalOperator {
+  /**
+   * The name an input row of an {@code OPTIONAL MATCH} holds its place in the input under, so that the rows made of it tell which one
+   * they are a match of (#15593). It starts with blanks, as every name the planner makes up does, and never leaves the clause.
+   */
+  public static final String ROW_NUMBER = "  __input_row";
+
   private static final String KEY_PREFIX = "cypher.inputRows.";
   /**
    * The rows a segment whose pattern holds no node of the input is costed for (#15778): nothing before it has an estimate to hand on,
@@ -54,6 +62,7 @@ public class InputRows extends AbstractPhysicalOperator {
   private final String         key;
   private final String[]       nodes;
   private final TargetLabels[] labels;
+  private final boolean        startsTheStatement;
 
   /**
    * @param segment       the position of the first MATCH clause of the run in the statement, which keys its input rows
@@ -62,13 +71,24 @@ public class InputRows extends AbstractPhysicalOperator {
    * @param estimatedRows the number of input rows the plan was costed for
    */
   public InputRows(final int segment, final String[] nodes, final TargetLabels[] labels, final double estimatedRows) {
+    this(segment, nodes, labels, estimatedRows, false);
+  }
+
+  private InputRows(final int segment, final String[] nodes, final TargetLabels[] labels, final double estimatedRows,
+      final boolean startsTheStatement) {
     super(estimatedRows, (long) Math.max(1, estimatedRows));
+    this.startsTheStatement = startsTheStatement;
     if (nodes.length != labels.length)
       throw new IllegalArgumentException("One label test per node: " + nodes.length + " nodes, " + labels.length + " tests");
     this.segment = segment;
     this.key = keyOf(segment);
     this.nodes = nodes;
     this.labels = labels;
+  }
+
+  /** The one empty row a statement starts from, for a run of MATCH clauses with no clause before it (#16375). */
+  public static InputRows ofTheStart(final int segment) {
+    return new InputRows(segment, new String[0], new TargetLabels[0], 1, true);
   }
 
   /** Leaves the input rows of one execution of the run of MATCH clauses starting at {@code segment} in its context. */
@@ -87,6 +107,8 @@ public class InputRows extends AbstractPhysicalOperator {
 
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
+    if (startsTheStatement)
+      return new IteratorResultSet(List.<Result>of(new ResultInternal()).iterator());
     final ResultSet source = context.getCachedValue(key) instanceof ResultSet rows ? rows : null;
     if (source == null)
       return new IteratorResultSet(Collections.emptyIterator());

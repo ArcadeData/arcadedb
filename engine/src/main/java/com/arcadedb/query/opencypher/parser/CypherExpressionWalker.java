@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.parser;
 
+import com.arcadedb.query.opencypher.DeferredPatternChecks.InlinePropertyCheck;
 import com.arcadedb.query.opencypher.ast.AllReduceExpression;
 import com.arcadedb.query.opencypher.ast.ArithmeticExpression;
 import com.arcadedb.query.opencypher.ast.BooleanCoercionExpression;
@@ -141,6 +142,14 @@ public final class CypherExpressionWalker {
     }
 
     /**
+     * Called for each pattern handed to {@link #visitPattern}, once the expressions nested inside it were visited: for a check that
+     * takes the names of the pattern as bound in what follows it, but not in its own inline properties, which are evaluated ahead of it.
+     */
+    default void leavePattern(final PathPattern pattern) {
+      // Most visitors keep no names from one pattern to the next.
+    }
+
+    /**
      * Called once per predicate node the walk reaches - the condition of a {@code WHERE}, an inline pattern
      * predicate, and every predicate nested inside one. {@link #visit} does not see these: a
      * {@link BooleanExpression} is not an {@link Expression}, and the walk descends through a predicate into the
@@ -210,6 +219,14 @@ public final class CypherExpressionWalker {
      * is right for a check that carries no positional state.
      */
     default Visitor forLocalBindings(final String... variables) {
+      return this;
+    }
+
+    /**
+     * Called before the walk descends into a pattern comprehension: the names its pattern binds are bound in it only. Returning
+     * {@code this} is right for a check that keeps no names from one pattern to the next.
+     */
+    default Visitor forPatternComprehension() {
       return this;
     }
 
@@ -384,6 +401,8 @@ public final class CypherExpressionWalker {
       if (callClause.getArguments() != null)
         for (final Expression argument : callClause.getArguments())
           walk(argument, before);
+      if (callClause.getFilter() != null)
+        walk(callClause.getFilter(), after);
       if (callClause.getYieldWhere() != null)
         walk(callClause.getYieldWhere().getConditionExpression(), after);
     }
@@ -544,9 +563,10 @@ public final class CypherExpressionWalker {
     case BooleanWrapperExpression wrapper -> walk(wrapper.getBooleanExpression(), visitor);
     case ComparisonExpressionWrapper wrapper -> walk(wrapper.getComparison(), visitor);
     case PatternComprehensionExpression comprehension -> {
-      walk(comprehension.getPathPattern(), visitor);
-      walk(comprehension.getWhereExpression(), visitor);
-      walk(comprehension.getMapExpression(), visitor);
+      final Visitor local = visitor.forPatternComprehension();
+      walk(comprehension.getPathPattern(), local);
+      walk(comprehension.getWhereExpression(), local);
+      walk(comprehension.getMapExpression(), local);
     }
     case ShortestPathExpression shortestPath -> walk(shortestPath.getPathPattern(), visitor);
     case ExistsExpression exists -> walkNested(exists.getParsedSubquery(), visitor);
@@ -594,6 +614,7 @@ public final class CypherExpressionWalker {
       walkAll(labelCheck.getDynamicLabels(), visitor);
     }
     case IsTypedExpression typed -> walk(typed.getValueExpression(), visitor);
+    case InlinePropertyCheck check -> walk(check.expected(), visitor);
     case IsNormalizedExpression normalized -> walk(normalized.getValueExpression(), visitor);
     case BooleanCoercionExpression coercion -> walk(coercion.getExpression(), visitor);
     case PatternPredicateExpression pattern -> walk(pattern.getPathPattern(), visitor);
@@ -638,6 +659,8 @@ public final class CypherExpressionWalker {
           walk(group.getInnerWhere(), visitor);
         }
       }
+
+    visitor.leavePattern(pattern);
   }
 
   /**

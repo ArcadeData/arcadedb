@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -835,9 +836,10 @@ public class OpenCypherMatchEnhancementsTest {
     }
   }
 
-  // Issue #3216: UNWIND + MATCH (a),(b) WHERE ID-pair filter + MERGE must execute quickly per row, on the optimizer and, behind a CALL, on the steps.
+  // Issue #3216: UNWIND + MATCH (a),(b) WHERE ID-pair filter + MERGE must execute quickly per row, on the optimizer and, behind
+  // LegacySteps.FIRST_CLAUSE, on the steps.
   @ParameterizedTest
-  @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+  @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
   void issue3216_unwindMatchMergeWithIdFilter(final String clauseBefore) {
     final Database db = new DatabaseFactory("./target/databases/issue-3216-unwind").create();
     try {

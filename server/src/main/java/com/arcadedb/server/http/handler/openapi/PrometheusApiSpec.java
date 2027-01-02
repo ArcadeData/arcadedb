@@ -123,6 +123,8 @@ public class PrometheusApiSpec implements OpenApiContributor {
 
     final ApiResponse success = new ApiResponse();
     success.setDescription("Snappy-compressed protobuf ReadResponse");
+    success.addHeaderObject("X-ArcadeDB-Truncated", SpecBuilders.stringHeader(
+        "Sent with the value true when the resultSetLimit of the user's groups cut the response"));
     final MediaType mediaType = new MediaType();
     mediaType.setSchema(new Schema<>().type("string").format("binary"));
     success.setContent(new Content().addMediaType(PROTOBUF, mediaType));
@@ -319,11 +321,20 @@ public class PrometheusApiSpec implements OpenApiContributor {
     final Schema<Object> schema = SpecBuilders.object("Prometheus query response");
     schema.addProperty("status", successStatus());
     schema.addProperty("data", data);
+    addTruncation(schema);
     // The Prometheus envelope is two members and PromQLResponseFormatter writes both on every 200; the
     // vocabulary of 'status' is closed and is what tells the success envelope from the error one (issue #7578,
     // #7579).
     schema.setRequired(List.of("status", "data"));
     return schema;
+  }
+
+  /** The two members a success envelope carries only when its answer was cut. */
+  private void addTruncation(final Schema<Object> schema) {
+    schema.addProperty("truncated", SpecBuilders.bool(
+        "Present, and true, when the 'resultSetLimit' of the user's groups cut the answer"));
+    schema.addProperty("warnings", SpecBuilders.arrayOf(SpecBuilders.string("Warning"),
+        "Present when the answer was cut, and says why"));
   }
 
   /** The {@code status} of a successful Prometheus envelope, whose only value is 'success'. */
@@ -369,6 +380,7 @@ public class PrometheusApiSpec implements OpenApiContributor {
     schema.addProperty("status", successStatus());
     schema.addProperty("data", SpecBuilders.arrayOf(
         SpecBuilders.string("Label name or value"), "Sorted names or values. Empty when nothing matched"));
+    addTruncation(schema);
     schema.setRequired(List.of("status", "data"));
     return schema;
   }
@@ -380,6 +392,7 @@ public class PrometheusApiSpec implements OpenApiContributor {
     // empty model here and Map<String, String> there (issue #7577).
     schema.addProperty("data", SpecBuilders.arrayOf(metricLabelsSchema(),
         "Matching series. Empty when nothing matched"));
+    addTruncation(schema);
     schema.setRequired(List.of("status", "data"));
     return schema;
   }

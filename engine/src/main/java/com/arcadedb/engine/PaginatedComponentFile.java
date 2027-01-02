@@ -574,6 +574,20 @@ public class PaginatedComponentFile extends ComponentFile {
   }
 
   /**
+   * The length of the file while no page is being appended to it: waits for the append in progress, if any. {@link #getSize()} can be
+   * asked in the middle of one, when the file ends with a part of the page that the flush thread is writing, so a caller that takes a
+   * partial last page for damage has to ask here.
+   */
+  public long getSizeBetweenAppends() throws IOException {
+    extendLock.lock();
+    try {
+      return getSize();
+    } finally {
+      extendLock.unlock();
+    }
+  }
+
+  /**
    * Whole pages this file holds. A field read, not a syscall - see {@link #totalPages} for why the two are the same
    * number and why the difference matters (#6132).
    */
@@ -600,9 +614,9 @@ public class PaginatedComponentFile extends ComponentFile {
     try {
       final CRC32 crc = new CRC32();
 
-      final ByteBuffer buffer = ByteBuffer.allocate(getPageSize());
-
       final long totalPages = channelSize() / pageSize;
+      // An empty file needs no page buffer
+      final ByteBuffer buffer = ByteBuffer.allocate(totalPages > 0 ? getPageSize() : 0);
       for (int i = 0; i < totalPages; i++) {
         final long pos = pageSize * (long) i;
         boolean complete;
@@ -615,11 +629,8 @@ public class PaginatedComponentFile extends ComponentFile {
         if (!complete)
           throw new IOException("Unexpected EOF calculating checksum at page " + i + " of file '" + getFileName() + "'");
 
-        buffer.rewind();
-        for (int j = 0; j < pageSize; j++) {
-          final int read = buffer.get(j);
-          crc.update(read);
-        }
+        // The whole page in one call: CRC32 is an intrinsic over an array, where one call per byte is not
+        crc.update(buffer.array(), 0, pageSize);
       }
 
       return crc.getValue();

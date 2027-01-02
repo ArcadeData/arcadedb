@@ -629,7 +629,10 @@ class GroupByAggregateTest extends TestHelper {
       }
   }
 
-  /** The key of a number before issue #9496: its stripped BigDecimal, or the value itself when it has none. */
+  /**
+   * The key of a number before issue #9496: its stripped BigDecimal, or the value itself when it has none. A double past 2^53 in
+   * the long range is the integer it holds, not its shortest decimal (issue #16338).
+   */
   private static Object decimalKey(final Number value) {
     if (value instanceof BigDecimal decimal)
       return decimal.stripTrailingZeros();
@@ -639,6 +642,8 @@ class GroupByAggregateTest extends TestHelper {
       final double d = value instanceof Float f ? Type.widenFloat(f) : value.doubleValue();
       if (Double.isNaN(d) || Double.isInfinite(d))
         return value;
+      if (Math.abs(d) > 0x1p53 && d >= -0x1p63 && d < 0x1p63)
+        return new BigDecimal((long) d).stripTrailingZeros();
       return BigDecimal.valueOf(d).stripTrailingZeros();
     }
     return BigDecimal.valueOf(value.longValue()).stripTrailingZeros();

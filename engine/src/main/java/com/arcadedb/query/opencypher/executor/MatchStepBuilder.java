@@ -19,8 +19,11 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.query.opencypher.DeferredPatternChecks;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.LinkedPatterns;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
@@ -60,7 +63,10 @@ import com.arcadedb.query.opencypher.executor.steps.UnsatisfiableMatchStep;
 import com.arcadedb.query.opencypher.executor.steps.ZeroLengthPathStep;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
+import com.arcadedb.query.opencypher.planner.CypherExecutionPlanner;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
+import com.arcadedb.query.opencypher.traversal.QuantifiedPathConditions;
+import com.arcadedb.query.opencypher.traversal.QuantifiedPathWalk;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.TypeIndex;
@@ -77,7 +83,6 @@ import com.arcadedb.query.sql.executor.MultiValue;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -148,7 +153,7 @@ final class MatchStepBuilder {
     // A relationship variable named by two patterns of this clause is a relationship that would be in the row twice, which
     // relationship uniqueness forbids: the clause cannot match, and answers no row (issue #13867). Decided here, before any
     // scan is built, rather than by binding the variable again in the second pattern, which answered the same edge twice.
-    // CypherExecutionPlanner.legacyRoute() keeps such a clause off the optimizer, so this is its only plan.
+    // The optimizer decides it alike (CypherOptimizer).
     final String repeatedRelationshipVariable = matchClause.unsatisfiableRepeatedRelationshipVariable();
     if (repeatedRelationshipVariable != null)
       return buildUnsatisfiableMatchStep(matchClause, UnsatisfiableMatchStep.repeatedRelationshipVariable(repeatedRelationshipVariable,
@@ -208,6 +213,16 @@ final class MatchStepBuilder {
     List<PathPattern> pathPatterns = matchClause.getPathPatterns().size() > 1
         ? reorderIndependentComponents(matchClause.getPathPatterns(), stepBeforeMatch == null && !isOptional ? null : boundVariables)
         : matchClause.getPathPatterns();
+    pathPatterns = whatAGroupReadsFirst(pathPatterns, boundVariables);
+    // Issue #15819: the checks taken out of the patterns that are not walked in the order written, and the prefixes of the split ones
+    final List<DeferredPatternChecks> deferredChecks = new ArrayList<>(0);
+    final Set<PathPattern> reversedPrefixes = Collections.newSetFromMap(new IdentityHashMap<>(0));
+    if (DatabaseLinks.hasLinks(database)) {
+      pathPatterns = deferChecksOfLinkedPatterns(pathPatterns, boundVariables, deferredChecks);
+      pathPatterns = splitWhereBothEndsAreLinked(pathPatterns, matchClause.hasWhereClause() ? matchClause.getWhereClause() : statement.getWhereClause(),
+          boundVariables, reversedPrefixes);
+    }
+    final List<BooleanExpression> postponedConditions = new ArrayList<>(0);
     // Never written back to the parsed clause: the patterns this clause walks back to front go in a copy
     boolean pathPatternsCopied = false;
 
@@ -220,14 +235,21 @@ final class MatchStepBuilder {
     for (int patternIndex = 0; patternIndex < pathPatterns.size(); patternIndex++) {
       // Issue #13621: a chain of fixed-length hops from an unbound node to one the row already holds is walked from the bound end
       // Issue #13603: so is a chain that ends on a node an index seek answers, when it starts from an unconstrained scan
-      if (startsFromBoundLastNode(pathPatterns, patternIndex, stepBeforeMatch, whereClause, boundVariables, matchVariables)
+      // Issue #15819: and one that starts from a node only a linked database has, when it ends on one of this database
+      final boolean startsInLinkedDatabase = startsInLinkedDatabase(pathPatterns.get(patternIndex), whereClause, boundVariables, matchVariables);
+      final boolean reversedChain = startsInLinkedDatabase || reversedPrefixes.contains(pathPatterns.get(patternIndex));
+      if (startsInLinkedDatabase || startsFromBoundLastNode(pathPatterns, patternIndex, stepBeforeMatch, whereClause, boundVariables, matchVariables)
           || startsFromIndexedLastNode(pathPatterns.get(patternIndex), isOptional, whereClause, boundVariables, matchVariables,
           context)) {
         if (!pathPatternsCopied) {
           pathPatterns = new ArrayList<>(pathPatterns);
           pathPatternsCopied = true;
         }
-        pathPatterns.set(patternIndex, PatternGraph.reversed(pathPatterns.get(patternIndex)));
+        final PathPattern written = pathPatterns.get(patternIndex);
+        final PathPattern backwards = PatternGraph.reversed(written);
+        pathPatterns.set(patternIndex, written.hasPathVariable() ?
+            new PathPattern(backwards.getNodes(), backwards.getRelationships(), written.getPathVariable()) :
+            backwards);
       }
       final PathPattern pathPattern = pathPatterns.get(patternIndex);
 
@@ -235,7 +257,7 @@ final class MatchStepBuilder {
         final NodePattern nodePattern = pathPattern.getFirstNode();
         final String variable = nodePattern.getVariable() != null ? nodePattern.getVariable() :
             ("  nd" + nextAnonymousId());
-        matchVariables.add(variable);
+        final boolean variableAlreadyBound = !matchVariables.add(variable) || boundVariables.contains(variable);
 
         // Optimization: when the variable is already bound from a previous clause AND
         // the new node pattern carries no additional constraints (no labels, no inline
@@ -275,6 +297,7 @@ final class MatchStepBuilder {
             boundVariables, matchVariables, pushedConjuncts);
         final MatchNodeStep matchStep = FilterPushdown.takePushdown(new MatchNodeStep(variable, nodePattern, context, idFilter,
             pushdownFilter), pushedConjuncts);
+        matchStep.setVariableAlreadyBound(variableAlreadyBound);
 
         if (isOptional) {
           if (matchChainStart == null) {
@@ -492,6 +515,25 @@ final class MatchStepBuilder {
           sourceVar = targetNode.getVariable() != null ? targetNode.getVariable() : ("  tgt" + nextAnonymousId());
         }
 
+        // Issue #15819: a hop whose first node only a linked database has starts from the other one, which this database has
+        if (!reversed && !sourceAlreadyBound && seedRelationshipVar == null && pathPattern.getRelationshipCount() == 1
+            && !(pathPattern.getRelationship(0) instanceof QuantifiedPathPattern)
+            && LinkedPatterns.startsElsewhere(database.getSchema(), pathPattern)
+            && !(whereClause != null && LinkedPatterns.isPinnedById(whereClause.getConditionExpression(), sourceVar))
+            && pathPattern.getRelationship(0).getPropertiesParameterName() == null
+            && pathPattern.getLastNode().getPropertiesParameterName() == null
+            && reversedHopReadsOnlyWhatTheRowHolds(pathPattern, boundVariables, matchVariables)) {
+          final NodePattern targetNode = pathPattern.getLastNode();
+          final String targetVar = targetNode.getVariable() != null ? targetNode.getVariable() : ("  tgt" + nextAnonymousId());
+          if (!targetVar.equals(sourceVar) && !boundVariables.contains(targetVar) && !matchVariables.contains(targetVar)) {
+            reversed = true;
+            sourceNode = targetNode;
+            sourceVar = targetVar;
+          }
+        }
+
+        final boolean rowHoldsSource = sourceAlreadyBound || seedRelationshipVar != null || boundVariables.contains(sourceVar)
+            || matchVariables.contains(sourceVar);
         if (!sourceAlreadyBound) {
           matchVariables.add(sourceVar);
         }
@@ -521,9 +563,12 @@ final class MatchStepBuilder {
               anchor.getPropertyName(), anchor.getPropertyValue(), anchor.getIndex().getIndexName(),
               anchor.getIndex().getPropertyNames(),
               anchor.getEstimatedCost(), anchor.getEstimatedCardinality(), context);
-        } else
-          sourceStep = FilterPushdown.takePushdown(new MatchNodeStep(sourceVar, sourceNode, context, sourceIdFilter, sourcePushdown),
-              pushedConjuncts);
+        } else {
+          final MatchNodeStep nodeStep = FilterPushdown.takePushdown(new MatchNodeStep(sourceVar, sourceNode, context, sourceIdFilter,
+              sourcePushdown), pushedConjuncts);
+          nodeStep.setVariableAlreadyBound(rowHoldsSource);
+          sourceStep = nodeStep;
+        }
 
         if (isOptional) {
           if (matchChainStart == null) {
@@ -579,12 +624,12 @@ final class MatchStepBuilder {
           final String relVar;
           if (relPattern instanceof QuantifiedPathPattern)
             // A quantified group binds no relationship of its own: its inner relationship variables are
-            // group variables bound to lists by QuantifiedPathStep, and it does its own isomorphism
+            // group variables bound to lists by QuantifiedPathWalk, and it does its own isomorphism
             // bookkeeping. Handing it a synthetic edge-tracking variable would register a name in
             // matchVariables that nothing ever binds.
             relVar = null;
           else if (relPattern.getVariable() != null && !relPattern.getVariable().isEmpty()) {
-            if (relPattern.isVariableLength() || CypherVariableUsage.isEdgeVariableReferenced(statement, relPattern.getVariable())
+            if (relPattern.isVariableLength() || !deferredChecks.isEmpty() || CypherVariableUsage.isEdgeVariableReferenced(statement, relPattern.getVariable())
                 || boundVariables.contains(relPattern.getVariable()))
               relVar = relPattern.getVariable();
             else
@@ -646,19 +691,9 @@ final class MatchStepBuilder {
           if (relPattern instanceof QuantifiedPathPattern quantified) {
             // GQL Quantified Path Pattern, Phase B (issue #4531): a repeated inner sub-pattern that no
             // variable-length hop can express. Its inner variables surface here as group variables.
-            for (final String groupVariable : quantified.getGroupVariables())
-              if (!boundVariables.contains(groupVariable))
-                matchVariables.add(groupVariable);
-            // the edges of an anonymous inner relationship go on the row when another hop could walk them again (issue #14097)
-            final String[] anonymousRelationships = QuantifiedPathStep.anonymousRelationshipVariables(quantified,
-                hopNeedsEdgeTracking[i], this::nextAnonymousId);
-            if (anonymousRelationships != null)
-              for (final String hidden : anonymousRelationships)
-                if (hidden != null)
-                  matchVariables.add(hidden);
-            nextStep = new QuantifiedPathStep(effectiveSourceVar, effectiveTargetVar, pathVariable,
-                quantified, effectiveTargetNode, uniquenessScope,
-                clauseRelVariables, anonymousRelationships, pathPattern.getEffectivePathMode(), context);
+            nextStep = quantifiedPathStep(effectiveSourceVar, effectiveTargetVar, effectiveTargetNode, pathPattern, quantified,
+                pathPatterns, hopNeedsEdgeTracking[i], boundVariables, matchVariables, uniquenessScope, clauseRelVariables,
+                postponedConditions, context);
           } else if (relPattern.isVariableLength()) {
             // DFS, not BFS: DFS's active stack is bounded by maxHops regardless of branching
             // factor, while BFS's frontier queue must hold an entire level's children before it
@@ -667,7 +702,7 @@ final class MatchStepBuilder {
             // a pure implementation-strategy change, not a semantic one (#6097).
             final ExpandPathStep expandPath = new ExpandPathStep(effectiveSourceVar, pathVariable, relVar, effectiveTargetVar,
                 relPattern, false, effectiveTargetNode, pathPattern.getEffectivePathMode(), uniquenessScope,
-                clauseRelVariables, directionOverride, reversed, context);
+                clauseRelVariables, directionOverride, reversed || reversedChain, context);
             // Nothing downstream can tell two paths between the same pair apart: report each end vertex once (#10062)
             if (VariableLengthDistinctEndpoints.applies(statement, pathPattern, relPattern,
                 pathPattern.getFirstNode().getVariable(), pathPattern.getLastNode().getVariable(), pathVariable))
@@ -694,7 +729,7 @@ final class MatchStepBuilder {
             // relationship-uniqueness scope is published once the clause is complete.
             nextStep = new MatchRelationshipStep(effectiveSourceVar, relVar, effectiveTargetVar, relPattern,
                 pathVariable, effectiveTargetNode, targetIdentityVars, uniquenessScope, clauseRelVariables,
-                directionOverride, reversed, context);
+                directionOverride, reversed || reversedChain, context);
           }
 
           // Update source for next hop in multi-hop patterns
@@ -712,6 +747,13 @@ final class MatchStepBuilder {
         // ACYCLIC over the whole path, which no hop of it sees (issue #14826)
         currentStep = AcyclicPathCheckStep.appendIfNeeded(pathPattern, pathVariable, currentStep, context);
       }
+    }
+
+    currentStep = appendFilters(postponedConditions, currentStep, context);
+    for (final DeferredPatternChecks deferred : deferredChecks) {
+      final FilterPropertiesStep deferredStep = new FilterPropertiesStep(new WhereClause(deferred.predicate()), context);
+      deferredStep.setPrevious(currentStep);
+      currentStep = deferredStep;
     }
 
     // Apply WHERE clause scoped to this MATCH: only what no node step of the clause decided already (issue #11102)
@@ -748,6 +790,56 @@ final class MatchStepBuilder {
     publishUniquenessScope(uniquenessScope, matchVariables, shortestPathVariables);
 
     return currentStep;
+  }
+
+  /**
+   * The step of a quantified group, whose variables are added to {@code matchVariables}, for either builder.
+   *
+   * @param hopNeedsEdgeTracking whether another hop of the clause could walk a relationship of the group again: the ones without a
+   *                             variable go on the row then (issue #14097)
+   * @param postponedConditions  receives the conditions of the group that read a name the clause binds after it (#15593): they are to
+   *                             be tested once the patterns of the clause are matched, see {@link #appendFilters}
+   */
+  QuantifiedPathStep quantifiedPathStep(final String sourceVariable, final String targetVariable, final NodePattern targetNode,
+      final PathPattern path, final QuantifiedPathPattern group, final List<PathPattern> pathPatterns, final boolean hopNeedsEdgeTracking,
+      final Set<String> boundVariables, final Set<String> matchVariables, final Set<String> uniquenessScope,
+      final Set<String> clauseRelVariables, final List<BooleanExpression> postponedConditions, final CommandContext context) {
+    final Set<String> boundLater = new HashSet<>();
+    for (final PathPattern other : pathPatterns)
+      CypherExecutionPlanner.addNamesOf(other, boundLater);
+    boundLater.removeAll(matchVariables);
+    final String pathVariable = path.hasPathVariable() ? path.getPathVariable() : null;
+    if (pathVariable != null)
+      // On the row from the first hop on, but not whole
+      boundLater.add(pathVariable);
+    boundLater.removeAll(boundVariables);
+    group.getGroupVariables().forEach(boundLater::remove);
+
+    final QuantifiedPathConditions conditions = QuantifiedPathConditions.of(group, false, sourceVariable, targetVariable, boundLater);
+    QuantifiedPathWalk.Lists lists = QuantifiedPathWalk.Lists.of(group,
+        QuantifiedPathWalk.anonymousRelationshipVariables(group, hopNeedsEdgeTracking, this::nextAnonymousId));
+    if (conditions.hasPostponed()) {
+      lists = lists.allNamed(() -> "  grp" + nextAnonymousId());
+      postponedConditions.add(conditions.postponed(false, lists.nodes(), lists.relationships()));
+    }
+    for (final String[] names : List.of(lists.nodes(), lists.relationships()))
+      for (final String name : names)
+        if (name != null && !boundVariables.contains(name))
+          matchVariables.add(name);
+    return new QuantifiedPathStep(sourceVariable, targetVariable, pathVariable, group, lists, conditions, targetNode, uniquenessScope,
+        clauseRelVariables, path.getEffectivePathMode(), context);
+  }
+
+  /** {@code lastStep} followed by a filter for each of {@code conditions}. */
+  static AbstractExecutionStep appendFilters(final List<BooleanExpression> conditions, final AbstractExecutionStep lastStep,
+      final CommandContext context) {
+    AbstractExecutionStep current = lastStep;
+    for (final BooleanExpression condition : conditions) {
+      final FilterPropertiesStep filter = new FilterPropertiesStep(new WhereClause(condition), context);
+      filter.setPrevious(current);
+      current = filter;
+    }
+    return current;
   }
 
   /** Whether a pattern of {@code matchClause} is a shortestPath() / allShortestPaths() pattern. */
@@ -891,7 +983,8 @@ final class MatchStepBuilder {
 
   /**
    * Builds a {@link MatchEdgeByIndexStep} seed for a single-hop pattern whose relationship type has an index whose key, or a
-   * leading prefix of it, is covered by equality or {@code IN}-list predicates on the relationship (issue #740). Since issue
+   * leading prefix of it, is covered by equality or {@code IN}-list predicates on the relationship (issue #740), or whose leading
+   * column a range bounds (issue #15654). Since issue
    * #11481 every spelling of the lookup qualifies, not only an anonymous-endpoint, single-type, {@code WHERE} one: the predicates
    * come from the MATCH's {@code WHERE} clause and from the relationship's inline property map, a union of types is one seek per
    * type, and an endpoint may carry labels, which the step checks on the vertices of each edge it finds instead of anchoring the
@@ -933,25 +1026,31 @@ final class MatchStepBuilder {
     if (!EdgeIndexSeedPlanner.isRowIndependent(relProperties))
       return null;
 
-    // The row-independent equality and IN-list predicates on the relationship. The WHERE clause belongs to this MATCH, so its
-    // FilterPropertiesStep re-validates above the seed
+    // The row-independent equality, IN-list, and range predicates on the relationship. The WHERE clause belongs to this MATCH,
+    // so its FilterPropertiesStep re-validates above the seed
     final BooleanExpression where = matchClause.hasWhereClause() && matchClause.getWhereClause() != null ?
         matchClause.getWhereClause().getConditionExpression() : null;
     final Map<String, Object> predicates = new LinkedHashMap<>();
-    if (namedEdge)
+    final Map<String, List<EdgeIndexSeedPlanner.RangeBoundExpr>> rangePredicates = new LinkedHashMap<>();
+    if (namedEdge) {
       EdgeIndexSeedPlanner.collectWherePredicates(edgeVar, where, predicates);
+      EdgeIndexSeedPlanner.collectWhereRangePredicates(edgeVar, where, rangePredicates);
+    }
     EdgeIndexSeedPlanner.collectInlinePredicates(relProperties, predicates);
-    if (predicates.isEmpty())
+    if (predicates.isEmpty() && rangePredicates.isEmpty())
       return null;
 
     final List<EdgeIndexSeedPlanner.TypeSeek> seeks = EdgeIndexSeedPlanner.planSeeks(context.getDatabase().getSchema(),
-        rel.getTypes(), predicates);
+        rel.getTypes(), predicates, rangePredicates);
     if (seeks == null)
       return null;
 
     boolean exact = true;
-    for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks)
+    boolean range = false;
+    for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks) {
       exact &= seek.exact();
+      range |= seek.isRange();
+    }
 
     // Note that a variable repeated at both endpoints still constrains the hop; see MatchEdgeByIndexStep's class javadoc for why
     // the step, not this test, enforces it (issue #7008).
@@ -959,6 +1058,10 @@ final class MatchStepBuilder {
     final NodePattern tgtNode = pathPattern.getLastNode();
     if (!isSeedableEndpoint(srcNode, where, exact, boundVariables, matchVariables)
         || !isSeedableEndpoint(tgtNode, where, exact, boundVariables, matchVariables))
+      return null;
+    // A range can hold most of its type, so it stands in for a scan of the type (issue #15654): where an endpoint is the cheaper
+    // start than that, the walk from it is kept
+    if (range && !isCheaperThanTheWalkFromAnEndpoint(matchClause, pathPattern, seeks, boundVariables, matchVariables))
       return null;
 
     final String effectiveSourceVar = srcNode.getVariable() != null ? srcNode.getVariable()
@@ -979,6 +1082,21 @@ final class MatchStepBuilder {
 
     return new MatchEdgeByIndexStep(seeks, dir, effectiveSourceVar, seededEdgeVar, effectiveTargetVar,
         EdgeIndexSeedPlanner.EndpointFilter.of(srcNode), EdgeIndexSeedPlanner.EndpointFilter.of(tgtNode), relProperties, context);
+  }
+
+  /** Whether the tests {@link #tryBuildEdgeTypeScanSeed} puts to the endpoints let {@code seeks}, one of them a range, be the start. */
+  private boolean isCheaperThanTheWalkFromAnEndpoint(final MatchClause matchClause, final PathPattern pathPattern,
+      final List<EdgeIndexSeedPlanner.TypeSeek> seeks, final Set<String> boundVariables, final Set<String> matchVariables) {
+    final WhereClause where = matchClause.hasWhereClause() ? matchClause.getWhereClause() : null;
+    final NodePattern source = pathPattern.getFirstNode();
+    final List<String> edgeTypes = new ArrayList<>(seeks.size());
+    for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks)
+      edgeTypes.add(seek.edgeType());
+    return isTypeScannableEndpoint(source, true, where, boundVariables, matchVariables)
+        && isTypeScannableEndpoint(pathPattern.getLastNode(), false, where, boundVariables, matchVariables)
+        && isTypeScanCheaperThanWalk(source, edgeTypes)
+        && !startsFromUniquelyKeyedTarget(pathPattern, source, source.getVariable() != null ? source.getVariable() : "  src", where,
+        false, boundVariables, matchVariables);
   }
 
   /**
@@ -1238,7 +1356,7 @@ final class MatchStepBuilder {
    * The vertex a node pattern pins by an equality on every column of a UNIQUE index, as a key to look up when the count runs
    * (issue #11594), or null when there is no such index or a value of the key is not a literal or a parameter given a scalar
    * value. A null key is not a key: the index holds an entry per record whose key is null, while the equality matches none. Nor is a
-   * DOUBLE or FLOAT value of a DECIMAL column, which can equal several keys.
+   * DOUBLE or FLOAT value of a DECIMAL column, or a FLOAT one of a DOUBLE column, which can equal several keys.
    *
    * @param node    the pattern node, with the equalities of the {@code WHERE} clause added to its property map
    * @param written the node as the pattern writes it, whose own property map is compared through {@link InlineProperties}
@@ -1266,9 +1384,9 @@ final class MatchStepBuilder {
       final boolean fromWrittenMap = written.hasProperties() && written.getProperties().get(keys.get(i)) == declared;
       key[i] = fromWrittenMap ? indexKey : RidTextKeys.keyFor(indexKey, index.getKeyTypes(), i);
     }
-    // A DOUBLE or a FLOAT is equal to every decimal that narrows to it, each under a key of its own even in a UNIQUE index: the key pins no
-    // single vertex, and the label walk applies the equality (issue #15849)
-    if (FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), key))
+    // A DOUBLE or a FLOAT is equal to every decimal that narrows to it, and a FLOAT to every double, each under a key of its own even in a
+    // UNIQUE index: the key pins no single vertex, and the label walk applies the equality (issue #15849)
+    if (FloatingKeyBound.hasLooseSlot(index.getKeyTypes(), key))
       return null;
     return new UniqueKeyAnchor(index, key);
   }
@@ -1419,6 +1537,81 @@ final class MatchStepBuilder {
       return false;
     final String variable = relationship.getVariable();
     return variable != null && !variable.isEmpty() && boundVariables.contains(variable);
+  }
+
+  /**
+   * Takes the checks that need the written order out of the patterns that start in a linked database (issue #15819), which are walked from
+   * another node when there is one, and adds them to {@code deferred}: they are checked when the clause has bound everything.
+   */
+  private List<PathPattern> deferChecksOfLinkedPatterns(final List<PathPattern> pathPatterns, final Set<String> boundVariables,
+      final List<DeferredPatternChecks> deferred) {
+    List<PathPattern> result = pathPatterns;
+    for (int i = 0; i < pathPatterns.size(); i++) {
+      final PathPattern pattern = pathPatterns.get(i);
+      if (pattern instanceof ShortestPathPattern || boundVariables.contains(pattern.getFirstNode().getVariable())
+          || !LinkedPatterns.startsElsewhere(database.getSchema(), pattern) && LinkedPatterns.middleToStartFrom(database.getSchema(), pattern) < 0)
+        continue;
+      final DeferredPatternChecks checks = DeferredPatternChecks.of(pattern, () -> "  dfr" + nextAnonymousId());
+      if (checks == null || checks.predicate() == null)
+        continue;
+      if (result == pathPatterns)
+        result = new ArrayList<>(pathPatterns);
+      result.set(i, checks.pattern());
+      deferred.add(checks);
+    }
+    return result;
+  }
+
+  /**
+   * A pattern with both ends in a linked database (issue #15819) becomes the two that go from a node of this one to each end: the node is
+   * bound by the first, which is read back to front and added to {@code reversedPrefixes}. A pattern with a path variable or a mode is left
+   * as it is, because the path is one, and so is one whose first part reads what the row does not hold yet.
+   */
+  private List<PathPattern> splitWhereBothEndsAreLinked(final List<PathPattern> pathPatterns, final WhereClause whereClause,
+      final Set<String> boundVariables, final Set<PathPattern> reversedPrefixes) {
+    List<PathPattern> result = null;
+    for (int i = 0; i < pathPatterns.size(); i++) {
+      final PathPattern pattern = pathPatterns.get(i);
+      final int middle = pattern instanceof ShortestPathPattern || pattern.hasPathVariable() || pattern.getPathMode() != null
+          || boundVariables.contains(pattern.getFirstNode().getVariable()) || boundVariables.contains(pattern.getLastNode().getVariable())
+          || pattern.getRelationships().stream().anyMatch(QuantifiedPathPattern.class::isInstance)
+          || whereClause != null && (LinkedPatterns.isPinnedById(whereClause.getConditionExpression(), pattern.getFirstNode().getVariable())
+          || LinkedPatterns.isPinnedById(whereClause.getConditionExpression(), pattern.getLastNode().getVariable())) ?
+          -1 :
+          LinkedPatterns.middleToStartFrom(database.getSchema(), pattern);
+      if (middle > 0 && DeferredPatternChecks.of(pattern, () -> "") instanceof DeferredPatternChecks checks && checks.predicate() == null) {
+        if (result == null)
+          result = new ArrayList<>(pathPatterns.subList(0, i));
+        final List<NodePattern> nodes = new ArrayList<>(pattern.getNodes());
+        final String variable = nodes.get(middle).getVariable();
+        if (variable == null || variable.isEmpty())
+          nodes.set(middle, nodes.get(middle).withVariable("  mid" + nextAnonymousId()));
+        final List<RelationshipPattern> relationships = pattern.getRelationships();
+        final PathPattern prefix = PatternGraph.reversed(new PathPattern(nodes.subList(0, middle + 1), relationships.subList(0, middle)));
+        reversedPrefixes.add(prefix);
+        result.add(prefix);
+        result.add(new PathPattern(nodes.subList(middle, nodes.size()), relationships.subList(middle, relationships.size())));
+      } else if (result != null)
+        result.add(pattern);
+    }
+    return result != null ? result : pathPatterns;
+  }
+
+  /** Whether a chain of two hops or more starts from a node only a linked database has (issue #15819), and can be walked back to front. */
+  private boolean startsInLinkedDatabase(final PathPattern pathPattern, final WhereClause whereClause, final Set<String> boundVariables,
+      final Set<String> matchVariables) {
+    if (pathPattern.getRelationshipCount() < 2 || !LinkedPatterns.startsElsewhere(database.getSchema(), pathPattern)
+        || pathPattern instanceof ShortestPathPattern || pathPattern.getPathMode() != null)
+      return false;
+    for (final RelationshipPattern relationship : pathPattern.getRelationships())
+      if (relationship instanceof QuantifiedPathPattern)
+        return false;
+    final NodePattern first = pathPattern.getFirstNode();
+    final String firstVar = first.getVariable();
+    if (whereClause != null && LinkedPatterns.isPinnedById(whereClause.getConditionExpression(), firstVar))
+      return false;
+    return (firstVar == null || !boundVariables.contains(firstVar) && !matchVariables.contains(firstVar)) && !first.hasWhereExpression()
+        && first.getPropertiesParameterName() == null && reversedChainChecksReadOnlyEarlierClauses(pathPattern, boundVariables, matchVariables);
   }
 
   /**
@@ -1929,6 +2122,54 @@ final class MatchStepBuilder {
     return rebuild(pathPatterns, ordered);
   }
 
+  /**
+   * Puts the parts a quantified group reads before the part of the group (#16375): its conditions prune the walk then, which may have no
+   * upper bound, and are judged on every trail of the graph otherwise. Only parts no node joins to the group are moved, together with
+   * the ones they are joined to, and only when they read nothing that is not bound there yet.
+   */
+  private static List<PathPattern> whatAGroupReadsFirst(final List<PathPattern> pathPatterns, final Set<String> boundVariables) {
+    if (pathPatterns.size() < 2)
+      return pathPatterns;
+    List<PathPattern> ordered = pathPatterns;
+    // From the last, so that what a part needs stands before it when the part is moved itself
+    for (int i = pathPatterns.size() - 2; i >= 0; i--) {
+      final PathPattern reader = pathPatterns.get(i);
+      if (reader.getRelationships().stream().noneMatch(QuantifiedPathPattern.class::isInstance))
+        continue;
+      final CypherReferencedVariables read = CypherReferencedVariables.of(reader);
+      if (!read.isComplete())
+        continue;
+      for (final PathPattern other : CypherExecutionPlanner.patternsApartFrom(reader, ordered, boundVariables)) {
+        final int position = ordered.indexOf(reader);
+        final Set<String> names = new HashSet<>();
+        CypherExecutionPlanner.addNamesOf(other, names);
+        names.removeAll(boundVariables);
+        if (ordered.indexOf(other) < position || !read.referencesAny(names))
+          continue;
+
+        final List<PathPattern> moved = new ArrayList<>(ordered.subList(position, ordered.size()));
+        moved.removeAll(CypherExecutionPlanner.patternsApartFrom(other, ordered, boundVariables));
+        final Set<String> known = new HashSet<>(boundVariables);
+        for (final PathPattern before : ordered.subList(0, position))
+          CypherExecutionPlanner.addNamesOf(before, known);
+        for (final PathPattern part : moved)
+          CypherExecutionPlanner.addNamesOf(part, known);
+        boolean readsOnlyKnown = true;
+        for (final PathPattern part : moved) {
+          final CypherReferencedVariables ofPart = CypherReferencedVariables.of(part);
+          readsOnlyKnown &= ofPart.isComplete() && known.containsAll(ofPart.getNames());
+        }
+        if (!readsOnlyKnown)
+          continue;
+        final List<PathPattern> reordered = new ArrayList<>(ordered);
+        reordered.removeAll(moved);
+        reordered.addAll(position, moved);
+        ordered = reordered;
+      }
+    }
+    return ordered;
+  }
+
   private static List<PathPattern> rebuild(final List<PathPattern> pathPatterns,
       final Iterable<List<Integer>> ordered) {
     final List<PathPattern> result = new ArrayList<>(pathPatterns.size());
@@ -2021,8 +2262,22 @@ final class MatchStepBuilder {
       final RelationshipPattern rel = part.getRelationship(i);
       if (rel.hasWhereExpression() || !readsOnlyEarlierClauses(rel.getProperties(), outerBound))
         return true;
+      if (rel instanceof QuantifiedPathPattern group && readsVariables(group, outerBound))
+        return true;
     }
     return false;
+  }
+
+  /** {@link #readsVariables(PathPattern, Set)} of what a quantified group repeats, whose conditions may read its own names as well. */
+  private static boolean readsVariables(final QuantifiedPathPattern group, final Set<String> outerBound) {
+    final Set<String> known = new HashSet<>(outerBound);
+    known.addAll(group.getGroupVariables());
+    if (readsVariables(group.getInnerPattern(), known))
+      return true;
+    if (group.getInnerWhere() == null)
+      return false;
+    final CypherReferencedVariables read = CypherReferencedVariables.freeOf(group.getInnerWhere());
+    return !read.isComplete() || !known.containsAll(read.getNames());
   }
 
   /**
@@ -2065,8 +2320,8 @@ final class MatchStepBuilder {
 
   /**
    * A pattern part is <i>structurally pure</i> when it carries no inline node/relationship properties,
-   * no dynamic labels, and no inline relationship WHERE. Only these constructs can embed an expression
-   * that references another part's variable, so a pure part can never depend on a sibling part and is
+   * no dynamic labels, no inline relationship WHERE, and no such thing inside a quantified group. Only these
+   * constructs can embed an expression that references another part's variable, so a pure part can never depend on a sibling part and is
    * always safe to reorder. Static labels, relationship types, direction and variable-length bounds do
    * not reference row variables and are ignored.
    */
@@ -2079,6 +2334,8 @@ final class MatchStepBuilder {
     for (int i = 0; i < part.getRelationshipCount(); i++) {
       final RelationshipPattern rel = part.getRelationship(i);
       if (rel.hasProperties() || rel.getPropertiesParameterName() != null || rel.hasWhereExpression())
+        return false;
+      if (rel instanceof QuantifiedPathPattern group && (group.getInnerWhere() != null || !isStructurallyPure(group.getInnerPattern())))
         return false;
     }
     return true;

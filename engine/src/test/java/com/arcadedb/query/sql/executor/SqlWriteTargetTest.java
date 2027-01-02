@@ -573,7 +573,7 @@ class SqlWriteTargetTest extends TestHelper {
 
   // Regression: #12425
   @ParameterizedTest
-  @ValueSource(strings = { "garbage", "#1", "#1:2:3", "#a:b", "#1:", "#:1" })
+  @ValueSource(strings = { "garbage", "#1", "#1:2:3:4", "#1:a:3", "#a:b", "#1:", "#:1" })
   void aRidThatIsNotARidIsRefusedAsATypeMismatch(final String text) {
     createFixtures();
 

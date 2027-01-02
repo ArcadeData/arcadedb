@@ -73,8 +73,9 @@ public class SQLFunctionCypherRID extends SQLFunctionConfigurableAbstract {
       }
     }
 
-    if (encoded < 0)
-      throw new InvalidArgumentException(NAME + "() received a negative id (" + encoded + "): a valid Cypher id is never negative");
+    if (!IdFunction.isRecordId(context.getDatabase(), encoded))
+      throw new InvalidArgumentException(NAME + "() received a negative id (" + encoded
+          + "): the only negative Cypher ids are the ones of the records of a linked database, and this is not one of them");
 
     return IdFunction.decodeLongToRid(context.getDatabase(), encoded);
   }

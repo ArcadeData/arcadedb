@@ -128,4 +128,9 @@ public interface ExecutionStepInternal extends ExecutionStep {
   default boolean canBeCached() {
     return false;
   }
+
+  /** What {@link InternalExecutionPlan#isStillValid} asks each step of a plan taken from the cache. */
+  default boolean isStillValid(final CommandContext context) {
+    return true;
+  }
 }

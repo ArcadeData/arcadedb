@@ -210,8 +210,6 @@ public class RebuildTypeStatement extends DDLStatement {
     // non-relocate path). After each scan-batch commit, this becomes the new {@code committedBefore}.
     final long[] scanCommittedSaves = { 0L };
     final boolean implicitTx = !db.isTransactionActive();
-    if (implicitTx)
-      db.begin();
 
     // Buffered relocations: when {@code finalRepartition} is true we cannot delete+insert during
     // the type scan because the new record would land in a later bucket and be visited again,
@@ -236,7 +234,15 @@ public class RebuildTypeStatement extends DDLStatement {
 
     final long startNanos = System.nanoTime();
     boolean flagKept = false;
+    boolean partitioningChanged = false;
+    // Issue #16118: a transaction still open can hold records placed before the change that asks for this repartition, which the scan
+    // cannot see. From here to the end none of them commits one, so lowering the flag leaves no record where the lookups miss it
+    final LocalDocumentType repartitioned = implicitTx && finalRepartition && type instanceof LocalDocumentType local ? local : null;
+    final long partitioning = repartitioned != null ? repartitioned.beginRepartition() : 0L;
     try {
+      if (implicitTx)
+        db.begin();
+
       db.scanType(typeName.getStringValue(), polymorphic, rec -> {
         if (finalRepartition) {
           final MutableDocument m = (MutableDocument) rec.modify();
@@ -361,9 +367,10 @@ public class RebuildTypeStatement extends DDLStatement {
       // database read lock and a schema save needs the write lock. The flag stays set, queries keep reading every bucket, and a
       // re-run outside the transaction (nothing left to move once it committed) clears it.
       if (finalRepartition && type instanceof LocalDocumentType ldt) {
-        if (implicitTx)
-          ldt.setNeedsRepartition(false);
-        else
+        if (repartitioned != null) {
+          repartitioned.completeRepartition(partitioning);
+          partitioningChanged = repartitioned.isNeedsRepartition();
+        } else
           // Reported only when there is a flag to keep: on a type that needed no repartition the warning would claim that
           // pruning stays off while it is on
           flagKept = ldt.isNeedsRepartition();
@@ -388,6 +395,9 @@ public class RebuildTypeStatement extends DDLStatement {
               + " If the failed batch left external-bucket blobs that no primary record references (typical when the"
               + " rebuild crashes between writing the external value and re-serializing the primary record), run"
               + " CHECK DATABASE FIX to delete the orphaned external records.", e);
+    } finally {
+      if (repartitioned != null)
+        repartitioned.endRepartition();
     }
 
     // If the rebuild was triggered to revert a property from EXTERNAL to inline (i.e. the type no longer has
@@ -432,6 +442,14 @@ public class RebuildTypeStatement extends DDLStatement {
           + " WITH repartition = true ran inside a caller-supplied transaction; the type keeps needsRepartition = true "
           + "(partition pruning stays off) because a rollback would undo the moves. Commit and re-run REBUILD TYPE "
           + typeName.getStringValue() + " WITH repartition = true outside a transaction to clear it.";
+      final String previous = result.getProperty("warning");
+      result.setProperty("warning", previous != null ? previous + " " + warning : warning);
+      LogManager.instance().log(this, Level.WARNING, warning);
+    }
+    if (partitioningChanged) {
+      final String warning = "REBUILD TYPE " + typeName.getStringValue()
+          + " WITH repartition = true ran while the partitioning of the type was changed again; the type keeps needsRepartition = true "
+          + "(partition pruning stays off). Run it again to move the records to their buckets.";
       final String previous = result.getProperty("warning");
       result.setProperty("warning", previous != null ? previous + " " + warning : warning);
       LogManager.instance().log(this, Level.WARNING, warning);

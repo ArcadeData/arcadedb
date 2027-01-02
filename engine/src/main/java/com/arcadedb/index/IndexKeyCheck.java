@@ -105,7 +105,7 @@ public final class IndexKeyCheck {
     public void accept(final Object[] recordKeys) {
       if (found || recordKeys.length < key.length)
         return;
-      final Object[] converted = index.convertLookupKeys(recordKeys);
+      final Object[] converted = index.convertWrittenKeys(recordKeys);
       if (matches(recordKeys, converted)) {
         found = true;
         return;

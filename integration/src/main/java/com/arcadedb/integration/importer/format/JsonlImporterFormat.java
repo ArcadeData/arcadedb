@@ -31,9 +31,11 @@ import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.DownsamplingTier;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
@@ -41,6 +43,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesStorableRows;
 import com.arcadedb.engine.timeseries.codec.TimeSeriesCodec;
 import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TypeAlreadyExistsException;
 import com.arcadedb.index.CompressedRID2RIDIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract.NULL_STRATEGY;
@@ -56,6 +59,7 @@ import com.arcadedb.integration.importer.Parser;
 import com.arcadedb.integration.importer.SourceSchema;
 import com.arcadedb.integration.misc.ValueTypeHints;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.LocalDocumentType;
@@ -86,6 +90,7 @@ import java.io.InputStreamReader;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -153,13 +158,58 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   private record PendingLink(String property, Object[] path, RID oldRid) {
   }
 
+  // Issue #16009: a record whose type is partitioned on a link goes to the bucket the link hashes to, so the stand-in of a link that
+  // waits for its target would choose the wrong one, and the engine refuses to change the link afterwards. Such a record is not
+  // created until the targets of its partition key have their new identity: its line is kept here, and so is the one of an edge with a
+  // vertex that is kept. They are created as soon as what they wait for lands (see importReadyRecords), the ones still waiting at the
+  // end of the file by importWaitingRecords. The other links of the record go through pendingLinkReconciliation as usual.
+  /** Every record that waits, in the order of the file. */
+  private final Set<WaitingRecord>             waitingRecords      = new LinkedHashSet<>();
+  /** The records that wait, by source RID. */
+  private final Map<RID, WaitingRecord>        waitingRecordsByRid = new HashMap<>();
+  /** By the source RID of a record that has not landed, the records that wait for it. */
+  private final Map<RID, List<WaitingRecord>>  waitersByRid        = new LinkedHashMap<>();
+  /** The records that wait for nothing any more, still among {@link #waitingRecords} until their turn comes. */
+  private final ArrayDeque<WaitingRecord>      readyRecords        = new ArrayDeque<>();
+
+  /** A record of the file that is not created yet. Compared by identity. */
+  private static final class WaitingRecord {
+    private final String       recordType;
+    /** The line of the file, parsed again when the record is created: the text takes less memory than the parsed object. */
+    private final String       line;
+    /** Null for a lightweight edge, which no link can name. */
+    private final RID          sourceRid;
+    private final String       typeName;
+    /** The partition key with a link the record waits for, null for an edge that waits for its vertices only. */
+    private final List<String> partitionKey;
+    /** The source RIDs of the records it waits for. */
+    private final Set<RID>     waitsFor;
+
+    private WaitingRecord(final String recordType, final String line, final RID sourceRid, final String typeName,
+        final List<String> partitionKey, final Set<RID> waitsFor) {
+      this.recordType = recordType;
+      this.line = line;
+      this.sourceRid = sourceRid;
+      this.typeName = typeName;
+      this.partitionKey = partitionKey;
+      this.waitsFor = waitsFor;
+    }
+  }
+
+  /** What every record of one {@link #load} is imported with; the last two are the arguments of {@link ImporterTransactions}. */
+  private record LoadScope(DatabaseInternal database, ImporterContext context, ImporterSettings settings, boolean skipOnRowError,
+                           boolean ownsTransaction, boolean[] txOpen, TransactionContext[] ownTx) {
+  }
+
   /** Stands in a copy of a list for an element to take out of it, until the list's links are all resolved. */
   private static final Object MISSING_ELEMENT = new Object();
 
   /**
-   * Records - or TIMESERIES samples - accumulated before the periodic commit in {@link #load} fires.
+   * The batch when no {@code -commitEvery} is given. Smaller than {@link ImporterSettings#commitEvery}'s 5,000 on purpose: under HA
+   * one transaction is one replicated entry, with a size limit, so a larger default could refuse an import of large records that
+   * works today, and a caller that builds the importer without settings has no way to lower it.
    */
-  private static final int COMMIT_EVERY = 1_000;
+  private static final int DEFAULT_COMMIT_EVERY = 1_000;
 
   /** The most buckets one type creation takes: the rest of an exported type's buckets are added after it exists. */
   private static final int MAX_BUCKETS_PER_CREATION = 32;
@@ -167,6 +217,14 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   /** How the first line of an ArcadeDB export opens after its <code>{</code>, see {@link #opensExportHeader}. */
   private static final String EXPORT_HEADER_HEAD =
       "\"t\":\"info\",\"c\":{\"description\":\"" + JsonlExporterFormat.EXPORT_DESCRIPTION + "\"";
+
+  /**
+   * The records - or TIMESERIES samples - of one transaction in "abort" mode: {@code -commitEvery} when the caller gives it, or 1
+   * when that is zero or less, which leaves no batch to fill, as for CSV and JSON. Otherwise {@link #DEFAULT_COMMIT_EVERY}.
+   * For TIMESERIES samples the count only decides when the importer's outer transaction commits:
+   * {@code TimeSeriesEngine.appendSamples} commits each {@code ts} line on its own.
+   */
+  private int commitEvery;
 
   /**
    * TIMESERIES samples appended since the last commit. One {@code "ts"} line carries a whole chunk of samples
@@ -234,6 +292,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     // caller owns the transaction: every commit and rollback below is then a no-op, and the caller decides.
     final boolean[] txOpen = { false };
     final TransactionContext[] ownTx = { null };
+    final LoadScope scope = new LoadScope(database, context, settings, skipOnRowError, ownsTransaction, txOpen, ownTx);
+    final long danglingLinksBefore = context.danglingLinks.get();
 
     try (final InputStreamReader inputFileReader = new InputStreamReader(parser.getInputStream(),
         DatabaseFactory.getDefaultCharset())) {
@@ -243,7 +303,12 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       ridIndex = new CompressedRID2RIDIndex(database, 1000, 1000);
       pendingLinkReconciliation.clear();
       discardStagedRecord();
+      waitingRecords.clear();
+      waitingRecordsByRid.clear();
+      waitersByRid.clear();
+      readyRecords.clear();
       timeSeriesSamplesSinceCommit = 0;
+      commitEvery = settings.options.containsKey("commitEvery") ? Math.max(1, settings.commitEvery) : DEFAULT_COMMIT_EVERY;
       importedSchema = null;
       deferredDefaults.clear();
 
@@ -270,87 +335,30 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
         if (settings.parsingLimitBytes > 0 && parser.getPosition() > settings.parsingLimitBytes)
           break;
 
-        var jsonLine = new JSONObject(line);
-        final String recordType = jsonLine.getString("t");
-
-        // The counters a record bumps before its commit, which a skipped record must not leave bumped
-        final long createdDocumentsBefore = context.createdDocuments.get();
-        final long createdVerticesBefore = context.createdVertices.get();
-        final long createdEdgesBefore = context.createdEdges.get();
-        final long createdSamplesBefore = context.createdTimeSeriesSamples.get();
-
-        try {
-          switch (recordType) {
-          case "schema" -> loadSchema(database, context, settings, jsonLine.getJSONObject("c"));
-          case "d" -> loadDocument(database, context, jsonLine.getJSONObject("c"));
-          case "v" -> loadVertex(database, context, jsonLine.getJSONObject("c"));
-          case "e" -> loadEdge(database, context, jsonLine.getJSONObject("c"));
-          case "ts" -> loadTimeSeriesSamples(database, context, jsonLine.getJSONObject("c"), skipOnRowError);
-          }
-
-          // Skip mode commits every record on its own, INSIDE the record's handler: a commit refused for this record (a
-          // duplicate key is only found at commit time) is a row error like any other, skipped and counted, where it used to
-          // abort the whole import from outside the handler
-          if (skipOnRowError) {
-            ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
-            ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
-            timeSeriesSamplesSinceCommit = 0;
-          }
-
-          // The record is in: its mappings become visible to the records after it (see stageRecord)
-          publishStagedRecord();
-        } catch (final Exception e) {
-          discardStagedRecord();
-          // Every per-record failure (document/vertex/edge, and a broken schema entry too) funnels through here,
-          // issue #6468: logging, error counting and the abort/skip decision live in ONE place instead of being
-          // duplicated at each call site, which is also what keeps them from drifting out of sync with each other.
-          LogManager.instance().log(this, Level.SEVERE, "Error on importing '%s' record: %s", e, recordType, line);
-          context.errors.incrementAndGet();
-          if (!skipOnRowError)
-            throw new ImportException("Error on importing '" + recordType + "' record", e);
-
-          // -onRowError skip: a failed record must leave no partial write behind for a later periodic commit to
-          // durably persist - e.g. a vertex whose save() succeeded but whose RID-map bookkeeping then failed would
-          // otherwise sit in the database uncounted and unreachable by ridIndex, silently cascading into every edge
-          // that references it (the exact mechanism issue #6468 describes). Rolling back only this record's own
-          // uncommitted work - never the batch - is what makes that guarantee hold. Skip mode always owns the
-          // transaction (see the guard above), so the loop's own is the one there is to roll back.
-          ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
-          ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
-          timeSeriesSamplesSinceCommit = 0;
-          context.createdDocuments.set(createdDocumentsBefore);
-          context.createdVertices.set(createdVerticesBefore);
-          context.createdEdges.set(createdEdgesBefore);
-          context.createdTimeSeriesSamples.set(createdSamplesBefore);
-          continue;
-        }
-
-        context.parsed.incrementAndGet();
-
-        // The default "abort" mode keeps the coarser periodic commit for throughput, since any failure there aborts
-        // and rolls back the whole in-flight batch anyway (see the catch below); skip mode committed above. Neither
-        // runs at all when the caller already owns the active transaction (skip mode never reaches here - see the
-        // guard above): a caller-managed transaction is never ours to commit piecemeal, only to accumulate into and
-        // hand back to whoever owns it (issue #6561). ownsTransaction is that question, answered once above.
-        if (ownsTransaction && !skipOnRowError && (context.parsed.get() % COMMIT_EVERY == 0
-            || timeSeriesSamplesSinceCommit >= COMMIT_EVERY)) {
-          ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
-          ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
-          timeSeriesSamplesSinceCommit = 0;
-        }
+        final JSONObject jsonLine = new JSONObject(line);
+        importRecord(scope, jsonLine.getString("t"), line, jsonLine, false);
+        importReadyRecords(scope);
 
         // SAME CAP AND SAME '>=' AS XMLImporterFormat.load() (ISSUE #7341): context.parsed IS INCREMENTED ONCE PER
         // RECORD, SO STOPPING ONCE IT REACHES THE LIMIT IMPORTS EXACTLY -parsingLimitEntries RECORDS, NOT ONE MORE
         // (#7482). KEPT AS A POST-PROCESSING CHECK, UNLIKE parsingLimitBytes ABOVE: THE RECORD THAT TRIPS THIS CAP
-        // IS MEANT TO STILL LAND, THE SAME WAY XML's DOES.
-        if (settings.parsingLimitEntries > 0 && context.parsed.get() >= settings.parsingLimitEntries)
-          break;
+        // IS MEANT TO STILL LAND, THE SAME WAY XML's DOES. A RECORD THAT WAITS HAS BEEN READ TOO, AND IS COUNTED AS PARSED ONCE IT LANDS.
+        if (settings.parsingLimitEntries > 0 && context.parsed.get() + waitingRecords.size() >= settings.parsingLimitEntries) {
+          // Skip mode can refuse some of the records that wait: the reading goes on for as many
+          importWaitingRecords(scope);
+          if (context.parsed.get() >= settings.parsingLimitEntries)
+            break;
+        }
       }
+
+      // Before the links are resolved: a link to a record that still waits is a forward reference like any other
+      importWaitingRecords(scope);
 
       // Issue #6460: resolve any LINK / LIST-of-LINK / MAP-of-LINK property values that were still forward
       // references when their owning record was loaded (see the field comment on pendingLinkReconciliation).
       // Every RID mapping is known by now, so this is the only point where they can be reliably fixed up.
       reconcileUnresolvedLinks(database, context, skipOnRowError, ownsTransaction, txOpen, ownTx);
+      warnAboutDanglingLinks(context, danglingLinksBefore);
 
       // After every record, as the members below: a default is a rule for the records written from now on, not a value of the
       // records the export holds (issue #14642)
@@ -380,9 +388,352 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     context.lastLapOn = System.currentTimeMillis();
   }
 
-  /** At most what one creation takes: the buckets past it are added after the type exists. */
-  private static <T> TypeBuilder<T> withExportedBuckets(final TypeBuilder<T> builder, final int exportedBuckets) {
-    return exportedBuckets >= 0 ? builder.withTotalBuckets(Math.min(exportedBuckets, MAX_BUCKETS_PER_CREATION)) : builder;
+  /**
+   * Imports one line of the file, or sets it aside when the bucket of its record depends on records that have not landed yet.
+   *
+   * @param waited whether the record was set aside before: what it waited for and did not land never will
+   */
+  private void importRecord(final LoadScope scope, final String recordType, final String line, final JSONObject jsonLine,
+      final boolean waited) {
+    final DatabaseInternal database = scope.database();
+    final ImporterContext context = scope.context();
+
+    // The counters a record bumps before its commit, which a skipped record must not leave bumped
+    final long createdDocumentsBefore = context.createdDocuments.get();
+    final long createdVerticesBefore = context.createdVertices.get();
+    final long createdEdgesBefore = context.createdEdges.get();
+    final long createdSamplesBefore = context.createdTimeSeriesSamples.get();
+    final long danglingLinksBefore = context.danglingLinks.get();
+
+    try {
+      if (!waited && setAside(database, recordType, line, jsonLine))
+        return;
+
+      switch (recordType) {
+      case "schema" -> loadSchema(database, context, scope.settings(), jsonLine.getJSONObject("c"));
+      case "d" -> loadDocument(database, context, jsonLine.getJSONObject("c"));
+      case "v" -> loadVertex(database, context, jsonLine.getJSONObject("c"));
+      case "e" -> loadEdge(database, context, jsonLine.getJSONObject("c"));
+      case "ts" -> loadTimeSeriesSamples(database, context, jsonLine.getJSONObject("c"), scope.skipOnRowError());
+      }
+
+      // Skip mode commits every record on its own, INSIDE the record's handler: a commit refused for this record (a
+      // duplicate key is only found at commit time) is a row error like any other, skipped and counted, where it used to
+      // abort the whole import from outside the handler
+      if (scope.skipOnRowError()) {
+        ImporterTransactions.commitOwnTransaction(database, scope.txOpen(), scope.ownTx()[0]);
+        ImporterTransactions.beginOwnTransaction(database, scope.txOpen(), scope.ownTx());
+        timeSeriesSamplesSinceCommit = 0;
+      }
+
+      // The record is in: its mappings become visible to the records after it (see stageRecord)
+      publishStagedRecord();
+    } catch (final Exception e) {
+      discardStagedRecord();
+      reportRecordError(scope, recordType, line, e);
+
+      // -onRowError skip: a failed record must leave no partial write behind for a later periodic commit to
+      // durably persist - e.g. a vertex whose save() succeeded but whose RID-map bookkeeping then failed would
+      // otherwise sit in the database uncounted and unreachable by ridIndex, silently cascading into every edge
+      // that references it (the exact mechanism issue #6468 describes). Rolling back only this record's own
+      // uncommitted work - never the batch - is what makes that guarantee hold. Skip mode always owns the
+      // transaction (see the guard in load()), so the loop's own is the one there is to roll back.
+      ImporterTransactions.rollbackOwnTransaction(database, scope.txOpen(), scope.ownTx());
+      ImporterTransactions.beginOwnTransaction(database, scope.txOpen(), scope.ownTx());
+      timeSeriesSamplesSinceCommit = 0;
+      context.createdDocuments.set(createdDocumentsBefore);
+      context.createdVertices.set(createdVerticesBefore);
+      context.createdEdges.set(createdEdgesBefore);
+      context.createdTimeSeriesSamples.set(createdSamplesBefore);
+      context.danglingLinks.set(danglingLinksBefore);
+      return;
+    }
+
+    context.parsed.incrementAndGet();
+
+    // The default "abort" mode keeps the coarser periodic commit for throughput, since any failure there aborts
+    // and rolls back the whole in-flight batch anyway (see the catch in load()); skip mode committed above. Neither
+    // runs at all when the caller already owns the active transaction (skip mode never reaches here - see the
+    // guard in load()): a caller-managed transaction is never ours to commit piecemeal, only to accumulate into and
+    // hand back to whoever owns it (issue #6561). ownsTransaction is that question, answered once in load().
+    if (scope.ownsTransaction() && !scope.skipOnRowError() && (context.parsed.get() % commitEvery == 0
+        || timeSeriesSamplesSinceCommit >= commitEvery || ImporterTransactions.isBatchLarge(scope.ownTx()[0]))) {
+      ImporterTransactions.commitOwnTransaction(database, scope.txOpen(), scope.ownTx()[0]);
+      ImporterTransactions.beginOwnTransaction(database, scope.txOpen(), scope.ownTx());
+      timeSeriesSamplesSinceCommit = 0;
+    }
+  }
+
+  /**
+   * Every per-record failure (document/vertex/edge, and a broken schema entry too) funnels through here, issue #6468: logging, error
+   * counting and the abort/skip decision live in ONE place instead of being duplicated at each call site, which is also what keeps
+   * them from drifting out of sync with each other. Returns only under {@code -onRowError skip}.
+   */
+  private void reportRecordError(final LoadScope scope, final String recordType, final String line, final Exception e) {
+    LogManager.instance().log(this, Level.SEVERE, "Error on importing '%s' record: %s", e, recordType, line);
+    scope.context().errors.incrementAndGet();
+    if (!scope.skipOnRowError())
+      throw new ImportException("Error on importing '" + recordType + "' record", e);
+  }
+
+  /**
+   * Sets a record aside when it cannot be created yet: a link of its partition key names a record that has not landed, or it is an
+   * edge of a vertex that is set aside itself (issue #16009).
+   *
+   * @return false when the record can be created now
+   */
+  private boolean setAside(final DatabaseInternal database, final String recordType, final String line, final JSONObject jsonLine) {
+    final boolean isEdge = "e".equals(recordType);
+    if (!isEdge && !"v".equals(recordType) && !"d".equals(recordType))
+      return false;
+
+    final JSONObject record = jsonLine.getJSONObject("c");
+    final DocumentType type = database.getSchema().getType(record.getString("t"));
+    final Set<RID> waitsFor = new LinkedHashSet<>(0);
+
+    List<String> partitionKey = null;
+    if (type.getBucketSelectionStrategy() instanceof PartitionedBucketSelectionStrategy partitioned) {
+      for (final PendingLink link : unresolvedLinksOf(database, type, record, partitioned.getProperties()))
+        waitsFor.add(link.oldRid());
+      if (!waitsFor.isEmpty())
+        partitionKey = partitioned.getProperties();
+    }
+
+    if (isEdge && !waitingRecordsByRid.isEmpty())
+      for (final String endpoint : new String[] { "o", "i" }) {
+        final RID vertex = new RID(record.getString(endpoint));
+        if (waitingRecordsByRid.containsKey(vertex))
+          waitsFor.add(vertex);
+      }
+
+    if (waitsFor.isEmpty())
+      return false;
+
+    final String sourceRid = type instanceof EdgeType edgeType ?
+        edgeType.isLightweight() ? null : record.getString("r", null) :
+        record.getString("r");
+    final WaitingRecord waiting = new WaitingRecord(recordType, line, sourceRid != null ? new RID(sourceRid) : null, type.getName(),
+        partitionKey, waitsFor);
+    waitingRecords.add(waiting);
+    if (waiting.sourceRid != null)
+      waitingRecordsByRid.put(waiting.sourceRid, waiting);
+    for (final RID target : waitsFor)
+      waitersByRid.computeIfAbsent(target, rid -> new ArrayList<>(1)).add(waiting);
+    return true;
+  }
+
+  /** The links in the properties {@code names} of a record of the file whose targets have not landed. */
+  private List<PendingLink> unresolvedLinksOf(final DatabaseInternal database, final DocumentType type, final JSONObject record,
+      final List<String> names) {
+    final JSONObject properties = record.getJSONObject("p");
+    final JSONObject selected = new JSONObject();
+    for (final String name : names)
+      if (!properties.isNull(name))
+        selected.put(name, properties.get(name));
+    if (selected.isEmpty())
+      return List.of();
+
+    final JSONObject hints = record.getJSONObject(ValueTypeHints.KEY, null);
+    return remapLinkProperties(type, json2map(database, selected, hints), hints);
+  }
+
+  /** Tells the records that wait for {@code sourceRid} that they do not any more: it landed, or it never will. */
+  private void stopWaitingFor(final RID sourceRid) {
+    final List<WaitingRecord> waiters = waitersByRid.remove(sourceRid);
+    if (waiters == null)
+      return;
+    for (final WaitingRecord waiter : waiters) {
+      waiter.waitsFor.remove(sourceRid);
+      // One that waited for itself was refused, and is not among the waiting ones any more
+      if (waiter.waitsFor.isEmpty() && waitingRecords.contains(waiter))
+        readyRecords.add(waiter);
+    }
+  }
+
+  private void removeWaitingRecord(final WaitingRecord record) {
+    waitingRecords.remove(record);
+    if (record.sourceRid != null)
+      waitingRecordsByRid.remove(record.sourceRid, record);
+  }
+
+  /**
+   * Creates the records that waited for the one that has just landed, then the ones that waited for these. Done after every line
+   * rather than at the end of the file, so that the edges, the last records of an export, find the vertices that waited for a
+   * document and are created in the order of the file.
+   */
+  private void importReadyRecords(final LoadScope scope) {
+    WaitingRecord record;
+    while ((record = readyRecords.poll()) != null) {
+      removeWaitingRecord(record);
+      importRecord(scope, record.recordType, record.line, new JSONObject(record.line), true);
+      // Nothing to do when it landed, see publishStagedRecord. Skipped or vetoed, it never will
+      stopWaitingFor(record.sourceRid);
+    }
+  }
+
+  /**
+   * Creates the records that still wait when the file has been read, or its limit reached. The ones that wait for a record that is not in the file are
+   * created without that link (see {@link #clearMissingPartitionLinks}). What is left then waits, directly or not, for a record that
+   * waits for itself: no bucket is right for that one, whose identity depends on its bucket and the other way round, so it is a row
+   * error, and the records that wait for it are created as if it was not in the file.
+   */
+  private void importWaitingRecords(final LoadScope scope) {
+    for (final RID target : new ArrayList<>(waitersByRid.keySet()))
+      if (!waitingRecordsByRid.containsKey(target))
+        stopWaitingFor(target);
+    importReadyRecords(scope);
+
+    // Every record left waits for another one that waits, so following them from any record ends on one of the path already. The path
+    // is kept from one refusal to the next: a record of it that landed had the ones after it land before
+    final List<WaitingRecord> path = new ArrayList<>();
+    final Map<WaitingRecord, Integer> positions = new HashMap<>();
+    while (!waitingRecords.isEmpty()) {
+      while (!path.isEmpty() && !waitingRecords.contains(path.getLast()))
+        positions.remove(path.removeLast());
+
+      WaitingRecord record = path.isEmpty() ? waitingRecords.iterator().next() : firstAwaitedBy(path.getLast());
+      while (positions.putIfAbsent(record, path.size()) == null) {
+        path.add(record);
+        record = firstAwaitedBy(record);
+      }
+      // The error is about a partition key: an edge that waits for a vertex only is followed by that vertex, which has one
+      while (record.partitionKey == null)
+        record = firstAwaitedBy(record);
+      for (final int position = positions.get(record); path.size() > position; )
+        positions.remove(path.removeLast());
+
+      removeWaitingRecord(record);
+      reportRecordError(scope, record.recordType, record.line, new ImportException(
+          "Cannot import the record " + record.sourceRid + " of type '" + record.typeName + "': its partition key " + record.partitionKey
+              + " links to the record itself, directly or through the partition keys of other records. The bucket of the record "
+              + "depends on the identity of the linked one, which is not known before the record has a bucket"));
+      stopWaitingFor(record.sourceRid);
+      importReadyRecords(scope);
+    }
+  }
+
+  private WaitingRecord firstAwaitedBy(final WaitingRecord record) {
+    return waitingRecordsByRid.get(record.waitsFor.iterator().next());
+  }
+
+  /**
+   * Creates the type on the buckets of the export: as many (issue #10201) and under the same names (issue #14643). An export
+   * that lists no bucket at all (written before #10201) leaves the count to the builder; a type exported with no bucket still
+   * gets none.
+   * <p>
+   * Buckets named as a creation names them, {@code <type>_<n>}, are left to the builder, which makes them with the type in one
+   * schema change and takes them back when the type is refused. Only a type on buckets of other names is built on bucket
+   * instances, see {@link #createTypeOnNamedBuckets}.
+   * <p>
+   * A bucket a type of the database owns is not found out here: {@link #checkExportedBucketsAreFree} refused it before the first
+   * type of the schema line was made.
+   */
+  private static <T extends DocumentType> T createTypeOnExportedBuckets(final Schema schema, final TypeBuilder<T> builder,
+      final String typeName, final JSONArray bucketNames) {
+    if (bucketNames == null)
+      return builder.create();
+
+    final int exportedBuckets = bucketNames.length();
+    final String autoNamePrefix = FileUtils.encode(typeName, schema.getEncoding()) + "_";
+    for (int i = 0; i < exportedBuckets; ++i)
+      if (!(autoNamePrefix + i).equals(bucketNames.getString(i)))
+        return createTypeOnNamedBuckets(schema, builder, typeName, bucketNames);
+
+    // At most what one creation takes: the buckets past it are added after the type exists
+    final T created = builder.withTotalBuckets(Math.min(exportedBuckets, MAX_BUCKETS_PER_CREATION)).create();
+    for (int i = created.getBuckets(false).size(); i < exportedBuckets; ++i)
+      created.addBucket(exportedBucket(schema, typeName, bucketNames.getString(i), null));
+    return created;
+  }
+
+  /**
+   * Creates the type on buckets found or made by the names of the export. ONE schema change for the buckets and the type, as
+   * the builder gives a type that makes its own buckets (issue #10537): each bucket made on its own would be a schema
+   * publication of its own, and under HA a Raft entry of its own. Nothing in the frame waits for the async workers: the type
+   * is created with no super type and no UNIQUE constraint, which the passes after this one add.
+   * <p>
+   * The builder is given EVERY bucket, however many: the limit of one creation is on the buckets the builder makes itself, not on
+   * the ones it is handed. It then asks whether each of them is free before it registers the type, and takes the type back when
+   * something refuses after that, so a refusal never leaves a type on some of its buckets. What it does not take back is the
+   * buckets it was given, so the ones made here are dropped here.
+   */
+  private static <T extends DocumentType> T createTypeOnNamedBuckets(final Schema schema, final TypeBuilder<T> builder,
+      final String typeName, final JSONArray bucketNames) {
+    final int exportedBuckets = bucketNames.length();
+    final List<String> madeHere = new ArrayList<>(exportedBuckets);
+    final List<T> created = new ArrayList<>(1);
+
+    schema.bulkChange(() -> {
+      try {
+        final List<Bucket> buckets = new ArrayList<>(exportedBuckets);
+        for (int i = 0; i < exportedBuckets; ++i)
+          buckets.add(exportedBucket(schema, typeName, bucketNames.getString(i), madeHere));
+
+        created.add(builder.withBuckets(buckets).create());
+      } catch (final RuntimeException e) {
+        dropBucketsMadeForARefusedType(schema, madeHere, e);
+        throw e;
+      }
+    });
+    return created.getFirst();
+  }
+
+  /**
+   * The bucket the export names: found when the database has it, made otherwise and then recorded in {@code madeHere}, when the
+   * caller wants to know. A found one is logged as the builder logs the {@code <type>_<n>} bucket it finds: the records already
+   * in it become records of the imported type.
+   */
+  private static Bucket exportedBucket(final Schema schema, final String typeName, final String name, final List<String> madeHere) {
+    final Bucket found = schema.getBucketByNameIfExists(name);
+    if (found != null) {
+      LogManager.instance().log(JsonlImporterFormat.class, Level.WARNING, "Reusing found bucket '%s' for type '%s'", null, name, typeName);
+      return found;
+    }
+    final Bucket made = schema.createBucket(name);
+    if (madeHere != null)
+      madeHere.add(name);
+    return made;
+  }
+
+  /**
+   * Drops the buckets made for a type whose creation was refused: the builder has taken the type back and left the buckets it was
+   * given where they were. A failure of the drop is added to the refusal as suppressed, which stays the exception the caller sees.
+   */
+  private static void dropBucketsMadeForARefusedType(final Schema schema, final List<String> madeHere, final RuntimeException refusal) {
+    for (final String name : madeHere.reversed())
+      try {
+        if (schema.existsBucket(name))
+          schema.dropBucket(name);
+      } catch (final RuntimeException dropFailure) {
+        refusal.addSuppressed(dropFailure);
+        LogManager.instance().log(JsonlImporterFormat.class, Level.WARNING,
+            "Cannot drop the bucket '%s' after the creation of its type was refused (%s): %s", dropFailure, name,
+            refusal.getMessage(), dropFailure.getMessage());
+      }
+  }
+
+  /**
+   * Refuses, before the schema line changes anything, a bucket of an exported type that the database cannot give it (issue
+   * #14643): one a type of the database owns or uses internally, and a name no bucket can have. Found while the types are
+   * created, the refusal would leave the settings and the types listed before this one behind (issue #14644).
+   */
+  private static void checkExportedBucketsAreFree(final Schema schema, final String typeName, final JSONArray bucketNames) {
+    for (int i = 0; i < bucketNames.length(); ++i) {
+      final String name = bucketNames.getString(i);
+      final Bucket found = schema.getBucketByNameIfExists(name);
+      if (found == null) {
+        LocalSchema.checkValidBucketName(name);
+        continue;
+      }
+
+      DocumentType taker = schema.getTypeByBucketId(found.getFileId());
+      if (taker == null)
+        taker = schema.getInvolvedTypeByBucketId(found.getFileId());
+      if (taker != null)
+        throw new SchemaException(
+            "Cannot import the type '" + typeName + "' on its bucket '" + name + "', because the bucket belongs to the type '"
+                + taker.getName() + "' of the database");
+    }
   }
 
   /** Whether loadSchema() creates a type of this exported kind: a case added to its creation switch is added here too. */
@@ -413,6 +764,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       final String typeType = types.getJSONObject(typeName).getString("type");
       if (!isTypeKind(typeType))
         throw new IllegalStateException("Unexpected value: " + typeType);
+      // The buckets of a TIMESERIES type are its engine's own, never the names of the export
+      if (!"t".equals(typeType) && types.getJSONObject(typeName).has("buckets"))
+        checkExportedBucketsAreFree(databaseSchema, typeName, types.getJSONObject(typeName).getJSONArray("buckets"));
     }
 
     databaseSchema.setDateFormat(importedSettings.getString("dateFormat"));
@@ -427,33 +781,27 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
           var typeType = type.getString("type");
 
           // The bucket count is the export's too (issue #10201): recreated with the default, a type spread over several
-          // buckets to take concurrent writers came back on one
-          final int exportedBuckets = type.has("buckets") ? type.getJSONArray("buckets").length() : -1;
-          var docType = switch (typeType) {
-            case "v" -> withExportedBuckets(databaseSchema.buildVertexType().withName(typeName), exportedBuckets).create();
+          // buckets to take concurrent writers came back on one. And so are the bucket names (issue #14643): a query or an
+          // insert that names a bucket of the type fails on a bucket renamed <type>_<n>
+          final JSONArray exportedBucketNames = type.has("buckets") ? type.getJSONArray("buckets") : null;
+
+          switch (typeType) {
+            case "v" -> createTypeOnExportedBuckets(databaseSchema, databaseSchema.buildVertexType().withName(typeName), typeName,
+                exportedBucketNames);
             // An edge type's declarations are part of the schema, not decoration: recreating it with
             // createEdgeType() alone silently turned a unidirectional type bidirectional, and would turn a
             // LIGHTWEIGHT type into a record-backed one, changing the storage shape of every imported edge.
             // UNIQUE is deliberately NOT set here - see the pass after the indexes below.
-            case "e" -> withExportedBuckets(databaseSchema.buildEdgeType().withName(typeName)
+            case "e" -> createTypeOnExportedBuckets(databaseSchema, databaseSchema.buildEdgeType().withName(typeName)
                 .withBidirectional(!type.has("bidirectional") || type.getBoolean("bidirectional"))
-                .withLightweight(type.getBoolean("lightweight", false)), exportedBuckets)
-                .create();
-            case "d" -> withExportedBuckets(databaseSchema.buildDocumentType().withName(typeName), exportedBuckets).create();
+                .withLightweight(type.getBoolean("lightweight", false)), typeName, exportedBucketNames);
+            case "d" -> createTypeOnExportedBuckets(databaseSchema, databaseSchema.buildDocumentType().withName(typeName), typeName,
+                exportedBucketNames);
             // A TIMESERIES type is exported as "t" and had no case here at all, so the switch's default threw and
             // the whole import aborted at the schema line - not a partial restore, no restore (issue #7032).
             case "t" -> createTimeSeriesType(databaseSchema, typeName, type);
             // Not reached: the check before the first change refused it (see isTypeKind, which lists the same cases)
             default -> throw new IllegalStateException("Unexpected value: " + typeType);
-          };
-
-          // A type the export spread over more buckets than a creation takes gets the rest one by one, named as a creation
-          // names them
-          for (int i = docType.getBuckets(false).size(); !"t".equals(typeType) && i < exportedBuckets; ++i) {
-            final String bucketName = FileUtils.encode(typeName, databaseSchema.getEncoding()) + "_" + i;
-            docType.addBucket(databaseSchema.existsBucket(bucketName) ?
-                databaseSchema.getBucketByName(bucketName) :
-                databaseSchema.createBucket(bucketName));
           }
         });
     // add properties
@@ -687,7 +1035,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
    */
   private void restoreDeferredDefaults(final DatabaseInternal database, final ImporterContext context) {
     final Schema schema = database.getSchema();
-    for (final DeferredDefault deferred : deferredDefaults)
+    for (final DeferredDefault deferred : deferredDefaults) {
+      // The default was accepted by the database it comes from, whatever the maximum length of a statement is here
+      final long outerLength = StatementLengthLimit.allow(Long.MAX_VALUE);
       try {
         if (schema.existsType(deferred.type()) && schema.getType(deferred.type()).existsProperty(deferred.property()))
           schema.getType(deferred.type()).getProperty(deferred.property()).setDefaultValue(deferred.value());
@@ -695,7 +1045,10 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
         context.warnings.incrementAndGet();
         LogManager.instance().log(this, Level.WARNING, "Cannot restore the default %s of property '%s.%s': %s", e, deferred.value(),
             deferred.type(), deferred.property(), e.getMessage());
+      } finally {
+        StatementLengthLimit.restore(outerLength);
       }
+    }
     deferredDefaults.clear();
   }
 
@@ -755,7 +1108,14 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
 
     final LocalSchema schema = database.getSchema().getEmbedded();
 
-    final int failures = schema.restoreSchemaMembersFromJSON(importedSchema, LocalSchema.SchemaMemberSource.IMPORTED_FILE);
+    // The definitions were accepted by the database they come from, whatever the maximum length of a statement is here
+    final int failures;
+    final long outerLength = StatementLengthLimit.allow(Long.MAX_VALUE);
+    try {
+      failures = schema.restoreSchemaMembersFromJSON(importedSchema, LocalSchema.SchemaMemberSource.IMPORTED_FILE);
+    } finally {
+      StatementLengthLimit.restore(outerLength);
+    }
     if (failures > 0) {
       // Warnings and not errors, and counted rather than thrown: by this point every type and every record is in,
       // and refusing the whole restore over one trigger whose type the target already had under another name is
@@ -1125,7 +1485,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     var properties = document.getJSONObject("p");
     var oldRid = new RID(document.getString("r"));
     var imported = database.newDocument(document.getString("t"));
-    var unresolvedLinks = loadProperties(database, imported, properties, document.getJSONObject(ValueTypeHints.KEY, null));
+    var unresolvedLinks = loadProperties(database, context, imported, properties, document.getJSONObject(ValueTypeHints.KEY, null));
     saveReadRecord(imported, unresolvedLinks);
     stageRecord(oldRid, imported.getIdentity(), unresolvedLinks.isEmpty() ? null : unresolvedLinks);
     context.createdDocuments.incrementAndGet();
@@ -1140,7 +1500,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     var properties = vertex.getJSONObject("p");
     var oldRid = new RID(vertex.getString("r"));
     var imported = database.newVertex(vertex.getString("t"));
-    var unresolvedLinks = loadProperties(database, imported, properties, vertex.getJSONObject(ValueTypeHints.KEY, null));
+    var unresolvedLinks = loadProperties(database, context, imported, properties, vertex.getJSONObject(ValueTypeHints.KEY, null));
     saveReadRecord(imported, unresolvedLinks);
     stageRecord(oldRid, imported.getIdentity(), unresolvedLinks.isEmpty() ? null : unresolvedLinks);
     context.createdVertices.incrementAndGet();
@@ -1164,6 +1524,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       return;
     if (stagedOldRid != null)
       ridIndex.put(stagedOldRid, stagedNewRid);
+    stopWaitingFor(stagedOldRid);
     if (stagedUnresolvedLinks != null)
       pendingLinkReconciliation.put(stagedNewRid, stagedUnresolvedLinks);
     discardStagedRecord();
@@ -1221,8 +1582,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     final List<PendingLink> unresolvedLinks = new ArrayList<>(0);
     final boolean endpointWaitsForALink =
         !pendingLinkReconciliation.isEmpty() && (pendingLinkReconciliation.containsKey(newOut) || pendingLinkReconciliation.containsKey(newIn));
-    final MutableEdge imported = createEdgeWithProperties(database, sourceVertex, edgeType, newIn, lightweight, endpointWaitsForALink,
-        properties, edge.getJSONObject(ValueTypeHints.KEY, null), unresolvedLinks);
+    final MutableEdge imported = createEdgeWithProperties(database, context, sourceVertex, edgeType, newIn, lightweight,
+        endpointWaitsForALink, edge, unresolvedLinks);
     if (imported == null)
       throw RecordVetoedException.ofCreateEdge(edgeType, sourceVertex, newIn);
 
@@ -1248,19 +1609,21 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
    * vertex that still waits for the target of one of its links (see {@link #saveReadRecord}) would be refused for it
    * ({@code endpointWaitsForALink}); and the edge's own links, when one waits for its target.
    *
+   * @param edge            the edge as the file has it
    * @param unresolvedLinks receives the links of the edge that wait for their target
    *
    * @return the edge, or null when a before-create listener vetoed it
    */
-  private MutableEdge createEdgeWithProperties(final DatabaseInternal database, final Vertex sourceVertex, final String edgeType,
-      final RID newIn, final boolean lightweight, final boolean endpointWaitsForALink, final JSONObject properties,
-      final JSONObject hints, final List<PendingLink> unresolvedLinks) {
+  private MutableEdge createEdgeWithProperties(final DatabaseInternal database, final ImporterContext context,
+      final Vertex sourceVertex, final String edgeType, final RID newIn, final boolean lightweight, final boolean endpointWaitsForALink,
+      final JSONObject edge, final List<PendingLink> unresolvedLinks) {
     final LinkTargetTypeDeferral[] ownLinksDeferral = new LinkTargetTypeDeferral[1];
     try (final LinkTargetTypeDeferral ignored = endpointWaitsForALink ? DocumentValidator.deferLinkTargetTypeChecks() : null) {
       return database.getGraphEngine().newEdgeInitializedReportingVeto(sourceVertex, edgeType, newIn, lightweight ?
           null :
           newEdge -> {
-            unresolvedLinks.addAll(loadProperties(database, newEdge, properties, hints));
+            unresolvedLinks.addAll(loadProperties(database, context, newEdge, edge.getJSONObject("p"),
+                edge.getJSONObject(ValueTypeHints.KEY, null)));
             // The creation saves the edge right after this, on this thread (the initializer runs inside the call, never later or
             // elsewhere), so the scope opened here is the one the save runs in and the finally below closes
             if (!unresolvedLinks.isEmpty())
@@ -1323,14 +1686,37 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
    * remember these against the record's own (new) identity so {@link #reconcileUnresolvedLinks} can revisit them once every
    * RID mapping is known.
    */
-  private List<PendingLink> loadProperties(final DatabaseInternal database, final MutableDocument imported,
-      final JSONObject properties, final JSONObject hints) {
+  private List<PendingLink> loadProperties(final DatabaseInternal database, final ImporterContext context,
+      final MutableDocument imported, final JSONObject properties, final JSONObject hints) {
     final Map<String, Object> json2map = json2map(database, properties, hints);
     restoreNumberFidelity(imported.getType(), properties, json2map);
     final List<PendingLink> unresolved = remapLinkProperties(imported.getType(), json2map, hints);
     // AN '@'-PREFIXED NAME THAT IS NOT RESERVED (`@special`) IS AN ORDINARY PROPERTY, WHICH fromMap() ALONE WOULD DROP (issue #14170)
     ValueTypeHints.loadExportedProperties(imported, json2map);
-    return unresolved;
+    return unresolved.isEmpty() ? unresolved : clearMissingPartitionLinks(imported, unresolved, context.danglingLinks);
+  }
+
+  /**
+   * Clears the links of the partition key whose target did not land, before the key chooses the bucket of the record. The record is
+   * created only once nothing it waited for can land any more (see {@link #setAside}), so what is unresolved here is not in the
+   * export: null and counted, as {@link #reconcileUnresolvedLinks} makes the links of the other properties.
+   *
+   * @return the links of the other properties, which wait for the end of the file
+   */
+  private List<PendingLink> clearMissingPartitionLinks(final MutableDocument imported, final List<PendingLink> unresolved,
+      final AtomicLong danglingLinks) {
+    if (!(imported.getType().getBucketSelectionStrategy() instanceof PartitionedBucketSelectionStrategy partitioned))
+      return unresolved;
+
+    final List<PendingLink> missing = new ArrayList<>(0);
+    final List<PendingLink> others = new ArrayList<>(unresolved.size());
+    for (final PendingLink link : unresolved)
+      (partitioned.getProperties().contains(link.property()) ? missing : others).add(link);
+    if (missing.isEmpty())
+      return unresolved;
+
+    resolveLinksOf(imported, "of type '" + imported.getTypeName() + "'", missing, false, danglingLinks);
+    return others;
   }
 
   /**
@@ -1599,7 +1985,6 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     if (pendingLinkReconciliation.isEmpty())
       return;
 
-    final long danglingBefore = context.danglingLinks.get();
     int reconciled = 0;
     for (final Map.Entry<RID, List<PendingLink>> entry : pendingLinkReconciliation.entrySet()) {
       try {
@@ -1634,21 +2019,23 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       // same batch. Same ownsTransaction gate as load()'s own periodic commit, and for the same
       // reason (issue #6561): skip mode never reaches here when the caller owns the transaction (rejected eagerly
       // in load()), and the default mode must not commit a transaction it doesn't own either.
-      if (ownsTransaction && !skipOnRowError && ++reconciled % 1000 == 0) {
+      if (ownsTransaction && !skipOnRowError && (++reconciled % commitEvery == 0 || ImporterTransactions.isBatchLarge(ownTx[0]))) {
         ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
         ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
       }
     }
 
-    final long dangling = context.danglingLinks.get() - danglingBefore;
+    pendingLinkReconciliation.clear();
+  }
+
+  private void warnAboutDanglingLinks(final ImporterContext context, final long danglingLinksBefore) {
+    final long dangling = context.danglingLinks.get() - danglingLinksBefore;
     if (dangling > 0) {
       context.warnings.incrementAndGet();
       LogManager.instance().log(this, Level.WARNING,
           "%d link(s) point to records that are not in the export (deleted before it was taken, or excluded from it): they are "
               + "imported as null", null, dangling);
     }
-
-    pendingLinkReconciliation.clear();
   }
 
   /**
@@ -1667,27 +2054,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     final MutableDocument mutable = document.modify();
     // The references are rewritten from this very record's reloaded content: no stale-read refusal (#8610)
     mutable.clearBasedOnStaleRead();
-    // The properties whose links are rewritten, null while there is none
-    Set<String> rewritten = null;
-
-    // A PROPERTY IS REWRITTEN ONCE, WHATEVER THE NUMBER OF ITS LINKS: ONE COPY OF EACH CONTAINER ON THE WAY TO THEM, ONE set()
     final DocumentType type = document.getType();
-    for (final Map.Entry<String, Object> site : linkSitesByProperty(links).entrySet()) {
-      final String name = site.getKey();
-      // A LIST OF or MAP OF holds no null element: one whose target is missing is removed from it instead
-      final Property property = type.getPolymorphicPropertyIfExists(name);
-      final boolean removeIfMissing =
-          property != null && property.getOfType() != null && (property.getType() == Type.LIST || property.getType() == Type.MAP);
-      final LinkResolution resolution = new LinkResolution(rid, name, clear, danglingLinks);
-      final Object updated = resolveLinks(mutable.get(name), site.getValue(), removeIfMissing, resolution);
-      if (resolution.replaced == 0)
-        continue;
-
-      mutable.set(name, updated);
-      if (rewritten == null)
-        rewritten = new HashSet<>();
-      rewritten.add(name);
-    }
+    final Set<String> rewritten = resolveLinksOf(mutable, rid, links, clear, danglingLinks);
 
     // The record was saved with the check of its links' target types suspended (see saveReadRecord): this is where it is made.
     // A save validates the whole record; a record none of whose links was found to replace is validated as it stands. That is one
@@ -1704,6 +2072,40 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     } else
       mutable.validate();
     return true;
+  }
+
+  /**
+   * Resolves the waiting links of one record in place, without saving it.
+   *
+   * @param record what names the record in the log
+   * @param clear  whether every waiting link is cleared, rather than resolved
+   *
+   * @return the properties whose links were rewritten, null when there is none
+   */
+  private Set<String> resolveLinksOf(final MutableDocument mutable, final Object record, final List<PendingLink> links,
+      final boolean clear, final AtomicLong danglingLinks) {
+    // The properties whose links are rewritten, null while there is none
+    Set<String> rewritten = null;
+
+    // A PROPERTY IS REWRITTEN ONCE, WHATEVER THE NUMBER OF ITS LINKS: ONE COPY OF EACH CONTAINER ON THE WAY TO THEM, ONE set()
+    final DocumentType type = mutable.getType();
+    for (final Map.Entry<String, Object> site : linkSitesByProperty(links).entrySet()) {
+      final String name = site.getKey();
+      // A LIST OF or MAP OF holds no null element: one whose target is missing is removed from it instead
+      final Property property = type.getPolymorphicPropertyIfExists(name);
+      final boolean removeIfMissing =
+          property != null && property.getOfType() != null && (property.getType() == Type.LIST || property.getType() == Type.MAP);
+      final LinkResolution resolution = new LinkResolution(record, name, clear, danglingLinks);
+      final Object updated = resolveLinks(mutable.get(name), site.getValue(), removeIfMissing, resolution);
+      if (resolution.replaced == 0)
+        continue;
+
+      mutable.set(name, updated);
+      if (rewritten == null)
+        rewritten = new HashSet<>();
+      rewritten.add(name);
+    }
+    return rewritten;
   }
 
   /**
@@ -1846,7 +2248,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
 
   /** What the resolution of the links of one property of one record has done so far. */
   private static final class LinkResolution {
-    private final RID        record;
+    private final Object     record;
     private final String     property;
     /** Whether every link is cleared, wherever its target is. */
     private final boolean    clear;
@@ -1854,7 +2256,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     /** The links found at the position they were recorded at and replaced. */
     private int              replaced;
 
-    private LinkResolution(final RID record, final String property, final boolean clear, final AtomicLong danglingLinks) {
+    private LinkResolution(final Object record, final String property, final boolean clear, final AtomicLong danglingLinks) {
       this.record = record;
       this.property = property;
       this.clear = clear;

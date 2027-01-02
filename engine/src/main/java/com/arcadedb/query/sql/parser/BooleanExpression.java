@@ -277,6 +277,16 @@ public abstract class BooleanExpression extends SimpleNode {
     return false;
   }
 
+  /**
+   * Whether nothing keeps the record, nor a value that is a view of its content, once the condition is evaluated: it only compares
+   * properties with constants, and runs no function, method nor sub-query. A scan then uses the memory of a rejected record again
+   * (issue #16310). Wider than {@link #isCheapAndInfallible()}, because an ordering operator that throws keeps nothing either. False unless
+   * a subclass proves it.
+   */
+  public boolean keepsNoReferenceToTheRow() {
+    return isCheapAndInfallible();
+  }
+
   public List<AndBlock> flatten() {
     return List.of(encapsulateInAndBlock(this));
   }

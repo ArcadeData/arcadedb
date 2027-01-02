@@ -27,6 +27,7 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionIndexContext;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.fulltext.FullTextSearch;
@@ -49,6 +50,8 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiPredicate;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 
@@ -121,7 +124,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
 
   @Override
   public IndexCursor iterator(final boolean ascendingOrder) {
-    checkIsValid();
+    checkIsReadable();
     if (!supportsOrderedIterations())
       throw new UnsupportedOperationException("Index '" + getName() + "' does not support ordered iterations");
 
@@ -130,7 +133,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
 
   @Override
   public IndexCursor iterator(final boolean ascendingOrder, final Object[] fromKeys, final boolean inclusive) {
-    checkIsValid();
+    checkIsReadable();
     if (!supportsOrderedIterations())
       throw new UnsupportedOperationException("Index '" + getName() + "' does not support ordered iterations");
 
@@ -154,7 +157,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   @Override
   public IndexCursor range(final boolean ascending, final Object[] beginKeys, final boolean beginKeysInclusive,
       final Object[] endKeys, final boolean endKeysInclusive) {
-    checkIsValid();
+    checkIsReadable();
     if (!supportsOrderedIterations())
       throw new UnsupportedOperationException("Index '" + getName() + "' does not support ordered iterations");
 
@@ -177,6 +180,22 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     }
   }
 
+  /** The sum of what the index of each bucket estimates, or -1 when one of them cannot tell. */
+  @Override
+  public long estimateRange(final Object[] lowerKeys, final boolean lowerInclusive, final Object[] upperKeys,
+      final boolean upperInclusive) {
+    checkIsReadable();
+    long total = 0L;
+    for (final Index index : subIndexesToRead()) {
+      final long entries = index instanceof RangeIndex rangeIndex ?
+          rangeIndex.estimateRange(lowerKeys, lowerInclusive, upperKeys, upperInclusive) : -1L;
+      if (entries < 0)
+        return -1L;
+      total += entries;
+    }
+    return total;
+  }
+
   /**
    * {@link #get(Object[])} for a reader that answers a client with what it finds - a protocol's key lookup, a query - rather
    * than for index maintenance (issue #9811). It answers only a lookup that read the whole index, and raises the
@@ -192,8 +211,95 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * {@link #get(Object[])} itself stays raw: the uniqueness check at commit reads through it, and a commit must not fail
    * because an index it does not even need any more is being dropped. The check after the read is sound because every arm of
    * {@code get} collects its entries before it returns. It costs two reads of a counter, and no copy of the sub-index list.
+   * <p>
+   * A number past 2^53 the index of an undeclared property holds under two texts is looked up under both ({@link EqualNumberKeys},
+   * issue #16311).
    */
   public IndexCursor getForQuery(final Object[] keys) {
+    final List<Object[]> equalKeys = equalNumberKeys(keys);
+    return equalKeys == null ? getOneKeyForQuery(keys) : unionOf(equalKeys, this::getOneKeyForQuery);
+  }
+
+  /** The keys {@code keys} is to be looked up under, or null when it is the only one: see {@link EqualNumberKeys#of}. */
+  public List<Object[]> equalNumberKeys(final Object[] keys) {
+    return EqualNumberKeys.of((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, keys);
+  }
+
+  /** Whether a lookup of {@code keys} can find, under one text, records of other numbers, see {@link #numbersOf}. */
+  public boolean mayFindOtherNumbers(final Object[] keys) {
+    return keys != null && EqualNumberKeys.mayFindOtherNumbers((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, keys);
+  }
+
+  /**
+   * Whether the record a lookup of {@code keys} found holds the large numbers of it, compared by {@code equality} (the value of the record
+   * first), or others with the same text (issue #16338).
+   */
+  public EqualNumberKeys.SoughtNumbers numbersOf(final RID rid, final Object[] keys, final BiPredicate<Object, Object> equality) {
+    return EqualNumberKeys.numbersOf((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, rid, keys, equality);
+  }
+
+  /**
+   * Whether two equal numbers can be under two keys of this index, an integer past 2^53 and the FLOAT holding the same number: only when
+   * it keys a property nothing declares (issue #16337).
+   */
+  public boolean mayHoldEqualNumbersApart() {
+    return EqualNumberKeys.hasUndeclaredKeys((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this);
+  }
+
+  /**
+   * The keys a number equal to one of {@code storedKey}, a key as this index stores it, can be under besides that one, or null when there
+   * is none (issue #16337): what a uniqueness check reads next to the key itself. A holder found under one of them holds the same value
+   * only when {@link #holdEqualNumbers} says so.
+   */
+  public List<Object[]> equalNumberStoredKeys(final Object[] storedKey) {
+    return EqualNumberKeys.ofStored((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, storedKey);
+  }
+
+  /** Whether the records hold equal numbers under the two stored keys, the second one of {@link #equalNumberStoredKeys} of the first. */
+  public boolean holdEqualNumbers(final RID rid1, final Object[] storedKey1, final RID rid2, final Object[] storedKey2) {
+    return EqualNumberKeys.holdEqualNumbers((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, rid1, storedKey1, rid2,
+        storedKey2);
+  }
+
+  /**
+   * The first record, other than {@code rid}, that holds in this index a number equal to one {@code rid} holds under {@code storedKey},
+   * under another key than that one; null when there is none. {@code storedKey} may still hold the numbers of the record.
+   */
+  public RID findHolderOfEqualNumber(final RID rid, final Object[] storedKey) {
+    final Object[] stored = EqualNumberKeys.storedKeyOf(storedKey);
+    final List<Object[]> otherKeys = equalNumberStoredKeys(stored);
+    if (otherKeys == null)
+      return null;
+    for (int i = 0; i < otherKeys.size(); i++) {
+      final Object[] otherKey = otherKeys.get(i);
+      try (final IndexCursor found = get(otherKey, -1)) {
+        while (found.hasNext()) {
+          final Identifiable next = found.next();
+          if (next != null && !next.getIdentity().equals(rid) && EqualNumberKeys.holdEqualNumbersInOneCommit(
+              (DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, rid, stored, next.getIdentity(), otherKey))
+            return next.getIdentity();
+        }
+      }
+    }
+    return null;
+  }
+
+  /** The entries of every key, each record once: a list indexed {@code BY ITEM} can hold both spellings of one number. */
+  private static IndexCursor unionOf(final List<Object[]> keys, final Function<Object[], IndexCursor> reader) {
+    final List<IndexCursor> cursors = new ArrayList<>(keys.size());
+    try {
+      for (int i = 0; i < keys.size(); i++)
+        cursors.add(reader.apply(keys.get(i)));
+    } catch (final RuntimeException e) {
+      for (final IndexCursor cursor : cursors)
+        cursor.close();
+      throw e;
+    }
+    return new MultiIndexCursor(cursors, -1, true, false, true);
+  }
+
+  /** {@link #getForQuery} for the key as it is, under one text. */
+  IndexCursor getOneKeyForQuery(final Object[] keys) {
     final long changesBefore = changesBeforeQuery();
     final IndexCursor cursor;
     try {
@@ -237,15 +343,22 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * Costs memory proportional to the entries of the prefix, one RID each: meant for a reader that needs every match anyway (a
    * MERGE holds them all to decide whether to create). A reader that can stop early streams {@link #range} instead.
    * <p>
-   * A DOUBLE or FLOAT value of a DECIMAL column reads the keys around it, since it is equal to every decimal that narrows to it (issue
-   * #15849): the entries are then a superset, and the caller compares the records. {@code prefix} can be a whole key for that.
+   * A DOUBLE or FLOAT value of a DECIMAL column, or a FLOAT one of a DOUBLE column, reads the keys around it, since it is equal to
+   * every key that narrows to it (issues #15849 and #15884): the entries are then a superset, and the caller compares the records.
+   * {@code prefix} can be a whole key for that.
    */
   public IndexCursor prefixForQuery(final Object[] prefix) {
+    final List<Object[]> equalKeys = equalNumberKeys(prefix);
+    return equalKeys == null ? onePrefixForQuery(prefix) : unionOf(equalKeys, this::onePrefixForQuery);
+  }
+
+  /** {@link #prefixForQuery} for the prefix as it is, under one text. */
+  IndexCursor onePrefixForQuery(final Object[] prefix) {
     final long changesBefore = changesBeforeQuery();
     final Type[] keyTypes = getKeyTypes();
-    final boolean widened = FloatingKeyBound.hasLossyDecimal(keyTypes, prefix);
-    final Object[] from = widened ? FloatingKeyBound.widenedDecimals(keyTypes, prefix, false) : prefix;
-    final Object[] to = widened ? FloatingKeyBound.widenedDecimals(keyTypes, prefix, true) : prefix;
+    final boolean widened = FloatingKeyBound.hasLooseSlot(keyTypes, prefix);
+    final Object[] from = widened ? FloatingKeyBound.widenedKey(keyTypes, prefix, false) : prefix;
+    final Object[] to = widened ? FloatingKeyBound.widenedKey(keyTypes, prefix, true) : prefix;
     final List<IndexCursorEntry> entries = new ArrayList<>();
     try (final IndexCursor cursor = range(true, from, true, to, true)) {
       while (cursor.hasNext()) {
@@ -276,9 +389,17 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * answer it likes (a {@code LIMIT}, a {@code max()}).
    * <p>
    * It costs three volatile reads per call of the cursor, and no copy of the sub-index list.
+   * <p>
+   * A range whose two ends are the same array is the equality on a prefix of the key, and reads what {@link #prefixForQuery} does for a
+   * large number of an undeclared property (issue #16311).
    */
   public IndexCursor rangeForQuery(final boolean ascending, final Object[] beginKeys, final boolean beginKeysInclusive,
       final Object[] endKeys, final boolean endKeysInclusive) {
+    if (beginKeys == endKeys && beginKeysInclusive && endKeysInclusive) {
+      final List<Object[]> equalKeys = equalNumberKeys(beginKeys);
+      if (equalKeys != null)
+        return openForQuery(() -> unionOf(equalKeys, key -> range(ascending, key, true, key, true)));
+    }
     return openForQuery(() -> range(ascending, beginKeys, beginKeysInclusive, endKeys, endKeysInclusive));
   }
 
@@ -302,7 +423,8 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     if ((changesBefore & 1) != 0)
       throw new StaleIndexException("Index '" + getName() + "' is being changed by a concurrent DDL");
     if (!isReadyForQueries())
-      throw new StaleIndexException("Index '" + getName() + "' is not ready for queries: it is being built, rebuilt or dropped");
+      throw new StaleIndexException("Index '" + getName() + "' is not ready for queries: it is being built, rebuilt or dropped,"
+          + " or was created after this transaction wrote to its type");
     return changesBefore;
   }
 
@@ -333,7 +455,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
 
   @Override
   public IndexCursor get(final Object[] keys) {
-    checkIsValid();
+    checkIsReadable();
 
     // Check if this is a full-text index to preserve scores
     final IndexInternal first = firstOrNull();
@@ -463,7 +585,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
 
   @Override
   public IndexCursor get(final Object[] keys, final int limit) {
-    checkIsValid();
+    checkIsReadable();
 
     // Check if this is a full-text index to preserve scores
     final IndexInternal first = firstOrNull();
@@ -512,7 +634,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * entries it names, as {@link #get(Object[], int)} does.
    */
   public IndexCursor get(final Object[] keys, final int limit, final WorkGuard guard) {
-    checkIsValid();
+    checkIsReadable();
 
     final IndexInternal first = firstOrNull();
     if (first != null && first.getType() == Schema.INDEX_TYPE.FULL_TEXT)
@@ -1004,6 +1126,12 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   }
 
   @Override
+  public Object[] convertWrittenKeys(final Object[] keys) {
+    checkIsValid();
+    return getFirstUnderlyingIndex().convertWrittenKeys(keys);
+  }
+
+  @Override
   public byte[] getBinaryKeyTypes() {
     checkIsValid();
     return getFirstUnderlyingIndex().getBinaryKeyTypes();
@@ -1314,7 +1442,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       final int bucketId = buckets.get(i).getFileId();
       boolean found = false;
       for (final IndexInternal onBucket : indexesOnBuckets)
-        if (onBucket.getAssociatedBucketId() == bucketId && !(filledOnly && onBucket.isAwaitingFill())) {
+        if (onBucket.getAssociatedBucketId() == bucketId && !(filledOnly && (onBucket.isAwaitingFill() || onBucket.isContentMissing()))) {
           found = true;
           break;
         }
@@ -1350,7 +1478,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       if (first == null || first.getType() == null)
         return false;
       if (first.getType().isPlannable())
-        return isReadyForQueries();
+        return isBuiltForQueries();
       // cached on the type's copy-on-write bucket list and the sub-index change counter (#11303)
       if (!isComplete())
         return false;
@@ -1377,8 +1505,16 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * lookup through it would answer short with no error, and the planner reads the type instead. The answer is for the planners and
    * lookups: writes, uniqueness checks and index maintenance do not consult it. Nor is an index of a type that is not
    * {@link Schema.INDEX_TYPE#isPlannable() plannable}, whatever its state.
+   * <p>
+   * Nor is one that is {@link #isHiddenFromTransaction() hidden} from the transaction of the calling thread (issue #14689): the answer
+   * is for that transaction, not for the others.
    */
   public boolean isReadyForQueries() {
+    return isBuiltForQueries() && !isHiddenFromTransaction();
+  }
+
+  /** {@link #isReadyForQueries()} whatever the transaction of the calling thread: for a lookup another thread is going to make. */
+  public boolean isBuiltForQueries() {
     if (!valid || dropping)
       return false;
     try {
@@ -1395,6 +1531,43 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       LogManager.instance().log(this, Level.FINE, "Index '%s' is not ready for queries: %s", null, getName(), e.getMessage());
       return false;
     }
+  }
+
+  /**
+   * Whether this index misses what the transaction of the calling thread wrote (issue #14689): one of its bucket indexes was bound
+   * after the transaction first wrote to the bucket, and only the commit queues the entries it owes. The transaction reads the records
+   * instead, or is refused by {@link #requireVisibleToTransaction()} where nothing but the index can answer. One volatile read for a
+   * transaction no index was created under.
+   */
+  public boolean isHiddenFromTransaction() {
+    if (type == null)
+      return false;
+    final TransactionContext tx = ((DatabaseInternal) type.getSchema().getEmbedded().getDatabase()).getTransactionIfExists();
+    if (tx == null || !tx.mayHideIndexes())
+      return false;
+    for (final IndexInternal index : indexesOnBuckets)
+      if (tx.isIndexHidden(index))
+        return true;
+    return false;
+  }
+
+  /**
+   * Refuses a read that has no other way to answer than this index while it is {@link #isHiddenFromTransaction() hidden}.
+   *
+   * @throws ConcurrentModificationException the retryable conflict: the index is there from the first write of the retry
+   */
+  public void requireVisibleToTransaction() {
+    if (isHiddenFromTransaction())
+      throw new ConcurrentModificationException("The index '" + getName() + "' was created on type '" + getTypeName()
+          + "' after this transaction wrote to it and does not hold its changes. Please retry the transaction");
+  }
+
+  /** {@link #requireVisibleToTransaction()} for an index a statement names: a type index, or the index of one of its buckets. */
+  public static void requireVisibleToTransaction(final Index index) {
+    final TypeIndex typeIndex = index instanceof TypeIndex named ? named :
+        index instanceof IndexInternal onBucket ? onBucket.getTypeIndex() : null;
+    if (typeIndex != null)
+      typeIndex.requireVisibleToTransaction();
   }
 
   /**
@@ -1473,6 +1646,22 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   }
 
   /**
+   * The indexes of {@code indexes} a query could use but for the transaction of the calling thread, which they are
+   * {@link #isHiddenFromTransaction() hidden} from: what a reader with no scan to fall back on looks for before it reports that there
+   * is no index.
+   */
+  public static List<TypeIndex> filterHiddenFromTransaction(final Collection<TypeIndex> indexes) {
+    List<TypeIndex> result = null;
+    for (final TypeIndex index : indexes)
+      if (index.isHiddenFromTransaction() && index.isBuiltForQueries()) {
+        if (result == null)
+          result = new ArrayList<>(2);
+        result.add(index);
+      }
+    return result != null ? result : List.of();
+  }
+
+  /**
    * The property names of this index when it can answer an exact key lookup (not a FULL_TEXT, vector or geospatial one, which
    * answer by token or similarity), null when it cannot, when it is still being populated, or when it went away while being
    * read: a concurrent DDL can drop or rebuild an index right after {@link #isReadyForQueries()} said yes (issue #8918).
@@ -1489,6 +1678,12 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   private void checkIsValid() {
     if (!valid)
       throw new StaleIndexException("Index '" + getName() + "' is not valid. Probably has been drop or rebuilt");
+  }
+
+  /** {@link #checkIsValid()} for a raw read: the transaction of the calling thread must see its own changes in the answer. */
+  private void checkIsReadable() {
+    checkIsValid();
+    requireVisibleToTransaction();
   }
 
   private IndexInternal getFirstUnderlyingIndex() {

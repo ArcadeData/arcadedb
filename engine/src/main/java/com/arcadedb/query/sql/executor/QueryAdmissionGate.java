@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.engine.MemoryPressure;
 import com.arcadedb.exception.QueryAdmissionException;
 
 import java.util.ArrayDeque;
@@ -49,8 +50,11 @@ import java.util.function.BooleanSupplier;
  * <p>
  * <b>A result read over several messages</b> - a Postgres cursor, a Bolt result stream - is admitted for each message that
  * reads it on, and holds no slot in between. A large Bolt PULL is admitted again for each batch of rows, and writes each
- * batch without a slot. A gRPC stream does the same while it waits for its client to read on: it gives its slot back, and
- * takes one again before it produces the next batch.
+ * batch without a slot, as do a Postgres COPY TO STDOUT and a large fetch from a Postgres cursor. A gRPC stream does the same
+ * while it waits for its client to read on: it gives its slot back, and takes one again before it produces the next batch.
+ * <p>
+ * Between two messages such a result may still hold heap. Before a query is refused only because the heap is above the watermark, the
+ * gate has the ones idle for the longest closed, when that is enough to start it ({@link SuspendedCursor}).
  * <p>
  * <b>Arrival order.</b> Only the head of the queue can be admitted, and a query that arrives while others wait queues
  * behind them even when it could start at once. Each waiter parks on its own condition, so a query that ends wakes the
@@ -163,6 +167,9 @@ public final class QueryAdmissionGate {
 
     lock.lock();
     try {
+      // ABOUT TO BE REFUSED FOR THE HEAP ALONE, AS IT DOES NOT WAIT
+      if (!isQueueing(timeoutMs) && queue.isEmpty() && blocker(maxConcurrent) == Blocker.HEAP)
+        makeRoom();
       // A QUERY THAT ARRIVES WHILE OTHERS WAIT QUEUES BEHIND THEM EVEN WHEN IT COULD START: ARRIVAL ORDER
       if (queue.isEmpty() && blocker(maxConcurrent) == Blocker.NONE)
         return admitLocked();
@@ -345,6 +352,10 @@ public final class QueryAdmissionGate {
     if (running == 0)
       return Blocker.NONE;
 
+    // #16310: THE PROCESS IS SHORT OF MEMORY, WHATEVER THE QUERIES RESERVED: LET THE ONES RUNNING END FIRST
+    if (MemoryPressure.getLevel() >= MemoryPressure.VERY_HIGH)
+      return Blocker.HEAP;
+
     final int watermark = GlobalConfiguration.QUERY_ADMISSION_HEAP_WATERMARK.getValueAsInteger();
     if (watermark <= 0)
       return Blocker.NONE;
@@ -352,6 +363,29 @@ public final class QueryAdmissionGate {
     if (limit <= 0)
       return Blocker.NONE;
     return QueryHeapBudget.getReservedBytes() < limit / 100 * Math.min(watermark, 100) ? Blocker.NONE : Blocker.HEAP;
+  }
+
+  /** Whether a query that cannot start at once waits. */
+  private static boolean isQueueing(final long timeoutMs) {
+    return timeoutMs > 0 && GlobalConfiguration.QUERY_QUEUE_MAX_SIZE.getValueAsInteger() > 0;
+  }
+
+  /**
+   * Closes suspended cursors until the heap is below the watermark, if they hold enough. Called with the lock held, and gives it up
+   * meanwhile: what the caller knew of the queue and of the running queries has to be read again.
+   */
+  private void makeRoom() {
+    final long limit = QueryHeapBudget.getLimitBytes();
+    if (limit <= 0)
+      // HELD BACK BY THE MEMORY PRESSURE WITH THE BUDGET DISABLED: NOTHING TELLS HOW MUCH TO GIVE BACK
+      return;
+    final int watermark = Math.min(GlobalConfiguration.QUERY_ADMISSION_HEAP_WATERMARK.getValueAsInteger(), 100);
+    lock.unlock();
+    try {
+      SuspendedCursor.reclaim(limit - limit / 100 * watermark + 1);
+    } finally {
+      lock.lock();
+    }
   }
 
   private Ticket admitLocked() {
@@ -365,7 +399,7 @@ public final class QueryAdmissionGate {
   /** Queues the query and parks it until it is the head of the queue and can start. Called with the lock held. */
   private Ticket waitForTurn(final long timeoutMs, final BooleanSupplier abandoned) {
     final int maxQueued = GlobalConfiguration.QUERY_QUEUE_MAX_SIZE.getValueAsInteger();
-    if (timeoutMs <= 0 || maxQueued <= 0)
+    if (!isQueueing(timeoutMs))
       throw refuse("it cannot start at once and does not wait (" + GlobalConfiguration.QUERY_QUEUE_TIMEOUT.getKey() + "=" + timeoutMs
           + ", " + GlobalConfiguration.QUERY_QUEUE_MAX_SIZE.getKey() + "=" + maxQueued + ")");
     if (queue.size() >= maxQueued)
@@ -378,8 +412,10 @@ public final class QueryAdmissionGate {
     final long start = System.nanoTime();
     final long deadline = start + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
     boolean admittedNow = false;
+    boolean roomMade = false;
     try {
       while (true) {
+        boolean heapOnly = false;
         final boolean head = turn.equals(queue.peekFirst());
         if (head) {
           // RE-READ: A SETTING CHANGED WHILE WAITING APPLIES TO THE QUERIES ALREADY IN THE QUEUE TOO
@@ -393,11 +429,18 @@ public final class QueryAdmissionGate {
             waitNanos.add(System.nanoTime() - start);
             return admitLocked();
           }
-          if (blocker == Blocker.HEAP)
+          heapOnly = blocker == Blocker.HEAP;
+          if (heapOnly)
             heapDeferrals.increment();
         }
 
         final long remaining = deadline - System.nanoTime();
+        if (remaining <= 0 && heapOnly && !roomMade) {
+          // ONCE: WHAT IT FINDS AFTER THAT IS THE ANSWER
+          roomMade = true;
+          makeRoom();
+          continue;
+        }
         if (remaining <= 0)
           throw refuse("it waited " + timeoutMs + "ms in the queue (" + GlobalConfiguration.QUERY_QUEUE_TIMEOUT.getKey() + ")");
         if (abandoned != null && abandoned.getAsBoolean())

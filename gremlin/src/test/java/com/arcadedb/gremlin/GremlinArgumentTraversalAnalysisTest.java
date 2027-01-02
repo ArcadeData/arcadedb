@@ -395,7 +395,10 @@ class GremlinArgumentTraversalAnalysisTest {
     final File file = new File(path);
     file.delete();
     try {
-      assertIsAReadThatReadsNothing("g.inject(g.io('" + path + "').write().toList())");
+      final QueryEngine.AnalyzedQuery analyzed = analyze("g.inject(g.io('" + path + "').write().toList())");
+      assertThat(analyzed.isIdempotent()).isFalse();
+      assertThat(analyzed.getOperationTypes()).doesNotContain(OperationType.READ);
+      assertThat(recordsRead).hasValue(0);
       assertThat(file).doesNotExist();
     } finally {
       file.delete();

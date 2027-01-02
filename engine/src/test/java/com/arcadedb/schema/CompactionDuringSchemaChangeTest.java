@@ -801,9 +801,10 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     return (TypeIndex) database.getSchema().getIndexByName(name);
   }
 
+  /** Waits as long as it takes: a wait gives up after arcadedb.flushAllPagesTimeout, which some tests make too short for a slow disk. */
   private void flushed() {
     final DatabaseInternal db = (DatabaseInternal) database;
-    assertThat(db.getPageManager().waitAllPagesOfDatabaseAreFlushed(db)).isTrue();
+    await().atMost(HANG).until(() -> db.getPageManager().waitAllPagesOfDatabaseAreFlushed(db));
   }
 
   private static String compactedFiles(final TypeIndex index) throws IOException {

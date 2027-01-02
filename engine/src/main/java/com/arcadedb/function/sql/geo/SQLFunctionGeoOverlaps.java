@@ -58,6 +58,7 @@ public class SQLFunctionGeoOverlaps extends SQLFunctionGeoPredicate {
     final Geometry jts2 = GeoUtils.parseJtsGeometry(geom2);
     if (jts1 == null || jts2 == null)
       return null;
+    GeometryComplexity.checkPair(jts1, jts2);
     return jts1.overlaps(jts2);
   }
 

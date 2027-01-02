@@ -38,7 +38,9 @@ import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ExplicitLockViolationException;
+import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TransactionException;
@@ -60,12 +62,15 @@ import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
+import com.arcadedb.schema.CreatorScope;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.IntIntHashMap;
@@ -78,6 +83,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
@@ -104,6 +110,9 @@ public class TransactionContext implements Transaction {
   // lockLateJoiningFilesInPlace, and tryExtendExplicitLock for #15542). The lock manager has no acquisition without a wait (a
   // timeout of 0 waits forever), so this is the shortest one: it bounds the deadlock two such acquisitions could otherwise form.
   private static final long                          LATE_JOINER_IN_PLACE_LOCK_TIMEOUT_MS = 1L;
+
+  /** A load on one thread ends its batch when the transaction holds one part in this many of the heap budget: {@link #isBatchLarge}. */
+  public static final  int                           LOAD_BUDGET_PARTS          = 8;
 
   // The SHAPE a slot tracked by the disjoint-slot merge has (#6129), kept per slot in SlotRebaseBuffer: the replay
   // checks the marker on the committed page against it, because the very same bytes mean a different record depending
@@ -324,6 +333,11 @@ public class TransactionContext implements Transaction {
   // merge is disabled for the rest of the transaction so heap stays bounded on a very large transaction.
   private       long                                 slotMergeMaxBytes;
   private       long                                 slotRebaseTrackedBytes;
+  // What the transaction holds in heap until it ends, reserved from arcadedb.queryMaxHeapRAM. Charged by the writes made while the
+  // transaction is open: never by a replicated apply or the recovery, which do not come through them, nor by what the commit replays
+  private final TransactionHeap                      heap                  = new TransactionHeap();
+  // Set while the commit completes what it is about to write, still BEGUN: it is in proportion to what was charged, and not refused
+  private       boolean                              completingWrites;
   // The durability settings of the THREAD this context belongs to, set through the Transaction API: null follows the
   // database's own setting (Database.setUseWAL()/setWALFlush()/setAsyncFlush()), which in turn falls back to the
   // database's configuration (issue #8352), as it is NOW: see refreshConfiguredDurability() (issue #15265)
@@ -352,6 +366,11 @@ public class TransactionContext implements Transaction {
    * reused by a later transaction that searches. Cleared by {@link #reset()}, so it cannot outlive its transaction.
    */
   private       boolean                              appendOnlyInserts;
+  /**
+   * With {@link #appendOnlyInserts}: the last page added by the transactions that share this array, as {file id, page number}, so
+   * that each one fills the page the one before it left. Null when the transaction shares it with none.
+   */
+  private       int[]                                lastAppendedPage;
   /**
    * Milliseconds this transaction's commit waits for its file locks, overriding
    * {@link GlobalConfiguration#COMMIT_LOCK_TIMEOUT} when set; {@code null} to use the configured value.
@@ -496,16 +515,20 @@ public class TransactionContext implements Transaction {
   // #15840: the vertices whose edge lists this transaction appended to, whichever way the append is committed: each must still be
   // the vertex it read. Not in the lock set of the commit, see refuseAppendsToVerticesDeletedSinceBegin
   private       RidHashSet                           edgeListOwners;
-  // #10588: TransactionManager.getIndexRegistrationSequence() when this transaction began. An index bound to a type after it owes
+  // #10588: TransactionManager.getIndexRegistrationSequenceAtBegin() when this transaction began. An index bound to a type after it owes
   // this transaction's writes to the buckets it covers an entry each, made up at the commit
   private       long                                 indexRegistrationSequenceAtBegin;
   // #10588: the indexes an index build already queued this transaction's writes for, which the commit must not queue again
-  private       Set<String>                          indexesReconciled;
+  private       Set<Long>                            indexesReconciled;
   // #10588: for each bucket this transaction has written to, the index registration sequence when it first wrote there. An index
   // bound after that write owes the write an entry; one bound before it does not. lastNotedBucket spares the lookup for a run of
   // writes into one bucket, the common case; it is reset wherever the map is (begin() and reset(), which a rollback reaches)
   private       LongLongHashMap                      bucketFirstWriteSequences;
   private       int                                  lastNotedBucket = -1;
+  // #14770: whether records were validated without the lock that excludes a schema change, see validatesOutsideTheLock()
+  private       boolean                              validatesOutsideTheLock;
+  // #16118: the types this commit was let through for with a record its partition key does not map to, to tell them when it ends
+  private       List<LocalDocumentType>              misplacedIn;
   // #8610: identifies the transaction a vertex was read in. Drawn from one JVM-wide sequence, not counted per context,
   // so that a nested transaction (a context of its own) can never share a value with the one it is nested in.
   private static final AtomicLong                    BEGIN_SEQUENCE        = new AtomicLong();
@@ -576,6 +599,9 @@ public class TransactionContext implements Transaction {
   // WITH GRAPHS WHERE EDGES ARE CREATED AND CHUNKS ARE UPDATED MULTIPLE TIMES IN THE SAME TX
   // TODO: OPTIMIZE modifiedRecordsCache STRUCTURE, MAYBE JOIN IT WITH UPDATED RECORDS?
   private       Map<RID, Record>                     updatedRecords              = null;
+  // Who queued the updates made by the body of a trigger, which runs as its creator: the commit writes them after the body has ended, and
+  // writes them as that user. The other updates are not in it: they are written as the user who commits. See noteWhoQueuesTheUpdate()
+  private       Map<RID, SecurityDatabaseUser>       updatesOfTriggerBodies      = null;
   // #4935: snapshot of the last in-transaction indexed state per RID (indexed property values only). When the
   // same record is updated more than once inside one transaction, the second+ update must diff its index change
   // against the previous in-transaction value, not the committed buffer (which stays frozen until commit because
@@ -627,6 +653,12 @@ public class TransactionContext implements Transaction {
   // per commit
   private volatile boolean                           commitPointReached          = false;
   private       Map<String, Object>                  attachments                 = null;
+  // #15819: what the commit has to write in the linked databases, see LinkedCommit
+  private       List<LinkedCommit.Change>            linkedChanges               = null;
+  // #15819: the commit that writes them drives the phases of this transaction
+  private       boolean                              linkedChangesCoordinated    = false;
+  // #15819: this transaction writes the changes another database's one asked for
+  private       boolean                              applyingLinkedChanges       = false;
   // #10040: the client opened this transaction and ends it with its own COMMIT/ROLLBACK, see setClientManaged()
   private       boolean                              clientManaged               = false;
   // #11588: a server opened this transaction around one request, as its auto-commit, see setImplicit()
@@ -688,13 +720,14 @@ public class TransactionContext implements Transaction {
     statementsBegun = 0;
     // a statement that began this transaction from inside another (a script's BEGIN) ends past it: the statements of this one count
     statementDepth = 0;
-    indexRegistrationSequenceAtBegin = database.getTransactionManager().getIndexRegistrationSequence();
+    indexRegistrationSequenceAtBegin = database.getTransactionManager().getIndexRegistrationSequenceAtBegin();
     publishedCommitsAtBegin = database.getTransactionManager().getPublishedCommits();
     nestedPublications = 0;
     mergedEdgeEpoch = database.getTransactionManager().getMergedEdges().getSequence();
     vertexDeleteEpoch = database.getTransactionManager().getVertexDeleteSequence();
     bucketFirstWriteSequences = null;
     lastNotedBucket = -1;
+    validatesOutsideTheLock = false;
     begunUnderWriteRefusal = database instanceof LocalDatabase local ? local.getWriteRefusal() : null;
 
     // Read once per transaction (DATABASE-scope, constant for the DB lifetime): keeps the per-append hot path
@@ -704,6 +737,7 @@ public class TransactionContext implements Transaction {
     staleReadCheck = database.getConfiguration().getValueAsBoolean(GlobalConfiguration.TX_STALE_READ_CHECK);
     slotMergeMaxBytes = database.getConfiguration().getValueAsLong(GlobalConfiguration.TX_PAGE_SLOT_MERGE_MAX_BYTES);
     slotRebaseTrackedBytes = 0;
+    heap.begin();
     statementJournalLimit = database.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_STATEMENT_SAVEPOINT_MAX_ENTRIES);
 
     // Optimized: initial capacity 32 for typical transaction page count
@@ -745,6 +779,47 @@ public class TransactionContext implements Transaction {
       resetAndFireCallbacks();
 
     return phase1 != null ? phase1.result : null;
+  }
+
+  /** The second phase for the commit of several databases (issue #15819), with the durability configured now, as {@link #commit()} does. */
+  void commit2ndPhaseAsConfigured(final TransactionPhase1 changes) {
+    refreshConfiguredDurability();
+    commit2ndPhase(changes);
+  }
+
+  /** The changes the commit owes to the linked databases (issue #15819), null when there is none. */
+  List<LinkedCommit.Change> getLinkedChanges() {
+    return linkedChanges;
+  }
+
+  void addLinkedChange(final LinkedCommit.Change change) {
+    if (linkedChanges == null)
+      linkedChanges = new ArrayList<>();
+    linkedChanges.add(change);
+  }
+
+  int getLinkedChangesCount() {
+    return linkedChanges == null ? 0 : linkedChanges.size();
+  }
+
+  /** Forgets the changes a statement that is taken back registered. */
+  void truncateLinkedChanges(final int size) {
+    if (size == 0)
+      linkedChanges = null;
+    else if (linkedChanges != null && linkedChanges.size() > size)
+      linkedChanges.subList(size, linkedChanges.size()).clear();
+  }
+
+  void setLinkedChangesCoordinated(final boolean linkedChangesCoordinated) {
+    this.linkedChangesCoordinated = linkedChangesCoordinated;
+  }
+
+  public boolean isApplyingLinkedChanges() {
+    return applyingLinkedChanges;
+  }
+
+  void setApplyingLinkedChanges(final boolean applyingLinkedChanges) {
+    this.applyingLinkedChanges = applyingLinkedChanges;
   }
 
   /**
@@ -1088,6 +1163,18 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * Adds to {@code target} every record that existed before this transaction and that it is about to write with a property assigned
+   * (issue #16084): the instances the commit writes, whose buffers hold the committed content after it. A record queued for its
+   * edge-list heads only is left out. Costs one pass over the updated records.
+   */
+  public void collectRecordsWithAssignedProperties(final List<Document> target) {
+    if (updatedRecords != null)
+      for (final Record record : updatedRecords.values())
+        if (record instanceof MutableDocument document && document.arePropertiesAssigned())
+          target.add(document);
+  }
+
+  /**
    * Adds to {@code target} the identity of every vertex this transaction created, has not deleted since and has not committed
    * yet, in creation order (issue #14803). Costs one pass over the records the transaction created.
    */
@@ -1182,6 +1269,18 @@ public class TransactionContext implements Transaction {
   public void setRollbackOnly(final String reason) {
     if (rollbackOnlyReason == null)
       rollbackOnlyReason = reason;
+  }
+
+  /**
+   * Call it when an operation of several writes fails after the first one. What it wrote is in the transaction, so a caller that handles
+   * the failure and commits would store half of the operation, such as an edge record that no vertex lists. The commit is refused instead,
+   * as after a delete that was refused halfway. A statement is taken back to its savepoint by the layer that runs it.
+   */
+  public void failedHalfway(final String operation, final Throwable cause) {
+    if (statement == null)
+      setRollbackOnly(operation + " failed after a part of it was written (" + cause.getClass().getSimpleName() + ")");
+    else
+      statement.nestedStatementFailed(cause);
   }
 
   /** Why {@link #commit1stPhase(boolean)} will refuse this transaction, or {@code null} when it will not. */
@@ -1408,6 +1507,59 @@ public class TransactionContext implements Transaction {
     return pooledStatement;
   }
 
+  /** The estimated heap the transaction holds until it ends, as accounted against {@link GlobalConfiguration#QUERY_MAX_HEAP_RAM}. */
+  long getHeldHeapBytes() {
+    return heap.getHeldBytes();
+  }
+
+  /** The tracker of what the transaction holds, for the queries that write in it: see {@link QueryHeapTracker}. */
+  public QueryHeapTracker getHeapTracker() {
+    return heap.getTracker();
+  }
+
+  /**
+   * Whether this transaction, which a load commits every so many records, holds enough heap to be committed now, before the count is
+   * reached: the count says nothing of how large the records are, or of how many pages they are spread on.
+   *
+   * @param parts the load ends its batch at one part in {@code parts} of {@link GlobalConfiguration#QUERY_MAX_HEAP_RAM}
+   */
+  public boolean isBatchLarge(final int parts) {
+    return heap.holdsPartOfBudget(parts);
+  }
+
+  /**
+   * Accounts {@code bytes} more held until the transaction ends. A refusal can come part-way through a write (the second page of a
+   * record, an index entry of a record already in its page), so what was written has to be taken back: with the running statement
+   * when there is one, with the whole transaction otherwise.
+   *
+   * @throws HeapLimitExceededException       when the transaction alone would hold more than the whole budget
+   * @throws QueryHeapBudgetExceededException when the queries and the transactions running now hold too much of it, which is transient
+   */
+  private void chargeHeap(final long bytes) {
+    if (status != STATUS.BEGUN || completingWrites || !heap.isBudgeted())
+      return;
+    final RuntimeException refusal = heap.charge(bytes);
+    if (refusal == null)
+      return;
+    if (statement != null)
+      statement.nestedStatementFailed(refusal);
+    else
+      setRollbackOnly("it was refused the heap for what it holds until its commit");
+    throw refusal;
+  }
+
+  /** Accounts what {@code record} takes now, in place of what {@code previous}, the instance it replaces, was accounted for. */
+  private void chargeRecord(final Record record, final Record previous, final boolean deferred) {
+    if (status != STATUS.BEGUN || completingWrites || !heap.isBudgeted())
+      return;
+    if (previous != null && !(record instanceof MutableDocument))
+      // A chunk or a directory of an edge list has the size it was created with
+      return;
+    final int bytes = TransactionHeap.ofRecord(record, deferred);
+    chargeHeap(bytes - (long) (previous != null ? TransactionHeap.chargedOf(previous) : 0));
+    TransactionHeap.setCharged(record, bytes);
+  }
+
   int getInsertReservationCount() {
     return insertReservationCount;
   }
@@ -1426,7 +1578,8 @@ public class TransactionContext implements Transaction {
     mergedEdgeMarkedCount = (int) mark;
   }
 
-  int getAfterCommitCallbackCount() {
+  /** How many callbacks a commit would run: a transaction that changed nothing can still owe some. */
+  public int getAfterCommitCallbackCount() {
     return afterCommitCallbacks != null ? afterCommitCallbacks.size() : 0;
   }
 
@@ -1460,16 +1613,20 @@ public class TransactionContext implements Transaction {
     scannedBuckets = buckets;
   }
 
-  void restoreModifiedRecord(final RID rid, final Record previous) {
+  void restoreModifiedRecord(final RID rid, final Record previous, final int chargedBefore) {
     stampRecord(rid);
+    if (previous != null)
+      TransactionHeap.setCharged(previous, chargedBefore);
     if (previous == null)
       modifiedRecordsCache.remove(rid);
     else
       modifiedRecordsCache.put(rid, previous);
   }
 
-  void restoreUpdatedRecord(final RID rid, final Record previous) {
+  void restoreUpdatedRecord(final RID rid, final Record previous, final int chargedBefore) {
     stampRecord(rid);
+    if (previous != null)
+      TransactionHeap.setCharged(previous, chargedBefore);
     if (previous == null) {
       if (updatedRecords != null)
         updatedRecords.remove(rid);
@@ -1494,6 +1651,17 @@ public class TransactionContext implements Transaction {
       if (updatedRecordsIndexSnapshot == null)
         updatedRecordsIndexSnapshot = new HashMap<>();
       updatedRecordsIndexSnapshot.put(rid, previous);
+    }
+  }
+
+  void restoreUpdateUser(final RID rid, final SecurityDatabaseUser previous) {
+    if (previous == null) {
+      if (updatesOfTriggerBodies != null)
+        updatesOfTriggerBodies.remove(rid);
+    } else {
+      if (updatesOfTriggerBodies == null)
+        updatesOfTriggerBodies = new HashMap<>();
+      updatesOfTriggerBodies.put(rid, previous);
     }
   }
 
@@ -1593,8 +1761,9 @@ public class TransactionContext implements Transaction {
 
   /** Gives back what only grows: the records created, the slots reserved, the callbacks registered, the writes counted. */
   void restoreAppendOnlyState(final int newRecordsMark, final int reservationMark, final int callbackMark,
-      final long completedWrites, final long unidirectionalSequence) {
+      final long completedWrites, final long unidirectionalSequence, final long heldHeapMark) {
     ++structuralStamp;
+    heap.restore(heldHeapMark);
     // The records the statement created exist no more: like a rolled back transaction, their object can be inserted again
     newRecords.truncateResettingIdentity(newRecordsMark);
     // Hashed again at the next question, from the records that are left
@@ -1640,6 +1809,11 @@ public class TransactionContext implements Transaction {
   }
 
   public void updateRecordInCache(final Record record) {
+    updateRecordInCache(record, false);
+  }
+
+  /** @param deferred whether the commit writes the record, rather than its write being in the pages already */
+  private void updateRecordInCache(final Record record, final boolean deferred) {
     stampRecord(record.getIdentity());
     if (database.isReadYourWrites()) {
       final RID rid = record.getIdentity();
@@ -1647,9 +1821,12 @@ public class TransactionContext implements Transaction {
         throw new IllegalArgumentException("Cannot update record in TX cache because it is not persistent: " + record);
 
       if (record instanceof RecordInternal) {
-        final Record previous = modifiedRecordsCache.put(rid, record);
+        final Record previous = modifiedRecordsCache.get(rid);
+        final int chargedBefore = TransactionHeap.chargedOf(previous);
+        chargeRecord(record, previous, deferred);
+        modifiedRecordsCache.put(rid, record);
         if (statement != null)
-          statement.modifiedCachePut(rid, previous, record);
+          statement.modifiedCachePut(rid, previous, record, chargedBefore);
       } else
         immutableRecordsCache.put(rid, record);
     }
@@ -1751,6 +1928,31 @@ public class TransactionContext implements Transaction {
    */
   public void setAppendOnlyInserts(final boolean appendOnlyInserts) {
     this.appendOnlyInserts = appendOnlyInserts;
+    this.lastAppendedPage = null;
+  }
+
+  /**
+   * As {@link #setAppendOnlyInserts(boolean)}, for a transaction that is one of a sequence: many small ones would each leave a page
+   * almost empty.
+   *
+   * @param lastAppendedPage the {file id, page number} the transactions of the sequence hand to each other, -1 at the start. They
+   *                         run one after the other, never two at once
+   */
+  public void setAppendOnlyInserts(final int[] lastAppendedPage) {
+    this.appendOnlyInserts = true;
+    this.lastAppendedPage = lastAppendedPage;
+  }
+
+  /** @return the last page the sequence of transactions added to the file, -1 if none: see {@link #setAppendOnlyInserts(int[])} */
+  public int getLastAppendedPage(final int fileId) {
+    return lastAppendedPage != null && lastAppendedPage[0] == fileId ? lastAppendedPage[1] : -1;
+  }
+
+  public void setLastAppendedPage(final int fileId, final int pageNumber) {
+    if (lastAppendedPage != null) {
+      lastAppendedPage[0] = fileId;
+      lastAppendedPage[1] = pageNumber;
+    }
   }
 
   /** @return whether the space this transaction allocates in a bucket is appended, see {@link #setAppendOnlyInserts(boolean)} */
@@ -1934,6 +2136,7 @@ public class TransactionContext implements Transaction {
     newPages = null;
     updatedRecords = null;
     updatedRecordsIndexSnapshot = null;
+    updatesOfTriggerBodies = null;
     readonlyValuesOfDeferredWrites = null;
 
     // #11498: what the commit locks protect is gone from here on - the pages and the index replay were dropped above - so they
@@ -2161,6 +2364,12 @@ public class TransactionContext implements Transaction {
   public void transferToCurrentThread() {
     if (afterCompletionCallbacks != null)
       afterCompletionOwner = Thread.currentThread();
+  }
+
+  /** #15819: refuses a commit that would leave the other side of the edges into linked databases unwritten. */
+  private void checkLinkedChangesAreCoordinated() {
+    if (linkedChanges != null && !linkedChangesCoordinated)
+      throw new TransactionException("The transaction changed edges into a linked database: it has to be committed through the database");
   }
 
   /**
@@ -2525,6 +2734,20 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * {@link #checkRecordIsStillTheOneRead} for an update that waits for the commit. A record that is gone from the page is refused here
+   * and not at the commit: a record this transaction inserts can take its slot in between, and the commit would write the update of the
+   * deleted record over it. So is one a concurrent commit created on a page this transaction already held (#12644): its copy of the page
+   * has no slot to write it through, and the slot is free for an insert as soon as another commit deletes the record.
+   */
+  private static void checkQueuedUpdate(final LocalBucket bucket, final RID rid, final BasePage recordPage, final Record record) {
+    if (recordPage != null && !bucket.holdsRecordAt(rid, recordPage))
+      throw new ConcurrentModificationException("Record " + rid + " updated in transaction was " + (bucket.isRecordHiddenByOwnPageImage(rid) ?
+          "created by a concurrent transaction after this one took its page" :
+          "deleted by a concurrent transaction") + ". Please retry the operation");
+    checkRecordIsStillTheOneRead(bucket, rid, recordPage, record);
+  }
+
+  /**
    * Queues a record for the deferred write performed by {@link #commit1stPhase()}.
    * <p>
    * A dropped write (see {@code false} below) leaves two traces, both deliberate. {@code onBeforeUpdate} has already
@@ -2562,6 +2785,8 @@ public class TransactionContext implements Transaction {
       throw new ConcurrentModificationException("Record " + rid + " was modified by a concurrent transaction after it was "
           + "read in this transaction. Please retry the operation");
 
+    noteWhoQueuesTheUpdate(rid);
+
     if (updatedRecords == null)
       updatedRecords = new HashMap<>();
 
@@ -2572,9 +2797,16 @@ public class TransactionContext implements Transaction {
       vertex.adoptEdgeListHeadsOf(held != null ? held : modifiedRecordsCache.get(rid));
     }
 
+    // Asked before the record is accounted again: it can be the very instance that is queued already
+    final Record queued = updatedRecords.get(rid);
+    final int chargedBefore = TransactionHeap.chargedOf(queued);
+    if (!database.isReadYourWrites())
+      // With read-your-writes on it is accounted with the record cache, below
+      chargeRecord(record, queued, true);
+
     final Record previousQueued = updatedRecords.put(rid, record);
     if (statement != null)
-      statement.updatedPut(rid, previousQueued, record);
+      statement.updatedPut(rid, previousQueued, record, chargedBefore);
     if (previousQueued == null) {
       final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(rid.getBucketId());
       final MutablePage recordPage = bucket.fetchPageInTransaction(rid);
@@ -2583,9 +2815,9 @@ public class TransactionContext implements Transaction {
       // by neither.
       final long fingerprint = bucket.offPageContentFingerprint(rid, recordPage, slotMerge);
       try {
-        checkRecordIsStillTheOneRead(bucket, rid, recordPage, record);
+        checkQueuedUpdate(bucket, rid, recordPage, record);
       } catch (final ConcurrentModificationException e) {
-        if (isEdgeListOnlyWrite(record)) {
+        if (isEdgeListOnlyWrite(record) && bucket.holdsRecordAt(rid, recordPage)) {
           // #11498: a vertex whose edge-list head this transaction moved, and nothing else: the commit merges the move onto
           // whatever the concurrent transaction committed (mergeEdgeListHeads), and refuses it there if that is not possible
           if (staleEdgeListWrites == null)
@@ -2614,7 +2846,7 @@ public class TransactionContext implements Transaction {
           statement.offPageFingerprintChanged(rid, previousFingerprint);
       }
     }
-    updateRecordInCache(record);
+    updateRecordInCache(record, true);
     removeImmutableRecordsOfSamePage(record.getIdentity());
     return true;
   }
@@ -2625,6 +2857,61 @@ public class TransactionContext implements Transaction {
    */
   private boolean isEdgeListOnlyWrite(final Record record) {
     return slotMerge && !edgeListHeadMergeRefused && record instanceof MutableVertex vertex && !vertex.arePropertiesAssigned();
+  }
+
+  /**
+   * An update made by the body of a trigger is checked here against the creator of the trigger, an edge list too, and is written at the
+   * commit as that user, whoever commits. One the transaction had already queued stays with who queued it first, and one the
+   * transaction makes again out of a body goes back to the user who commits: what that user wrote is always checked against them.
+   */
+  private void noteWhoQueuesTheUpdate(final RID rid) {
+    if (database.getSecurity() == null)
+      return;
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    final SecurityDatabaseUser user = context != null ? context.getCurrentUser() : null;
+    if (CreatorScope.isOfTrigger(user)) {
+      database.checkPermissionsOnFile(rid.getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+      if (!isUpdateQueued(rid)) {
+        if (updatesOfTriggerBodies == null)
+          updatesOfTriggerBodies = new HashMap<>();
+        final SecurityDatabaseUser previous = updatesOfTriggerBodies.put(rid, user);
+        if (statement != null)
+          statement.updateUserChanged(rid, previous);
+      }
+    } else if (updatesOfTriggerBodies != null) {
+      final SecurityDatabaseUser previous = updatesOfTriggerBodies.remove(rid);
+      if (previous != null && statement != null)
+        statement.updateUserChanged(rid, previous);
+    }
+  }
+
+  /** Runs a step of the commit about the update queued for {@code rid} as the user {@link #noteWhoQueuesTheUpdate} noted, if any. */
+  private <T> T asWhoQueuedTheUpdate(final RID rid, final Callable<T> step) throws IOException {
+    final SecurityDatabaseUser user = updatesOfTriggerBodies != null ? updatesOfTriggerBodies.get(rid) : null;
+    final DatabaseContext.DatabaseContextTL context = user != null ? DatabaseContext.INSTANCE.getContext(database.getDatabasePath()) : null;
+    final SecurityDatabaseUser previous = user != null ? context.getCurrentUser() : null;
+    if (user != null)
+      context.setCurrentUser(user);
+    try {
+      return step.call();
+    } catch (final RuntimeException | IOException e) {
+      throw e;
+    } catch (final Exception e) {
+      throw new TransactionException("Error on writing the record " + rid, e);
+    } finally {
+      if (user != null)
+        context.setCurrentUser(previous);
+    }
+  }
+
+  private void writeQueuedUpdate(final RID queuedAs, final Record record) throws IOException {
+    if (updatesOfTriggerBodies == null)
+      database.updateRecordNoLock(record, false);
+    else
+      asWhoQueuedTheUpdate(queuedAs, () -> {
+        database.updateRecordNoLock(record, false);
+        return null;
+      });
   }
 
   /**
@@ -2863,6 +3150,25 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * {@link #getPageForAbsoluteReads} for a reader that keeps nothing of the page, nor a view of it, past the read it is part of: a scan
+   * may then use the memory of the page again (issue #16310).
+   */
+  public BasePage getPageForTransientReads(final PageId pageId, final int size) throws IOException {
+    if (isRepeatableRead())
+      return getPage(pageId, size);
+
+    final BasePage page = getPageHeldByTransaction(pageId);
+    return page != null ? page : database.getPageManager().getSharedPageForTransientReads(pageId, size);
+  }
+
+  /** {@link #getPageForTransientReads} for a page the caller knows the transaction does not hold, see {@link #getPinnedPage}. */
+  public BasePage getPageNotHeldForTransientReads(final PageId pageId, final int size) throws IOException {
+    return isRepeatableRead() ?
+        getPageNotHeldForAbsoluteReads(pageId, size) :
+        database.getPageManager().getSharedPageForTransientReads(pageId, size);
+  }
+
+  /**
    * {@link #getPageForAbsoluteReads} for a page that is NEVER pinned, whatever the isolation level: a page the transaction wrote
    * is answered as {@code getPageForAbsoluteReads} answers it, any other is the newest committed version of the page, and a
    * {@code REPEATABLE_READ} transaction keeps nothing of it (issue #13050).
@@ -2931,6 +3237,7 @@ public class TransactionContext implements Transaction {
         page = newPages.get(pageId);
 
       if (page == null) {
+        chargeHeap(pageSize);
         // IF AVAILABLE REMOVE THE PAGE FROM IMMUTABLE PAGES TO KEEP ONLY ONE PAGE IN RAM
         final ImmutablePage loadedPage = immutablePages.remove(pageId);
         if (loadedPage == null) {
@@ -2972,10 +3279,12 @@ public class TransactionContext implements Transaction {
     if (!isActive())
       throw new TransactionException("Transaction not active");
 
-    final MutablePage mutablePage = page.modify();
-
     final PageId pageId = page.getPageId();
     final boolean isNew = newPages.containsKey(pageId);
+    if (!isNew && !modifiedPages.containsKey(pageId))
+      chargeHeap(page.getPhysicalSize());
+
+    final MutablePage mutablePage = page.modify();
     final MutablePage previous = isNew ? newPages.put(pageId, mutablePage) : modifiedPages.put(pageId, mutablePage);
     stampFile(pageId.getFileId());
 
@@ -2995,6 +3304,7 @@ public class TransactionContext implements Transaction {
 
   public MutablePage addPage(final PageId pageId, final int pageSize) {
     assureIsActive();
+    chargeHeap(pageSize);
 
     // CREATE A PAGE ID BASED ON NEW PAGES IN TX. IN CASE OF ROLLBACK THEY ARE SIMPLY REMOVED AND THE GLOBAL PAGE COUNT IS UNCHANGED
     final MutablePage page = new MutablePage(pageId, pageSize);
@@ -3433,7 +3743,8 @@ public class TransactionContext implements Transaction {
       // aborting the tx.
       final MutableEdgeSegment segment;
       try {
-        segment = new MutableEdgeSegment(database, segmentRID, bucket.getRecord(segmentRID).copyOfContent());
+        segment = new MutableEdgeSegment(database, segmentRID,
+            asWhoQueuedTheUpdate(segmentRID, () -> bucket.getRecord(segmentRID)).copyOfContent());
       } catch (final RecordNotFoundException e) {
         throw new ConcurrentModificationException(
             "Edge-append rebase not possible: chunk " + segmentRID + " no longer exists. Please retry the operation");
@@ -3463,7 +3774,7 @@ public class TransactionContext implements Transaction {
       else
         // Immediate synchronous page write: updatedRecords was already drained earlier in commit1stPhase, so the
         // deferred updateRecord path would never be flushed.
-        database.updateRecordNoLock(segment, false);
+        writeQueuedUpdate(segmentRID, segment);
     }
 
     final MutablePage rebased = modifiedPages.get(pageId);
@@ -5061,9 +5372,11 @@ public class TransactionContext implements Transaction {
     slotRebaseByPage = null;
     slotRebasePoisonedPages = null;
     slotRebaseTrackedBytes = 0;
+    heap.release();
     offPageFingerprints = null;
     updatedRecords = null;
     updatedRecordsIndexSnapshot = null;
+    updatesOfTriggerBodies = null;
     readonlyValuesOfDeferredWrites = null;
     newPageCounters.clear();
     immutablePages.clear();
@@ -5072,6 +5385,7 @@ public class TransactionContext implements Transaction {
     commitLockTimeout = null;
     useWALOverride = null;
     appendOnlyInserts = false;
+    lastAppendedPage = null;
   }
 
   /**
@@ -5203,7 +5517,7 @@ public class TransactionContext implements Transaction {
         final MutablePage page = getPageToModify(pageId, pageSize, isNew);
 
         // APPLY THE CHANGE TO THE PAGE
-        page.writeByteArray(p.changesFrom - BasePage.PAGE_HEADER_SIZE, p.currentContent.content);
+        p.writeTo(page);
         page.setContentSize(p.currentPageSize);
 
         if (isNew) {
@@ -5235,6 +5549,34 @@ public class TransactionContext implements Transaction {
     }
   }
 
+  /** What the commit still adds to the transaction while it is BEGUN, before it takes its locks. */
+  private void completeWritesBeforeCommit(final boolean isLeader) {
+    // Issue #15582: before the before-commit callbacks, which read the changes a view's capture holds
+    reconcileMaterializedViewsRegisteredSinceBegin();
+
+    // Issue #11937: still BEGUN, so a callback reads the records as the commit is about to write them
+    fireBeforeCommitCallbacks();
+    // A CALLBACK CAN HAVE CHANGED THE FIRST ONE
+    checkLinkedChangesAreCoordinated();
+
+    // Issue #16118: before any entry is queued for a transaction it refuses
+    refuseRecordsMisplacedByAPartitioningChange();
+
+    // Issue #14770: here for the same reason
+    refuseRecordsViolatingADeclaration();
+
+    // Issue #10588: while the transaction is still BEGUN, the one state an index queues an entry instead of writing it
+    reconcileIndexesRegisteredSinceBegin(isLeader);
+
+    // Issue #11751: the same state, for what was assigned to a record after the save() that queued it, since the flush below writes the
+    // record as it is now and does not index. After the reconciliation, which brings the new indexes to the pending values of the records.
+    // Issue #12612: such a record is validated first, since the save that validated it saw other values
+    indexPropertiesAssignedAfterTheirSave();
+
+    // Issue #12483: the values of the relationships this transaction created are final now, the SET that followed a CREATE included
+    markRelationshipsOfIndexedTypes();
+  }
+
   /**
    * Locks the files in order, then checks all the pre-conditions.
    * <p>
@@ -5262,6 +5604,13 @@ public class TransactionContext implements Transaction {
       throw new TransactionException("Transaction cannot be committed: " + rollbackOnlyReason
           + ". Roll it back and retry");
 
+    // #16036: a commit asked for from inside a statement (a function, a script) that holds the half of an operation that failed.
+    // endStatement() would refuse it only once it is published. Not marked rollback-only: the statement can still be taken back
+    if (statement != null && statement.getNestedFailure() != null)
+      throw new TransactionException("Transaction cannot be committed: an operation of the running statement failed after a part of it "
+          + "was written (" + statement.getNestedFailure().getClass().getSimpleName() + "). Roll it back and retry");
+    checkLinkedChangesAreCoordinated();
+
     // Issue #9680: a statement terminated on request does not publish what it wrote, even when it reached its commit
     // without passing a check on the way. Same placement as the refusal above and for the same reason: the status has
     // not moved yet, so the caller's error handling rolls the transaction back.
@@ -5281,22 +5630,17 @@ public class TransactionContext implements Transaction {
           + "began (" + begunUnderWriteRefusal + "). Retry it");
     }
 
-    // Issue #15582: before the before-commit callbacks, which read the changes a view's capture holds
-    reconcileMaterializedViewsRegisteredSinceBegin();
+    // Before any lock is taken: the pages could not be published until the read this commit was asked from is over. A before-commit
+    // callback may write too
+    if ((updatedRecords != null || beforeCommitCallbacks != null || hasChanges()) && database.getPageManager().isHoldingPublications())
+      throw new TransactionException("Transaction cannot be committed from inside a read that keeps the commits out until it is over");
 
-    // Issue #11937: still BEGUN, so a callback reads the records as the commit is about to write them
-    fireBeforeCommitCallbacks();
-
-    // Issue #10588: while the transaction is still BEGUN, the one state an index queues an entry instead of writing it
-    reconcileIndexesRegisteredSinceBegin();
-
-    // Issue #11751: the same state, for what was assigned to a record after the save() that queued it, since the flush below writes the
-    // record as it is now and does not index. After the reconciliation, which brings the new indexes to the pending values of the records.
-    // Issue #12612: such a record is validated first, since the save that validated it saw other values
-    indexPropertiesAssignedAfterTheirSave();
-
-    // Issue #12483: the values of the relationships this transaction created are final now, the SET that followed a CREATE included
-    markRelationshipsOfIndexedTypes();
+    completingWrites = true;
+    try {
+      completeWritesBeforeCommit(isLeader);
+    } finally {
+      completingWrites = false;
+    }
 
     // Acquire file locks BEFORE processing updatedRecords so that updateRecordNoLock
     // (which loads pages and follows multi-page record chunk chains) is serialized.
@@ -5362,7 +5706,7 @@ public class TransactionContext implements Transaction {
       if (updatedRecords != null) {
         for (final Record rec : updatedRecords.values())
           try {
-            database.updateRecordNoLock(rec, false);
+            writeQueuedUpdate(rec.getIdentity(), rec);
           } catch (final RecordNotFoundException e) {
             // #4959: the record vanished between the in-tx update and the commit (deleted by a concurrent
             // transaction whose effect this tx's page was loaded after, so the MVCC page-version check cannot
@@ -5543,7 +5887,15 @@ public class TransactionContext implements Transaction {
 
       return new TransactionPhase1(result, pages);
 
-    } catch (final DuplicatedKeyException | NeedRetryException e) {
+    } catch (final DuplicatedKeyException | ExplicitLockViolationException e) {
+      // Read before the rollback clears it
+      final boolean ofANewIndex = !isLeader && indexesReconciled != null
+          && (!(e instanceof DuplicatedKeyException duplicate) || isIndexReconciled(duplicate.getIndexName()));
+      rollback();
+      if (ofANewIndex)
+        throw refusedByAnIndexOfTheLeader(e);
+      throw e;
+    } catch (final NeedRetryException e) {
       // NeedRetryException covers ConcurrentModificationException AND every other retryable conflict, notably
       // LockTimeoutException from the commit file-lock acquisition: wrapping those in the generic
       // TransactionException below silently made a retryable contention error NON-retryable, so under heavy
@@ -5754,6 +6106,7 @@ public class TransactionContext implements Transaction {
       final long pageWALSyncTicket = Math.max(deferredWALSyncTicket, database.getTransactionManager().getPendingWALSyncTicket());
       for (final MutablePage page : pagesToPublish) {
         page.markPublished();
+        page.setDescribedByWAL(changes.result != null);
         if (pageWALSyncTicket > 0)
           page.setWALSyncTicket(pageWALSyncTicket);
       }
@@ -6277,7 +6630,8 @@ public class TransactionContext implements Transaction {
 
   public void addIndexOperation(final IndexInternal index, final TransactionIndexContext.IndexKey.IndexKeyOperation operation,
       final Object[] keys, final RID rid) {
-    indexChanges.addIndexKeyLock(index, operation, keys, rid);
+    if (indexChanges.addIndexKeyLock(index, operation, keys, rid))
+      chargeHeap(TransactionHeap.ofIndexEntry(keys));
   }
 
   /**
@@ -6347,6 +6701,9 @@ public class TransactionContext implements Transaction {
       statement = null;
       ended.end();
     }
+    linkedChanges = null;
+    linkedChangesCoordinated = false;
+    applyingLinkedChanges = false;
     unidirectionalEdgeTargets = null;
     unidirectionalScanEpoch = -1L;
     scannedBuckets = null;
@@ -6390,9 +6747,11 @@ public class TransactionContext implements Transaction {
     slotRebaseByPage = null;
     slotRebasePoisonedPages = null;
     slotRebaseTrackedBytes = 0;
+    heap.release();
     offPageFingerprints = null;
     updatedRecords = null;
     updatedRecordsIndexSnapshot = null;
+    updatesOfTriggerBodies = null;
     readonlyValuesOfDeferredWrites = null;
     newPageCounters.clear();
     modifiedRecordsCache = clearOrReplace(modifiedRecordsCache, RECORDS_CACHE_CAPACITY);
@@ -6441,7 +6800,14 @@ public class TransactionContext implements Transaction {
     commitLockTimeout = null;
     useWALOverride = null;
     appendOnlyInserts = false;
+    lastAppendedPage = null;
     txId = -1;
+    // The records are published, or never will be: a repartition of their types that waited for them can scan (#16118)
+    if (misplacedIn != null) {
+      for (final LocalDocumentType type : misplacedIn)
+        type.misplacedCommitEnded();
+      misplacedIn = null;
+    }
   }
 
   /**
@@ -6482,16 +6848,19 @@ public class TransactionContext implements Transaction {
   /**
    * Releases the pages pinned since {@code mark} was taken by {@link #beginPinRecording()}, so the next read of them is served from
    * the committed state again, and forgets them. The pages pinned before the mark and the pages this transaction modified are kept.
+   *
+   * @return the number of pages released
    */
-  public void releasePinsSince(final int mark) {
+  public int releasePinsSince(final int mark) {
     if (mark < 0 || pinJournal == null || mark > pinJournal.size())
-      return;
+      return 0;
     final int size = pinJournal.size();
     if (mark < size)
       LogManager.instance().log(this, Level.FINE, "Releasing the %d pages pinned by a read that a commit overlapped", null, size - mark);
     for (int i = size - 1; i >= mark; i--)
       immutablePages.remove(pinJournal.get(i));
     pinJournal.subList(mark, size).clear();
+    return size - mark;
   }
 
   /** Ends the recording {@link #beginPinRecording()} started; the journal is dropped with the last one. */
@@ -6921,6 +7290,10 @@ public class TransactionContext implements Transaction {
     if (!createdEdgeOfIndexedType && !(createdEdge
         && database.getTransactionManager().getIndexRegistrationSequence() != indexRegistrationSequenceAtBegin))
       return;
+    IndexMaintenanceReads.runWithoutPermissions(database, this::markCreatedRelationships);
+  }
+
+  private void markCreatedRelationships() {
     final LocalSchema schema = database.getSchema().getEmbedded();
     DocumentType lastType = null;
     TypeIndex[] lastIndexes = null;
@@ -7002,10 +7375,13 @@ public class TransactionContext implements Transaction {
     return false;
   }
 
-  /** The relationship at {@code rid} as the transaction wrote it to its page, or null when it is not there. */
+  /**
+   * The relationship at {@code rid} as the transaction wrote it to its page, or null when it is not there. Only its key is used, so no
+   * permission is asked: who commits may not read what the body of a trigger created.
+   */
   private Edge writtenEdge(final RID rid, final DocumentType type) {
     try {
-      final Binary written = ((LocalBucket) database.getSchema().getBucketById(rid.getBucketId())).getRecord(rid);
+      final Binary written = ((LocalBucket) database.getSchema().getBucketById(rid.getBucketId())).getRecordWithoutEvents(rid);
       return written != null && database.getRecordFactory().newImmutableRecord(database, type, rid, written, null) instanceof Edge edge ?
           edge :
           null;
@@ -7156,7 +7532,7 @@ public class TransactionContext implements Transaction {
         throw new ConcurrentModificationException(
             "Record " + rid + " was modified by a concurrent transaction. Please retry the operation");
 
-      final byte[] merged = mergedEdgeListImage(vertex, base, committed);
+      final byte[] merged = asWhoQueuedTheUpdate(rid, () -> mergedEdgeListImage(vertex, base, committed));
       // Not dirty: the vertex is written as the merged image, byte for byte, its properties untouched
       ((MutableDocument) vertex).restoreContent(new Binary(merged), false, false);
 
@@ -7344,7 +7720,10 @@ public class TransactionContext implements Transaction {
           throw new ConcurrentModificationException(
               "Edge-append rebase not possible: chunk " + segmentRID + " filled up concurrently. Please retry the operation");
       overflow.setPrevious(previousHead != null ? previousHead : NO_PREVIOUS_SEGMENT);
-      database.createRecord(overflow, bucket.getName());
+      asWhoQueuedTheUpdate(segmentRID, () -> {
+        database.createRecord(overflow, bucket.getName());
+        return null;
+      });
 
       // The chunk keeps what it has on the committed page: this transaction no longer writes it
       updatedRecords.remove(segmentRID);
@@ -7368,6 +7747,8 @@ public class TransactionContext implements Transaction {
           mergedEdgeListBases = new HashMap<>();
         mergedEdgeListBases.put(owner, ownerImage);
         updatedRecords.put(owner, ownerVertex);
+        if (updatesOfTriggerBodies != null && updatesOfTriggerBodies.get(segmentRID) instanceof SecurityDatabaseUser queuer)
+          updatesOfTriggerBodies.put(owner, queuer);
         updateRecordInCache(ownerVertex);
       }
 
@@ -7445,7 +7826,7 @@ public class TransactionContext implements Transaction {
       final RID segmentRID = firstPutInFront.getIdentity();
       if (updatedRecords.get(segmentRID) != firstPutInFront)
         // not queued (the instance the transaction holds is written by the loop that follows): written now
-        database.updateRecordNoLock(firstPutInFront, false);
+        writeQueuedUpdate(vertex.getIdentity(), firstPutInFront);
     }
 
     writeEdgeListHeadAt(merged, offset, ownHead);
@@ -7610,11 +7991,14 @@ public class TransactionContext implements Transaction {
    * Records that the entries of the index for what this transaction wrote were queued on it by an index build that joined the
    * transaction (issue #10588), so its commit does not queue them a second time: the pass is one read of the committed and the
    * pending version of every record written to the bucket.
+   * <p>
+   * The index is known by the sequence its registration took, not by its name: a rename (the compaction of a vector index makes one)
+   * keeps the sequence.
    */
-  public void indexReconciled(final String indexName) {
+  public void indexReconciled(final long registrationSequence) {
     if (indexesReconciled == null)
       indexesReconciled = new HashSet<>();
-    indexesReconciled.add(indexName);
+    indexesReconciled.add(registrationSequence);
   }
 
   /**
@@ -7646,9 +8030,38 @@ public class TransactionContext implements Transaction {
     return sequenceAtFirstWrite >= 0L && sequenceAtFirstWrite < registrationSequence;
   }
 
-  /** Whether {@link #indexReconciled} was called for the index since this transaction began. */
-  public boolean isIndexReconciled(final String indexName) {
-    return indexesReconciled != null && indexesReconciled.contains(indexName);
+  /** Whether {@link #indexReconciled} was called for the index bound at {@code registrationSequence} since this transaction began. */
+  public boolean isIndexReconciled(final long registrationSequence) {
+    return indexesReconciled != null && indexesReconciled.contains(registrationSequence);
+  }
+
+  /**
+   * Whether an index can be hidden from this transaction (issue #14689): it wrote to a bucket, and an index was bound to a type since
+   * it began. False for nearly every transaction, at the cost of one volatile read, so it is asked before {@link #isIndexHidden}.
+   */
+  public boolean mayHideIndexes() {
+    return bucketFirstWriteSequences != null
+        && database.getTransactionManager().getIndexRegistrationSequence() != indexRegistrationSequenceAtBegin;
+  }
+
+  /**
+   * Whether the bucket index misses what this transaction wrote (issue #14689): it was bound to its type after the transaction first
+   * wrote to its bucket, and the entries the transaction owes it are queued by the commit only. A read of this transaction through it
+   * would answer by the committed values, so it must not be used until then.
+   */
+  public boolean isIndexHidden(final IndexInternal index) {
+    if (!mayHideIndexes())
+      return false;
+    final long registeredAt = database.getTransactionManager().getIndexRegisteredAt(index.getName());
+    return wroteToBucketBefore(index.getAssociatedBucketId(), registeredAt) && !isIndexReconciled(registeredAt);
+  }
+
+  /**
+   * Whether any index is hidden from this transaction, see {@link #isIndexHidden}: its plans are then its own, neither taken from the
+   * plan caches of the database, whose plans can read the index, nor left there, where they would keep the others from reading it.
+   */
+  public boolean hidesAnyIndex() {
+    return mayHideIndexes() && database.getSchema().getEmbedded().isAnyIndexHiddenFrom(this, indexRegistrationSequenceAtBegin);
   }
 
   /**
@@ -7675,7 +8088,7 @@ public class TransactionContext implements Transaction {
    * Runs while the status is still {@code BEGUN}: an index queues an entry on the transaction only in that state, and writes it at
    * once in any other. A failure rolls the transaction back, as one in the commit itself does.
    */
-  private void reconcileIndexesRegisteredSinceBegin() {
+  private void reconcileIndexesRegisteredSinceBegin(final boolean isLeader) {
     if (database.getTransactionManager().getIndexRegistrationSequence() == indexRegistrationSequenceAtBegin)
       return;
 
@@ -7684,13 +8097,168 @@ public class TransactionContext implements Transaction {
       // not skip) a transaction that owes some and is committing underneath another one: queueing them for it from underneath
       // would put them in the wrong transaction, and skipping them would publish records the new index does not know
       database.getSchema().getEmbedded().reconcileIndexesRegisteredSince(this, indexRegistrationSequenceAtBegin);
-    } catch (final DuplicatedKeyException | NeedRetryException | TransactionException e) {
+    } catch (final NeedRetryException e) {
+      rollback();
+      throw e;
+    } catch (final Exception e) {
+      rollback();
+      if (!isLeader)
+        throw refusedByAnIndexOfTheLeader(e);
+      if (e instanceof DuplicatedKeyException || e instanceof TransactionException)
+        throw (ArcadeDBException) e;
+      throw new TransactionException("Transaction error on commit", e);
+    }
+  }
+
+  /**
+   * The answer of a replica to a transaction that an index its leader created meanwhile refuses, a duplicate of a UNIQUE one in the first
+   * place (issue #16289). The leader refuses the transaction whatever it holds, retryably, because it was prepared before the schema
+   * change (issue #8686). The failure of the entries made up here must not turn that into a final one: the retry runs under the new
+   * schema, and can find the record that holds the key instead of creating another.
+   * <p>
+   * Whatever the failure is: the retry begins after the registration of the index, so it makes up no entry for it and does not come back
+   * here. What is wrong with the records themselves is then refused for good. A duplicate in an index that was there before is refused for
+   * good at once.
+   */
+  private static ConcurrentModificationException refusedByAnIndexOfTheLeader(final Exception cause) {
+    return new ConcurrentModificationException("An index was created on a type while this transaction was writing to it, and refuses "
+        + "what the transaction wrote (" + cause.getMessage() + "). Please retry the transaction", cause);
+  }
+
+  /**
+   * Whether the commit made up entries for the index of that name, of a bucket or of a type. A type index counts when they were for one of
+   * its bucket indexes only: a duplicate names the type index, and not the bucket index it was found for.
+   */
+  private boolean isIndexReconciled(final String indexName) {
+    // An index reconciled while the schema load was still publishing it has got its number since, whatever its name is by now
+    final boolean whilePublished = isIndexReconciled(Long.MAX_VALUE);
+    return database.getSchema().getEmbedded().isIndexRegisteredSince(indexName, indexRegistrationSequenceAtBegin,
+        registration -> whilePublished || isIndexReconciled(registration));
+  }
+
+  /**
+   * Refuses, retryably, a transaction that created a record in a bucket its partition key does not map to any more, because the
+   * partitioning of the type changed after the record was placed (issue #16118).
+   * <p>
+   * The change raises {@code needsRepartition} when it finds records of the type, and could not find the ones of this transaction,
+   * which only its own thread can read. Committed as they are, the lookups by key would be pruned to the bucket the key maps to and
+   * miss them, and the UNIQUE index would admit the key again. The retry places them by the partitioning the type has now. With the
+   * flag raised nothing is pruned, and the transaction commits, unless a rebuild that is going to lower it runs: its scan can have
+   * passed the bucket already.
+   * <p>
+   * Asked while the database read lock is held, which a schema change excludes: a commit that passes is published before the next
+   * change looks for records. Costs one volatile read more than {@link #reconcileIndexesRegisteredSinceBegin} to a transaction an
+   * index was created under, and nothing to the others.
+   */
+  private void refuseRecordsMisplacedByAPartitioningChange() {
+    final TransactionManager transactionManager = database.getTransactionManager();
+    if (newRecords.isEmpty() || transactionManager.getIndexRegistrationSequence() == indexRegistrationSequenceAtBegin
+        || transactionManager.getLastPartitioningChange() <= indexRegistrationSequenceAtBegin)
+      return;
+
+    try {
+      final LocalSchema schema = database.getSchema().getEmbedded();
+      for (int i = 0; i < newRecords.size(); i++) {
+        final RID rid = newRecords.getIdentity(i);
+        if (rid == null || rid.getPosition() < 0 || isDeletedInTransaction(rid))
+          continue;
+
+        final DocumentType owner = schema.getTypeByBucketId(rid.getBucketId());
+        // A bucket detached from its type has no owner: the record knows the type it was created in
+        final DocumentType type = owner != null ? owner : newRecords.get(i) instanceof Document document ? document.getType() : null;
+        if (!(type instanceof LocalDocumentType localType)
+            || !wroteToBucketBefore(rid.getBucketId(), localType.getPartitioningChangeSequence())
+            || misplacedIn != null && misplacedIn.contains(localType))
+          continue;
+
+        // From underneath another transaction the pages of this one cannot be read, and the record is taken as misplaced
+        final Document queued = updatedRecords != null && updatedRecords.get(rid) instanceof Document document ? document : null;
+        if ((queued != null || database.getTransactionIfExists() == this) && localType.isInItsBucket(rid, queued))
+          continue;
+
+        // A bucket that left the type takes its records with it: no rebuild of the type finds them
+        if (owner == null || !localType.admitMisplacedCommit())
+          throw new ConcurrentModificationException("The partitioning of type '" + localType.getName()
+              + "' was changed while this transaction was creating records in it. Please retry the transaction");
+        if (misplacedIn == null)
+          misplacedIn = new ArrayList<>(1);
+        misplacedIn.add(localType);
+      }
+    } catch (final NeedRetryException | TransactionException e) {
       rollback();
       throw e;
     } catch (final Exception e) {
       rollback();
       throw new TransactionException("Transaction error on commit", e);
     }
+  }
+
+  /**
+   * Refuses a transaction that wrote a record violating a property, or a constraint of one, declared after the record was saved (issue
+   * #14770). The statement that declared it checked the committed records and could not find the ones of this transaction, whose saves had
+   * validated them against the schema as it was. Committed as they are, they could take no later update, and the planners trust MANDATORY and
+   * NOTNULL to mean that an index holds every record. Not retryable: the same records would violate it again.
+   * <p>
+   * Asked while the database read lock is held, which a schema change excludes: a commit that passes is published before the next
+   * declaration checks the records. Costs one volatile read to a transaction no property was declared under.
+   */
+  private void refuseRecordsViolatingADeclaration() {
+    if (database.getTransactionManager().getLastConstraintDeclaration() <= indexRegistrationSequenceAtBegin)
+      return;
+
+    try {
+      deriveAgainWhatWasAssignedAfterItsSave();
+      new PendingRecordsCheck(database, this, indexRegistrationSequenceAtBegin).requireDeclarations(newRecords, updatedRecords,
+          immediateWrites);
+    } catch (final ArcadeDBException e) {
+      rollback();
+      throw e;
+    } catch (final Exception e) {
+      rollback();
+      throw new TransactionException("Transaction error on commit", e);
+    }
+  }
+
+  /**
+   * The derived properties of a record assigned after its save are the ones of the values the save found, and the commit writes the ones of
+   * the values the record holds now (see {@link #indexPropertiesAssignedAfterTheirSave}, which computes them after it validated the record).
+   * Computed here already, so that the check of the declarations, and that validation, read what is written. The check itself cannot
+   * wait for that step: the entries owed to an index created since are queued before it, from values the declaration can refuse.
+   */
+  private void deriveAgainWhatWasAssignedAfterItsSave() {
+    if (updatedRecords == null)
+      return;
+
+    for (final Record rec : updatedRecords.values())
+      if (rec instanceof MutableDocument document && document.isAssignedAfterSave() && document.isDirty())
+        try {
+          ((LocalDocumentType) document.getType()).applyDerivedProperties(document);
+        } catch (final RuntimeException e) {
+          // Computed from values nothing validated yet: what is wrong with them comes first, as it does in a save
+          document.validate();
+          throw e;
+        }
+  }
+
+  /**
+   * Called by a writer that validates its records without the database read lock (the asynchronous executor): a property can be declared
+   * between the validation and the write, so its commit checks every record it wrote against what was declared since it began.
+   */
+  public void validatesOutsideTheLock() {
+    validatesOutsideTheLock = true;
+  }
+
+  /**
+   * The declaration sequence every record of this transaction in the bucket was validated at, or after (issue #14770). The begin of the
+   * transaction once a reload of the schema declared something: a reload does not wait for the writes in progress, so a save can have
+   * taken the type as it was and be written after it.
+   */
+  long getValidatedSince(final int bucketId) {
+    if (database.getTransactionManager().getLastReloadedDeclaration() > indexRegistrationSequenceAtBegin)
+      return indexRegistrationSequenceAtBegin;
+    final long firstWrite =
+        validatesOutsideTheLock || bucketFirstWriteSequences == null ? -1L : bucketFirstWriteSequences.get(bucketId, -1L);
+    return firstWrite >= 0L ? firstWrite : indexRegistrationSequenceAtBegin;
   }
 
   /**
@@ -7744,10 +8312,15 @@ public class TransactionContext implements Transaction {
       DocumentIndexer indexer = null;
       for (final Record rec : updatedRecords.values())
         if (rec instanceof MutableDocument document && document.isAssignedAfterSave()) {
+          // what was assigned after the save of the body of a trigger is not the body's: checked against the user who commits
+          if (updatesOfTriggerBodies != null)
+            updatesOfTriggerBodies.remove(rec.getIdentity());
           if (document.isDirty()) {
             // validate() loads the properties of a record whose content is not decoded yet, which tells whether it is complete
             document.validate();
             document.checkContentIsComplete();
+            // computed from the values the save found, they are the ones of what the commit writes from here on (issue #12592)
+            ((LocalDocumentType) document.getType()).applyDerivedProperties(document);
           }
 
           if (indexer == null) {
@@ -8108,8 +8681,13 @@ public class TransactionContext implements Transaction {
    * vertex created since, and the commit would join the relationship to it. Checked under the commit lock, with the deletes
    * {@code mergeEdgeListHeads} checks, so a delete committed between the read and the commit is seen too. The commit locks the
    * bucket of the vertex for the check (#15359), so a delete that is published but not yet recorded is waited for.
+   * <p>
+   * A vertex of a linked database (#15819) is not checked, its bucket is not a file of this one: its delete also removes the relationship
+   * here, from pages the caller holds.
    */
   public void requireVertexNotDeletedSinceBegin(final RID rid) {
+    if (RID.linkOf(rid.getBucketId()) != 0)
+      return;
     if (verticesReadByRid == null)
       verticesReadByRid = new RidHashSet(16);
     if (verticesReadByRid.add(rid) && statement != null)

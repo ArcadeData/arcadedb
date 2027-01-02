@@ -18,464 +18,440 @@
  */
 package com.arcadedb.query.opencypher.executor.operators;
 
-import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
-import com.arcadedb.graph.EdgeIdentitySet;
-import com.arcadedb.graph.GhostEdgeReporter;
-import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.Vertex;
-import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.query.opencypher.TargetLabels;
+import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.Direction;
+import com.arcadedb.query.opencypher.executor.RowIndependentPredicates;
 import com.arcadedb.query.sql.executor.CommandContext;
-import com.arcadedb.query.sql.executor.HeapEstimator;
+import com.arcadedb.query.sql.executor.IteratorResultSet;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
-import com.arcadedb.utility.RidHashSet;
-import com.arcadedb.utility.RidIntHashMap;
 
 import java.util.ArrayList;
-import java.util.Iterator;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.Set;
 
 /**
- * A chain of {@link ExpandAll} hops over anonymous relationships and anonymous intermediate nodes, answered for a statement
- * that only reads the DISTINCT far ends: each far end reachable from an input row is produced once for that row, instead of
- * once per path that reaches it.
+ * A chain of hops over anonymous relationships, answered for a statement that reads only the distinct vertices its named nodes
+ * are bound to: {@code MATCH (p)-[:K]-()-[:K]-()-[:K]-(x) RETURN count(DISTINCT x)}, {@code MATCH (a)-[*2]-(b) RETURN DISTINCT a, b},
+ * {@code MATCH (a)--(b)--()--(c) RETURN DISTINCT a, b, c}.
  * <p>
- * In {@code MATCH (p)-[:K]-()-[:K]-()-[:K]-(x) RETURN count(DISTINCT x)} the walk enumerates every path, hundreds of
- * thousands of them from a well-connected start, to find a few thousand distinct x. Most of those paths share their last
- * intermediate vertex b with many others, and the walk reads b's relationships once per path that reaches b. Here the
- * paths are walked up to b, grouped by b, and b's relationships are read once: the far end x across the relationship e is
- * reached when at least one path to b uses neither e nor anything else the pattern rules out, which is what relationship
- * uniqueness asks. Only the relationships of a path that touch b can be e, since e touches b, so a path to b is kept as
- * just those ("blocking" relationships); two paths with no blocking relationship in common let every e through, and b then
- * keeps nothing.
+ * The chain of {@link ExpandAll} it replaces produces one row per path, and on a well-connected graph the paths are orders of
+ * magnitude more than the vertices they end on. Here the hops are taken one after the other, not the paths: the distinct vertices
+ * a hop reaches are found from the distinct vertices the hop before reached, so the relationships of a vertex are read once per hop
+ * however many paths go through it. A named node is where a row is bound, and the hops after it start again from it, once
+ * for each vertex.
  * <p>
- * The rows differ from the chain's only in how many times each one comes: the planner substitutes this operator only for
- * a statement that cannot tell (see {@code DistinctEndsRewrite}). Each hop keeps the checks of the {@link ExpandAll} it
- * replaces: the label of its far end, its relationships against the ones bound before it in its clause, a ghost entry
- * skipped and reported. A hop that has to look up the incoming side of a unidirectional type runs the replaced chain
- * itself.
+ * What a set of vertices alone would lose is relationship uniqueness, as a path must not use a relationship twice. Each vertex carries
+ * the few paths that are needed to answer for all of those that reach it: see {@link DistinctEndsLayer}. The answer is exact.
  * <p>
- * Memory: the paths to b are held per input row, at most a few references per distinct b, charged to the query's heap
- * budget with the far ends found for the row.
+ * The rows differ from the chain's only in how many times each one comes: the planner substitutes this operator only for a statement
+ * that cannot tell (see {@code DistinctEndsRewrite}). Each hop keeps the checks of the operator it replaces: the label of its far
+ * end, a far end bound already, its relationships against the ones bound before it in its clause, a ghost entry skipped and reported,
+ * the incoming side of a unidirectional type looked up. The filters between the hops are part of it too, so one that reads a single
+ * vertex is evaluated once per vertex, and the vertices it refuses are not walked from.
+ * <p>
+ * Memory: what is held grows with the vertices an input row reaches, not with the paths, and is charged to the query's heap budget; the
+ * edge lists read are kept from one row to the next within {@link DistinctEndsGraph#MAX_BYTES}.
  */
 public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
-  // AN ENTRY OF THE FRONTIER: THE INDEX IN THE MAP, THE VERTEX, THE FLAG, THE LIST OF BLOCKING SETS
-  private static final int FRONTIER_ENTRY_BYTES = 96;
+  /**
+   * One hop of the chain.
+   *
+   * @param source           the node it starts from: the target of the hop before, or a named node bound earlier
+   * @param target           the node it binds
+   * @param targetNamed      whether the statement names the target, so that the rows bind it
+   * @param types            the types of its relationship, or null for any
+   * @param labels           the labels the target must carry one of, or null for any
+   * @param trackingVariable the name its relationship is known by in {@code preceding}, or null when no other one can be the same
+   * @param preceding        the names of the relationships it must not use again
+   * @param endPredicates    the predicates to satisfy that read the target and nothing else
+   * @param rowPredicates    the other predicates to satisfy once the target is bound
+   */
+  public record Hop(String source, String target, boolean targetNamed, Direction direction, String[] types, TargetLabels labels,
+      String trackingVariable, Set<String> preceding, List<BooleanExpression> endPredicates, List<BooleanExpression> rowPredicates) {
 
-  private final ExpandAll[]   hops;
-  private final ExpandAll     replacedTop;
-  // checkedAgainst[i][j]: hop i must not reuse the relationship hop j bound (j < i)
-  private final boolean[][]   checkedAgainst;
-  // The relationship variables bound below the chain that hop i must not reuse, or null
-  private final String[][]    externalVariables;
+    /** Whether the relationships this hop can take from a vertex are the ones {@code other} can take from it. */
+    boolean readsWhatIsReadBy(final Hop other) {
+      return direction == other.direction && Arrays.equals(types, other.types) && endPredicates.isEmpty() && other.endPredicates.isEmpty()
+          && Objects.equals(labels == null ? null : labels.toString(), other.labels == null ? null : other.labels.toString());
+    }
+  }
+
+  private final Hop[]       hops;
+  // checkedAgainst[i][j]: hop i must not use the relationship hop j took (j < i)
+  private final boolean[][] checkedAgainst;
+  // The relationship variables bound below the chain that hop i must not use, or null
+  private final String[][]  externalVariables;
+  // Per hop, the hops up to it whose relationship a later one must not use: what a path is remembered by
+  private final int[][]     remembered;
+  // Per hop, where each of its remembered relationships is among those of the hop before, -1 for its own
+  private final int[][]     rememberedFrom;
+  // Per hop, the later hops that must not use one of the remembered relationships
+  private final int[]       checksLeft;
+  // Per hop, whether only the next one can repeat a remembered relationship and it leaves from the target: it can then only repeat
+  // one that touches the target
+  private final boolean[]   onlyTouching;
+  // Per hop, whether something asks which relationship it takes
+  private final boolean[]   identified;
+  // The hops that bind a named node, in order: the last one is the last hop
+  private final int[]       bindingHops;
+  private final int         maxParallel;
 
   /**
-   * @param hops the hops of the chain, from the one reading the input row to the one binding the far end
+   * @param child the operator whose rows the chain starts from
+   * @param hops  the hops of the chain, from the one that starts from the input row to the one that binds the last named node
    */
-  public ExpandToDistinctEnds(final List<ExpandAll> hops) {
-    super(hops.getFirst().getChild(), hops.getLast().getEstimatedCost(), hops.getLast().getEstimatedCardinality());
-    this.hops = hops.toArray(new ExpandAll[0]);
-    this.replacedTop = hops.getLast();
+  public ExpandToDistinctEnds(final PhysicalOperator child, final List<Hop> hops, final double estimatedCost,
+      final long estimatedCardinality) {
+    super(child, estimatedCost, estimatedCardinality);
+    this.hops = hops.toArray(new Hop[0]);
 
     final int count = this.hops.length;
     checkedAgainst = new boolean[count][count];
     externalVariables = new String[count][];
+    final int[] lastCheck = new int[count];
+    boolean external = false;
     for (int i = 0; i < count; i++) {
-      final Set<String> preceding = this.hops[i].getSameClausePrecedingRelVars();
-      if (preceding == null || preceding.isEmpty())
+      if (this.hops[i].preceding() == null)
         continue;
-      final List<String> external = new ArrayList<>();
-      for (final String variable : preceding) {
-        boolean internal = false;
+      final List<String> outside = new ArrayList<>();
+      for (final String variable : this.hops[i].preceding()) {
+        boolean inside = false;
         for (int j = 0; j < i; j++)
-          if (variable.equals(this.hops[j].getEdgeTrackingVar())) {
+          if (variable.equals(this.hops[j].trackingVariable())) {
             checkedAgainst[i][j] = true;
-            internal = true;
+            lastCheck[j] = i;
+            inside = true;
           }
-        if (!internal)
-          external.add(variable);
+        if (!inside)
+          outside.add(variable);
       }
-      if (!external.isEmpty())
-        externalVariables[i] = external.toArray(new String[0]);
+      if (!outside.isEmpty()) {
+        externalVariables[i] = outside.toArray(new String[0]);
+        external = true;
+      }
     }
+
+    remembered = new int[count][];
+    rememberedFrom = new int[count][];
+    checksLeft = new int[count];
+    onlyTouching = new boolean[count];
+    identified = new boolean[count];
+    int hopsWithIdentity = 0;
+    for (int i = 0; i < count; i++) {
+      final int[] kept = new int[i + 1];
+      final int[] from = new int[i + 1];
+      int size = 0;
+      for (int j = 0; j <= i; j++)
+        if (lastCheck[j] > i) {
+          kept[size] = j;
+          from[size++] = j == i ? -1 : indexOf(remembered[i - 1], j);
+        }
+      remembered[i] = Arrays.copyOf(kept, size);
+      rememberedFrom[i] = Arrays.copyOf(from, size);
+      boolean checkedByNext = false;
+      for (int later = i + 1; later < count; later++)
+        for (final int j : remembered[i])
+          if (checkedAgainst[later][j]) {
+            ++checksLeft[i];
+            checkedByNext |= later == i + 1;
+            break;
+          }
+      onlyTouching[i] = checkedByNext && checksLeft[i] == 1 && this.hops[i + 1].source().equals(this.hops[i].target());
+      identified[i] = lastCheck[i] > i || externalVariables[i] != null;
+      for (int j = 0; j < i; j++)
+        identified[i] |= checkedAgainst[i][j];
+      if (identified[i])
+        ++hopsWithIdentity;
+    }
+    maxParallel = external ? Integer.MAX_VALUE : Math.max(1, hopsWithIdentity);
+
+    final int[] binding = new int[count];
+    int bindings = 0;
+    for (int i = 0; i < count; i++)
+      if (this.hops[i].targetNamed())
+        binding[bindings++] = i;
+    bindingHops = Arrays.copyOf(binding, bindings);
+  }
+
+  private static int indexOf(final int[] values, final int value) {
+    for (int i = 0; i < values.length; i++)
+      if (values[i] == value)
+        return i;
+    throw new IllegalStateException("Hop " + value + " is not remembered by the hop after it");
   }
 
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
-    for (final ExpandAll hop : hops)
-      if (IncomingEdgeLookup.isNeeded(context, context.getDatabase(), hop.getDirection().toArcadeDirection(), hop.getEdgeTypes()))
-        // The incoming side of a unidirectional type is answered by the query's lookup, which the replaced chain knows
-        return replacedTop.execute(context, nRecords);
+    // A predicate that reads no row is decided before the input is read, as a Filter does
+    for (final Hop hop : hops)
+      for (final BooleanExpression predicate : hop.rowPredicates())
+        if (RowIndependentPredicates.isRowIndependent(predicate)
+            && RowIndependentPredicates.verdict(predicate, context) == RowIndependentPredicates.Verdict.NEVER_HOLDS)
+          return new IteratorResultSet(Collections.emptyIterator());
 
-    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
-    final ResultSet inputResults = child.execute(context, nRecords);
-    final OperationHeapLimit limit = OperationHeapLimit.of(context, "distinct far ends of " + getOperatorType());
+    return new Walk(context, child.execute(context, nRecords));
+  }
 
-    return new ResultSet() {
-      private final List<Result> buffer      = new ArrayList<>();
-      private       int          bufferIndex = 0;
-      private       boolean      finished    = false;
-      private       Result       currentInput;
-      private       List<Vertex> currentEnds;
-      private       int          currentEndIndex;
-      private       long         chargedBytes;
+  /** One execution. */
+  private final class Walk implements ResultSet {
+    private final CommandContext      context;
+    private final ResultSet           inputResults;
+    private final OperationHeapLimit  limit;
+    private final WorkGuard           guard;
+    private final DistinctEndsGraph   graph;
+    private final DistinctEndsLayer[] layers = new DistinctEndsLayer[hops.length];
+    // Per hop, the path being extended, as the layer of the hop keeps it
+    private final long[][]            paths  = new long[hops.length][];
+    // Per hop, the relationships bound outside of the chain that it must not use, as (bucket, position), or null
+    private final long[][]            external = new long[hops.length][];
+    // Per hop, the vertex its target is bound to already, or -1
+    private final int[]               boundTargets = new int[hops.length];
+    // Per named node, the row that binds it and the next vertex to bind it to
+    private final Result[]            rows    = new Result[bindingHops.length];
+    private final int[]               cursors = new int[bindingHops.length];
+    private       Result              input;
+    // The named node being bound, -1 when the next input row is to be read
+    private       int                 level = -1;
+    private       Result              next;
+    private       int                 steps;
 
-      @Override
-      public boolean hasNext() {
-        if (bufferIndex < buffer.size())
-          return true;
-        if (finished)
-          return false;
-        fetchMore(nRecords > 0 ? nRecords : 100);
-        return bufferIndex < buffer.size();
+    private Walk(final CommandContext context, final ResultSet inputResults) {
+      this.context = context;
+      this.inputResults = inputResults;
+      this.limit = OperationHeapLimit.of(context, "distinct far ends of " + getOperatorType());
+      this.guard = WorkGuard.forCommandDeadline(context);
+      this.graph = new DistinctEndsGraph(hops, identified, maxParallel, context, limit, guard);
+      for (int i = 0; i < hops.length; i++) {
+        layers[i] = new DistinctEndsLayer(remembered[i].length, checksLeft[i], limit, guard);
+        paths[i] = new long[layers[i].width()];
       }
-
-      @Override
-      public Result next() {
-        if (!hasNext())
-          throw new NoSuchElementException();
-        return buffer.get(bufferIndex++);
-      }
-
-      private void fetchMore(final int n) {
-        buffer.clear();
-        bufferIndex = 0;
-        final String endVariable = hops[hops.length - 1].getTargetVariable();
-
-        while (buffer.size() < n) {
-          if (currentEnds != null && currentEndIndex < currentEnds.size()) {
-            final ResultInternal row = ResultInternal.copyBindings(currentInput, 1);
-            row.setProperty(endVariable, currentEnds.get(currentEndIndex++));
-            buffer.add(row);
-            continue;
-          }
-
-          releaseCharge();
-          if (!inputResults.hasNext()) {
-            finished = true;
-            break;
-          }
-          currentInput = inputResults.next();
-          currentEnds = distinctEnds(currentInput, context, guard, this::charge);
-          currentEndIndex = 0;
-        }
-      }
-
-      private void charge(final long elements, final long bytes) {
-        limit.check(elements);
-        limit.charge(bytes);
-        chargedBytes += bytes;
-      }
-
-      private void releaseCharge() {
-        if (chargedBytes > 0) {
-          limit.release(chargedBytes);
-          chargedBytes = 0;
-        }
-        currentEnds = null;
-      }
-
-      @Override
-      public void close() {
-        releaseCharge();
-        inputResults.close();
-      }
-    };
-  }
-
-  @FunctionalInterface
-  private interface Charge {
-    void charge(long elements, long bytes);
-  }
-
-  /** The vertex at the end of the paths of the chain from {@code input}, each once, in the order they are first found. */
-  private List<Vertex> distinctEnds(final Result input, final CommandContext context, final WorkGuard guard, final Charge charge) {
-    final Vertex start = input.getProperty(hops[0].getSourceVariable());
-    if (start == null)
-      // OPTIONAL MATCH leaves the source unbound: the chain produces nothing for it
-      return List.of();
-
-    final EdgeIdentitySet[] external = new EdgeIdentitySet[hops.length];
-    for (int i = 0; i < hops.length; i++)
-      if (externalVariables[i] != null)
-        external[i] = RelationshipBindings.collectEdgeIdentities(input, Set.of(externalVariables[i]));
-
-    final Frontier frontier = new Frontier(hops.length - 1, charge);
-    final Edge[] path = new Edge[hops.length];
-    final Vertex[] vertices = new Vertex[hops.length + 1];
-    vertices[0] = start;
-    walkPrefix(0, path, vertices, external, frontier, context, guard);
-
-    // The last hop, once per distinct vertex the paths before it end on
-    final int last = hops.length - 1;
-    final ExpandAll lastHop = hops[last];
-    final RidHashSet found = new RidHashSet();
-    final List<Vertex> ends = new ArrayList<>();
-    for (int f = 0; f < frontier.size(); f++) {
-      final Vertex b = frontier.vertices.get(f);
-      final List<RID[]> blocking = frontier.free.get(f) ? null : frontier.blocking.get(f);
-      final Iterator<?> step = steps(lastHop, b, context);
-      while (step.hasNext()) {
-        guard.check();
-        final Vertex x;
-        if (step instanceof EdgeStep edges) {
-          final Edge edge = edges.next();
-          final RID identity = edge.getIdentity();
-          if (external[last] != null && external[last].contains(identity))
-            continue;
-          if (blocking != null && !anyLeavesThrough(blocking, identity))
-            continue;
-          try {
-            x = farEnd(edge, b, lastHop.getDirection());
-          } catch (final RecordNotFoundException e) {
-            GhostEdgeReporter.reportSkipped(e);
-            continue;
-          }
-        } else {
-          try {
-            x = (Vertex) step.next();
-          } catch (final RecordNotFoundException e) {
-            GhostEdgeReporter.reportSkipped(e);
-            continue;
-          }
-        }
-        if (lastHop.getTargetLabels() != null && !lastHop.getTargetLabels().matches(x))
-          continue;
-        if (found.add(x.getIdentity())) {
-          ends.add(x);
-          // COUNTED AS THE DISTINCT AGGREGATION THAT READS THEM COUNTS ITS SET: THE OPERATOR NEVER STOPS A QUERY THAT WOULD PASS THERE
-          charge.charge(Math.max(frontier.size(), ends.size()), HeapEstimator.REFERENCE_BYTES * 3L);
-        }
-      }
-    }
-    return ends;
-  }
-
-  /**
-   * Walks the hops before the last one depth-first from {@code vertices[depth]}, with every check of each hop, and records
-   * in the frontier the vertex each complete path ends on with the relationships of the path the last hop must not reuse.
-   */
-  private void walkPrefix(final int depth, final Edge[] path, final Vertex[] vertices, final EdgeIdentitySet[] external,
-      final Frontier frontier, final CommandContext context, final WorkGuard guard) {
-    final int last = hops.length - 1;
-    if (depth == last) {
-      frontier.add(vertices[depth], path, checkedAgainst[last]);
-      return;
-    }
-
-    final ExpandAll hop = hops[depth];
-    final Vertex source = vertices[depth];
-    final Iterator<?> step = steps(hop, source, context);
-    while (step.hasNext()) {
-      guard.check();
-      final Vertex target;
-      if (step instanceof EdgeStep edges) {
-        final Edge edge = edges.next();
-        final RID identity = edge.getIdentity();
-        if (external[depth] != null && external[depth].contains(identity))
-          continue;
-        if (reusesPathRelationship(depth, path, identity))
-          continue;
-        try {
-          target = farEnd(edge, source, hop.getDirection());
-        } catch (final RecordNotFoundException e) {
-          GhostEdgeReporter.reportSkipped(e);
-          continue;
-        }
-        path[depth] = edge;
-      } else {
-        try {
-          target = (Vertex) step.next();
-        } catch (final RecordNotFoundException e) {
-          GhostEdgeReporter.reportSkipped(e);
-          continue;
-        }
-        path[depth] = null;
-      }
-      if (hop.getTargetLabels() != null && !hop.getTargetLabels().matches(target))
-        continue;
-
-      vertices[depth + 1] = target;
-      walkPrefix(depth + 1, path, vertices, external, frontier, context, guard);
-    }
-    path[depth] = null;
-  }
-
-  /** Whether {@code identity} is a relationship an earlier hop of the path bound that hop {@code depth} must not reuse. */
-  private boolean reusesPathRelationship(final int depth, final Edge[] path, final RID identity) {
-    for (int j = 0; j < depth; j++)
-      if (checkedAgainst[depth][j] && path[j] != null && sameEdge(path[j].getIdentity(), identity))
-        return true;
-    return false;
-  }
-
-  /** Whether at least one of the paths, kept as its blocking relationships, leaves the relationship {@code identity} free. */
-  private static boolean anyLeavesThrough(final List<RID[]> blocking, final RID identity) {
-    for (final RID[] set : blocking) {
-      boolean blocked = false;
-      for (final RID rid : set)
-        if (sameEdge(rid, identity)) {
-          blocked = true;
-          break;
-        }
-      if (!blocked)
-        return true;
-    }
-    return false;
-  }
-
-  /** The identity of a relationship as {@link EdgeIdentitySet} tells them apart, lightweight ones included. */
-  static boolean sameEdge(final RID a, final RID b) {
-    if (a.getPosition() >= 0 || b.getPosition() >= 0)
-      return a.getPosition() == b.getPosition() && a.getBucketId() == b.getBucketId();
-    final EdgeIdentitySet one = new EdgeIdentitySet();
-    one.add(a);
-    return one.contains(b);
-  }
-
-  /** The steps of {@code hop} from {@code source}: its relationships when it has to tell them apart, its neighbours otherwise. */
-  private Iterator<?> steps(final ExpandAll hop, final Vertex source, final CommandContext context) {
-    final Vertex.DIRECTION direction = hop.getDirection().toArcadeDirection();
-    if (hop.getEdgeTrackingVar() == null && (hop.getSameClausePrecedingRelVars() == null || hop.getSameClausePrecedingRelVars()
-        .isEmpty()))
-      return source.getVertices(direction, hop.getEdgeTypes()).iterator();
-    final Iterator<Edge> edges = source instanceof VertexInternal internal ?
-        ((DatabaseInternal) context.getDatabase()).getGraphEngine().getEdgesKnowingEndpoints(internal, direction, hop.getEdgeTypes()) :
-        source.getEdges(direction, hop.getEdgeTypes()).iterator();
-    return new EdgeStep(edges);
-  }
-
-  /** The vertex at the other end of {@code edge}, as {@link ExpandAll} resolves it: only that end, without the edge record. */
-  private static Vertex farEnd(final Edge edge, final Vertex source, final Direction direction) {
-    if (direction == Direction.OUT)
-      return edge.getInVertex();
-    if (direction == Direction.IN)
-      return edge.getOutVertex();
-    return edge.getOut().equals(source.getIdentity()) ? edge.getInVertex() : edge.getOutVertex();
-  }
-
-  /** The relationships of a hop, told apart from its neighbours by type. */
-  private static final class EdgeStep implements Iterator<Edge> {
-    private final Iterator<Edge> edges;
-
-    private EdgeStep(final Iterator<Edge> edges) {
-      this.edges = edges;
     }
 
     @Override
     public boolean hasNext() {
-      return edges.hasNext();
+      if (next == null)
+        next = advance();
+      return next != null;
     }
 
     @Override
-    public Edge next() {
-      return edges.next();
-    }
-  }
-
-  /**
-   * The vertices the paths before the last hop end on, each with what keeps the last hop from reusing a relationship: free
-   * when some path to it, or two paths together, block nothing, otherwise the blocking relationships of each distinct path.
-   */
-  private static final class Frontier {
-    private final int                 lastHop;
-    private final Charge              charge;
-    private final RidIntHashMap       index     = new RidIntHashMap(256);
-    private final List<Vertex>        vertices  = new ArrayList<>();
-    private final List<Boolean>       free      = new ArrayList<>();
-    private final List<List<RID[]>>   blocking  = new ArrayList<>();
-
-    private Frontier(final int lastHop, final Charge charge) {
-      this.lastHop = lastHop;
-      this.charge = charge;
+    public Result next() {
+      if (!hasNext())
+        throw new NoSuchElementException();
+      final Result row = next;
+      next = null;
+      return row;
     }
 
-    int size() {
-      return vertices.size();
-    }
-
-    /** Records a path ending on {@code end}: of its relationships, the ones the last hop is checked against and touching end. */
-    void add(final Vertex end, final Edge[] path, final boolean[] checkedByLastHop) {
-      final RID endIdentity = end.getIdentity();
-      int slot = index.get(endIdentity.getBucketId(), endIdentity.getPosition(), -1);
-      if (slot < 0) {
-        slot = vertices.size();
-        index.put(endIdentity.getBucketId(), endIdentity.getPosition(), slot);
-        vertices.add(end);
-        free.add(Boolean.FALSE);
-        blocking.add(new ArrayList<>(2));
-        charge.charge(vertices.size(), FRONTIER_ENTRY_BYTES);
-      } else if (free.get(slot))
-        return;
-
-      // THE RELATIONSHIPS OF THE PATH THAT THE LAST HOP COULD REUSE: ONLY ONES TOUCHING end, SINCE ITS OWN TOUCH end
-      RID[] set = null;
-      int size = 0;
-      for (int j = 0; j < lastHop; j++) {
-        final Edge edge = path[j];
-        if (edge == null || !checkedByLastHop[j] || !(edge.getOut().equals(endIdentity) || edge.getIn().equals(endIdentity)))
-          continue;
-        if (set == null)
-          set = new RID[lastHop];
-        set[size++] = edge.getIdentity();
-      }
-      if (size == 0) {
-        free.set(slot, Boolean.TRUE);
-        blocking.set(slot, null);
-        return;
-      }
-      if (size < set.length) {
-        final RID[] trimmed = new RID[size];
-        System.arraycopy(set, 0, trimmed, 0, size);
-        set = trimmed;
-      }
-
-      final List<RID[]> sets = blocking.get(slot);
-      for (final RID[] other : sets) {
-        if (disjoint(other, set)) {
-          // NO RELATIONSHIP IS IN BOTH: WHATEVER THE LAST HOP TAKES, ONE OF THE TWO PATHS LEAVES IT FREE
-          free.set(slot, Boolean.TRUE);
-          blocking.set(slot, null);
-          return;
-        }
-        if (sameSet(other, set))
-          return;
-      }
-      sets.add(set);
-    }
-
-    private static boolean disjoint(final RID[] a, final RID[] b) {
-      for (final RID x : a)
-        for (final RID y : b)
-          if (sameEdge(x, y))
-            return false;
-      return true;
-    }
-
-    private static boolean sameSet(final RID[] a, final RID[] b) {
-      if (a.length != b.length)
-        return false;
-      for (final RID x : a) {
-        boolean in = false;
-        for (final RID y : b)
-          if (sameEdge(x, y)) {
-            in = true;
-            break;
+    private Result advance() {
+      while (true) {
+        guard.checkPeriodically(++steps);
+        if (level < 0) {
+          if (!inputResults.hasNext()) {
+            release();
+            return null;
           }
-        if (!in)
-          return false;
+          if (startRow(inputResults.next()))
+            level = 0;
+          continue;
+        }
+
+        final int hop = bindingHops[level];
+        final DistinctEndsLayer layer = layers[hop];
+        if (cursors[level] == layer.size()) {
+          --level;
+          continue;
+        }
+
+        final int slot = cursors[level]++;
+        final int id = layer.vertexId(slot);
+        final ResultInternal row = ResultInternal.copyBindings(level == 0 ? input : rows[level - 1], 1);
+        row.setProperty(hops[hop].target(), graph.vertex(id));
+        final boolean satisfied = satisfies(row, hops[hop].rowPredicates());
+        graph.predicateRead(id, satisfied);
+        if (!satisfied)
+          continue;
+        if (level == bindingHops.length - 1) {
+          graph.handOut(id);
+          return row;
+        }
+
+        rows[level] = row;
+        if (walkFrom(hop + 1, row, layer.count(slot), layer.paths(slot)))
+          ++level;
       }
+    }
+
+    private boolean satisfies(final Result row, final List<BooleanExpression> predicates) {
+      for (final BooleanExpression predicate : predicates)
+        if (!Boolean.TRUE.equals(predicate.evaluateTernary(row, context)))
+          return false;
       return true;
+    }
+
+    private boolean startRow(final Result row) {
+      graph.startRow();
+      for (final DistinctEndsLayer layer : layers)
+        layer.clear();
+
+      input = row;
+      for (int i = 0; i < hops.length; i++) {
+        external[i] = externalVariables[i] == null ? null : relationshipsOf(row, externalVariables[i]);
+        boundTargets[i] = -1;
+      }
+      return walkFrom(0, row, DistinctEndsLayer.FREE, null);
+    }
+
+    /** The relationships the variables are bound to: one each, a list of them or a path. */
+    private long[] relationshipsOf(final Result row, final String[] variables) {
+      final List<RID> identities = new ArrayList<>();
+      for (final String variable : variables)
+        RelationshipBindings.forEachEdge(row.getProperty(variable), (final Edge edge) -> identities.add(edge.getIdentity()));
+      if (identities.isEmpty())
+        return null;
+      final long[] result = new long[identities.size() * 2];
+      for (int i = 0; i < identities.size(); i++) {
+        result[i * 2] = identities.get(i).getBucketId();
+        result[i * 2 + 1] = graph.positionOf(identities.get(i));
+      }
+      return result;
+    }
+
+    /**
+     * Takes the hops from {@code first} to the next one that binds a named node, whose layer is then the vertices to bind it to.
+     *
+     * @param pathCount the paths that lead to where the hop starts, as {@link DistinctEndsLayer} keeps them, with {@code reached}
+     *
+     * @return false when there is nothing to start from: OPTIONAL MATCH leaves the source unbound
+     */
+    private boolean walkFrom(final int first, final Result row, final int pathCount, final long[] reached) {
+      if (!(row.getProperty(hops[first].source()) instanceof Vertex source))
+        return false;
+
+      layers[first].clear();
+      bindTarget(first, row);
+      expand(first, graph.idOf(source), pathCount, reached);
+
+      int hop = first;
+      while (!hops[hop].targetNamed()) {
+        final DistinctEndsLayer from = layers[hop++];
+        layers[hop].clear();
+        bindTarget(hop, row);
+        for (int slot = 0; slot < from.size(); slot++)
+          expand(hop, from.vertexId(slot), from.count(slot), from.paths(slot));
+      }
+
+      int level = 0;
+      while (bindingHops[level] != hop)
+        ++level;
+      cursors[level] = 0;
+      return true;
+    }
+
+    /** A target the row binds already is the only vertex the hop may reach: {@code (p)-[*2]-(p)}. */
+    private void bindTarget(final int hop, final Result row) {
+      boundTargets[hop] = hops[hop].targetNamed() && row.getProperty(hops[hop].target()) instanceof Vertex bound ? graph.idOf(bound) : -1;
+    }
+
+    /** Adds to the layer of {@code hop} what it reaches from one vertex and the paths that lead there. */
+    private void expand(final int hop, final int vertexId, final int pathCount, final long[] reached) {
+      final DistinctEndsGraph.Adjacency adjacency = graph.adjacency(hop, vertexId);
+      final DistinctEndsLayer layer = layers[hop];
+      final int[] targets = adjacency.targets;
+      final int bound = boundTargets[hop];
+      final long[] outside = external[hop];
+      final int reachedWidth = hop == 0 ? 0 : layers[hop - 1].width();
+
+      for (int i = 0; i < adjacency.count; i++) {
+        guard.checkPeriodically(++steps);
+        final int target = targets[i];
+        if ((bound >= 0 && target != bound) || layer.isSettled(target))
+          continue;
+
+        final long bucket = adjacency.buckets == null ? DistinctEndsLayer.NO_EDGE : adjacency.buckets[i];
+        final long position = adjacency.buckets == null ? 0 : adjacency.positions[i];
+        if (outside != null && isOneOf(outside, bucket, position))
+          continue;
+
+        if (pathCount == DistinctEndsLayer.FREE)
+          extend(hop, layer, null, 0, vertexId, target, bucket, position);
+        else
+          for (int p = 0; p < pathCount; p++)
+            if (!isUsed(hop, reached, p * reachedWidth, bucket, position))
+              extend(hop, layer, reached, p * reachedWidth, vertexId, target, bucket, position);
+      }
+    }
+
+    /** Whether the path that starts at {@code from} took the relationship on a hop that {@code hop} must not repeat. */
+    private boolean isUsed(final int hop, final long[] reached, final int from, final long bucket, final long position) {
+      final int[] before = remembered[hop - 1];
+      for (int i = 0; i < before.length; i++) {
+        final int at = from + i * DistinctEndsLayer.EDGE_LONGS;
+        if (reached[at + 1] == position && reached[at] == bucket && checkedAgainst[hop][before[i]])
+          return true;
+      }
+      return false;
+    }
+
+    /** Hands the layer the path at {@code from}, or a free one when {@code reached} is null, with the relationship of the hop added. */
+    private void extend(final int hop, final DistinctEndsLayer layer, final long[] reached, final int from, final int source,
+        final int target, final long bucket, final long position) {
+      final long[] path = paths[hop];
+      final int[] origins = rememberedFrom[hop];
+      for (int i = 0; i < origins.length; i++) {
+        final int at = i * DistinctEndsLayer.EDGE_LONGS;
+        if (origins[i] < 0) {
+          path[at] = bucket;
+          path[at + 1] = position;
+          path[at + 2] = (long) source << 32 | target;
+          continue;
+        }
+        path[at] = DistinctEndsLayer.NO_EDGE;
+        if (reached == null)
+          continue;
+        final int origin = from + origins[i] * DistinctEndsLayer.EDGE_LONGS;
+        final long ends = reached[origin + 2];
+        if (onlyTouching[hop] && (int) (ends >> 32) != target && (int) ends != target)
+          continue;
+        path[at] = reached[origin];
+        path[at + 1] = reached[origin + 1];
+        path[at + 2] = ends;
+      }
+      layer.add(target, path);
+    }
+
+    private static boolean isOneOf(final long[] relationships, final long bucket, final long position) {
+      for (int i = 0; i < relationships.length; i += 2)
+        if (relationships[i + 1] == position && relationships[i] == bucket)
+          return true;
+      return false;
+    }
+
+    @Override
+    public void close() {
+      level = -1;
+      next = null;
+      release();
+      inputResults.close();
+    }
+
+    private void release() {
+      for (final DistinctEndsLayer layer : layers)
+        layer.release();
+      graph.release();
     }
   }
 
@@ -487,26 +463,33 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
   @Override
   public String explain(final int depth) {
     final StringBuilder sb = new StringBuilder();
-    sb.append(getIndent(depth)).append("+ ExpandToDistinctEnds(").append(hops[0].getSourceVariable()).append(")");
-    for (final ExpandAll hop : hops) {
-      sb.append(hop.getDirection() == Direction.IN ? "<-[" : "-[");
-      if (hop.getEdgeTypes() != null && hop.getEdgeTypes().length > 0)
-        sb.append(":").append(String.join("|", hop.getEdgeTypes()));
-      sb.append(hop.getDirection() == Direction.OUT ? "]->(" : "]-(");
-      if (hop == hops[hops.length - 1])
-        sb.append(hop.getTargetVariable());
-      if (hop.getTargetLabels() != null)
-        sb.append(":").append(hop.getTargetLabels());
+    sb.append(getIndent(depth)).append("+ ExpandToDistinctEnds(").append(hops[0].source()).append(")");
+    for (int i = 0; i < hops.length; i++) {
+      final Hop hop = hops[i];
+      if (i > 0 && !hop.source().equals(hops[i - 1].target()))
+        sb.append(", (").append(hop.source()).append(")");
+      sb.append(hop.direction() == Direction.IN ? "<-[" : "-[");
+      if (hop.types() != null && hop.types().length > 0)
+        sb.append(":").append(String.join("|", hop.types()));
+      sb.append(hop.direction() == Direction.OUT ? "]->(" : "]-(");
+      if (hop.targetNamed())
+        sb.append(hop.target());
+      if (hop.labels() != null)
+        sb.append(":").append(hop.labels());
       sb.append(")");
     }
-    sb.append(" [distinct ends, cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
+    sb.append(" [distinct ends");
+    String separator = ", filter: ";
+    for (final Hop hop : hops)
+      for (final List<BooleanExpression> predicates : List.of(hop.endPredicates(), hop.rowPredicates()))
+        for (final BooleanExpression predicate : predicates) {
+          sb.append(separator).append(predicate.getText());
+          separator = " AND ";
+        }
+    sb.append(", cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality).append("]\n");
     if (child != null)
       sb.append(child.explain(depth + 1));
     return sb.toString();
-  }
-
-  public List<ExpandAll> getHops() {
-    return List.of(hops);
   }
 }

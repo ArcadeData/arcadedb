@@ -59,6 +59,7 @@ import com.arcadedb.query.opencypher.ast.SetClause;
 import com.arcadedb.query.opencypher.ast.ShortestPathExpression;
 import com.arcadedb.query.opencypher.ast.StringMatchExpression;
 import com.arcadedb.query.opencypher.ast.TernaryLogicalExpression;
+import com.arcadedb.query.opencypher.ast.SubqueryClause;
 import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
@@ -120,6 +121,37 @@ final class GraphReadAnalysis {
     if (clauseIndex < 0)
       return false;
     return clausesReadGraph(clausesInOrder, clauseIndex + 1);
+  }
+
+  /**
+   * {@link #graphReadFollows} for a write that hands its rows out in their order (issue #13120): a later {@code CALL { }} counts only
+   * when its body reads the graph, and not for being a {@code CALL}. What such a body reads of the rows it is handed is weighed
+   * by {@code CypherEagernessAnalyzer.writeIsReadLater}, as for any other clause (issue #16131). {@code IN TRANSACTIONS} commits
+   * while the statement runs and always counts.
+   */
+  static boolean graphReadFollowsRowWrite(final List<ClauseEntry> clausesInOrder, final int clauseIndex) {
+    for (int i = clauseIndex + 1; i < clausesInOrder.size(); i++) {
+      final ClauseEntry laterClause = clausesInOrder.get(i);
+      if (laterClause.getType() == ClauseEntry.ClauseType.SUBQUERY) {
+        final SubqueryClause subqueryClause = laterClause.getTypedClause();
+        if (subqueryClause.isInTransactions() || bodySortsPagesOrFilters(subqueryClause.getInnerStatement())
+            || subqueryBodyReadsGraph(subqueryClause.getInnerStatement()))
+          return true;
+      } else if (clausesReadGraph(clausesInOrder.subList(i, i + 1), 0))
+        return true;
+    }
+    return false;
+  }
+
+  /** Whether a body carries expressions that belong to the statement and not to one of its clauses, which nothing here inspects. */
+  private static boolean bodySortsPagesOrFilters(final CypherStatement body) {
+    if (body instanceof UnionStatement union) {
+      for (final CypherStatement branch : union.getQueries())
+        if (bodySortsPagesOrFilters(branch))
+          return true;
+      return false;
+    }
+    return body.getOrderByClause() != null || body.getSkip() != null || body.getLimit() != null || body.getWhereClause() != null;
   }
 
   /**

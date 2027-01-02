@@ -158,7 +158,7 @@ public class VectorWorkload implements Workload {
     final ServerUnderTest server = ctx.server();
     try (final RemoteDatabase db = RemoteClients.open(server, DATABASE)) {
       if (indexReady(db))
-        db.command("sql", "DROP INDEX `" + index() + "`").close();
+        RemoteClients.dropIndex(db, index());
       server.resetPeak();
       final long start = System.nanoTime();
       createIndex(db);

@@ -176,6 +176,8 @@ public class OptimizedSegmentStep extends AbstractExecutionStep implements Paral
       if (prev != null) {
         input = new InputOfARun(prev.syncPull(ctx, nRecords));
         InputRows.feed(ctx, segment, input);
+        // The clauses before write as their rows are read, and a join may open its other side first (#15593)
+        input.hasNext();
       }
       rows = plan.getRootOperator().execute(ctx, nRecords);
     }

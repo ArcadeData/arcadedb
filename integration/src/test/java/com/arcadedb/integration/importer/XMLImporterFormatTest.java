@@ -21,13 +21,18 @@ package com.arcadedb.integration.importer;
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Test for XMLImporterFormat to ensure properties don't carry over between records.
@@ -145,6 +150,154 @@ class XMLImporterFormatTest extends TestHelper {
         }
         rs.close();
       }
+    } finally {
+      xmlFile.delete();
+    }
+  }
+
+  /**
+   * An element is loaded into the vertex type "v_" + its name. A type of that name the database already holds and that is not a
+   * vertex type refuses the import, and keeps its kind, records, properties and indexes.
+   */
+  @Test
+  void existingDocumentTypeIsKeptAndTheImportRefused() throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE v_account");
+    database.command("sql", "CREATE PROPERTY v_account.email STRING");
+    database.command("sql", "CREATE INDEX ON v_account (email) UNIQUE");
+    database.transaction(() -> database.command("sql", "INSERT INTO v_account SET email = 'first@example.com'"));
+
+    assertImportRefused("<account><email>second@example.com</email><city>Rome</city></account>", "v_account");
+
+    final DocumentType type = database.getSchema().getType("v_account");
+    assertThat(type).isNotInstanceOf(VertexType.class);
+    assertThat(type.getPropertyNames()).containsExactly("email");
+    assertThat(type.getAllIndexes(false)).hasSize(1);
+    assertThat(database.countType("v_account", true)).isEqualTo(1);
+  }
+
+  /**
+   * The analysis does not record an element with neither attributes nor children, so the load is what refuses it.
+   */
+  @Test
+  void elementWithoutContentKeepsTheExistingType() throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE v_account");
+    database.transaction(() -> database.command("sql", "INSERT INTO v_account SET email = 'first@example.com'"));
+
+    assertImportRefused("<account/>", "v_account");
+
+    assertThat(database.getSchema().getType("v_account")).isNotInstanceOf(VertexType.class);
+    assertThat(database.countType("v_account", true)).isEqualTo(1);
+  }
+
+  /** The records read before the refused element are written when the error reaches the caller. */
+  @Test
+  void recordsReadBeforeTheRefusedElementAreSettled() throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE v_account");
+
+    // AN ELEMENT WITHOUT CONTENT IS NOT ANALYZED, SO THE REFUSAL COMES FROM THE LOAD, AFTER THE FIRST ELEMENT
+    assertImportRefused("<order id=\"1\"/><account/>", "v_account");
+
+    assertThat(database.countType("v_order", true)).isEqualTo(1);
+    assertThat(database.getSchema().getType("v_account")).isNotInstanceOf(VertexType.class);
+  }
+
+  @Test
+  void existingEmptyDocumentTypeIsKept() throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE v_account");
+
+    assertImportRefused("<account id=\"1\"/>", "v_account");
+
+    assertThat(database.getSchema().getType("v_account")).isNotInstanceOf(VertexType.class);
+  }
+
+  @Test
+  void existingEdgeTypeIsKept() throws Exception {
+    database.command("sql", "CREATE VERTEX TYPE Person");
+    database.command("sql", "CREATE EDGE TYPE v_owns");
+    database.transaction(() -> {
+      database.command("sql", "CREATE VERTEX Person SET name = 'a'");
+      database.command("sql", "CREATE VERTEX Person SET name = 'b'");
+      database.command("sql",
+          "CREATE EDGE v_owns FROM (SELECT FROM Person WHERE name = 'a') TO (SELECT FROM Person WHERE name = 'b')");
+    });
+
+    assertImportRefused("<owns id=\"1\"/>", "v_owns");
+
+    assertThat(database.getSchema().getType("v_owns")).isInstanceOf(EdgeType.class);
+    assertThat(database.countType("v_owns", true)).isEqualTo(1);
+  }
+
+  @Test
+  void typeReachedThroughAnAliasIsKept() throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE Invoice");
+    database.command("sql", "ALTER TYPE Invoice ALIASES v_inv");
+    database.transaction(() -> database.command("sql", "INSERT INTO Invoice SET number = 1"));
+
+    assertImportRefused("<inv number=\"2\"/>", "v_inv");
+
+    assertThat(database.getSchema().getType("v_inv").getName()).isEqualTo("Invoice");
+    assertThat(database.getSchema().getType("Invoice")).isNotInstanceOf(VertexType.class);
+    assertThat(database.countType("Invoice", true)).isEqualTo(1);
+  }
+
+  @Test
+  void verticesImportKeepsAnExistingDocumentType() throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE v_account");
+    database.transaction(() -> database.command("sql", "INSERT INTO v_account SET email = 'first@example.com'"));
+
+    for (final String element : new String[] { "<account/>", "<account id=\"2\"/>" }) {
+      final File xmlFile = createTempXMLFile("test-vertices-existing-type.xml", "<?xml version=\"1.0\"?><feed>" + element + "</feed>");
+      try {
+        final Importer importer = new Importer(database, null);
+        importer.setSettings(Map.of("vertices", "file://" + xmlFile.getAbsolutePath()));
+
+        assertThatThrownBy(importer::load).isInstanceOf(ImportException.class)
+            .hasStackTraceContaining("Type 'v_account' already exists and is not a vertex type");
+      } finally {
+        xmlFile.delete();
+      }
+    }
+
+    assertThat(database.getSchema().getType("v_account")).isNotInstanceOf(VertexType.class);
+    assertThat(database.countType("v_account", true)).isEqualTo(1);
+  }
+
+  /**
+   * The types the import creates from its analysis end as vertex types, also those of the elements beyond
+   * parsingLimitEntries, so a later import of the whole source loads into them.
+   */
+  @Test
+  void typesCreatedByATruncatedImportAcceptTheFullOne() throws Exception {
+    final File xmlFile = createTempXMLFile("test-truncated.xml",
+        """
+        <?xml version="1.0"?>
+        <feed>
+          <account id="1"/>
+          <account id="2"/>
+          <order id="1"/>
+        </feed>""");
+
+    try {
+      database.command("sql", "IMPORT DATABASE file://" + xmlFile.getAbsolutePath() + " WITH parsingLimitEntries = 1");
+
+      assertThat(database.getSchema().getType("v_account")).isInstanceOf(VertexType.class);
+      assertThat(database.getSchema().getType("v_order")).isInstanceOf(VertexType.class);
+      assertThat(database.countType("v_account", true)).isEqualTo(1);
+
+      database.command("sql", "IMPORT DATABASE file://" + xmlFile.getAbsolutePath());
+
+      assertThat(database.countType("v_account", true)).isEqualTo(3);
+      assertThat(database.countType("v_order", true)).isEqualTo(1);
+    } finally {
+      xmlFile.delete();
+    }
+  }
+
+  private void assertImportRefused(final String element, final String typeName) throws IOException {
+    final File xmlFile = createTempXMLFile("test-existing-type.xml", "<?xml version=\"1.0\"?><feed>" + element + "</feed>");
+    try {
+      assertThatThrownBy(() -> database.command("sql", "IMPORT DATABASE file://" + xmlFile.getAbsolutePath()))
+          .hasStackTraceContaining("Type '" + typeName + "' already exists and is not a vertex type");
     } finally {
       xmlFile.delete();
     }

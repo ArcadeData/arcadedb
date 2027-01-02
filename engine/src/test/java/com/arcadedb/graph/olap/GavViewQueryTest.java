@@ -38,6 +38,8 @@ import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
+import com.arcadedb.query.opencypher.planner.KnownLabels;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
@@ -752,10 +754,11 @@ class GavViewQueryTest {
         "MATCH (a:P)-[:K]->(b:Q) RETURN a.id AS a, b.id AS b | GAVExpandAll",
         "MATCH (a:P)-[:K]->(b:Q)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | GAVFusedChain",
         "MATCH (a:P)-[:K]->(b:Q) WITH a, b MATCH (b)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | InputRows(b)",
-        "MATCH (a:P)-[:K]->(b:Q) WITH a, b OPTIONAL MATCH (b)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | MATCH RELATIONSHIP" })
+        "MATCH (a:P)-[:K]->(b:Q) WITH a, b OPTIONAL MATCH (b)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | OPTIMIZED OPTIONAL MATCH",
+        "MATCH (a:P)-[:K]->(b:Q) WITH a, b OPTIONAL MATCH /*steps*/ (b)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | MATCH RELATIONSHIP" })
     void aRebuildWhileTheRowsStreamDoesNotChangeTheVerticesTheyName(final String query, final String operator) {
       final GraphAnalyticalView view = createView();
-      try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
+      try (final ResultSet rs = LegacySteps.queryAsMarked(database, "EXPLAIN " + query)) {
         assertThat(rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).as("the view-served operator under test").contains(operator);
       }
       // an overlay deletion, so the rebuild below numbers every node after it afresh
@@ -763,7 +766,7 @@ class GavViewQueryTest {
       assertThat(view.hasPendingChanges()).isTrue();
 
       final List<String> rows = new ArrayList<>();
-      try (final ResultSet rs = database.query("opencypher", query)) {
+      try (final ResultSet rs = LegacySteps.queryAsMarked(database, query)) {
         rows.add(pair(rs.next()));
         view.build();
         assertThat(view.hasPendingChanges()).as("the rebuild published a new base").isFalse();
@@ -1841,11 +1844,11 @@ class GavViewQueryTest {
       database.transaction(() -> {
         final MutableVertex added = database.newVertex("P").set("pid", 6).save();
         assertThat(write(query, 6)).isZero();
-        final PhysicalPlan cached = cache.getWithoutViews(query);
+        final PhysicalPlan cached = cache.get(query, true, KnownLabels.NONE);
         assertThat(cached).isNotNull();
         added.newEdge("K", database.query("sql", "SELECT FROM P WHERE pid = 0").next().getVertex().get());
         assertThat(write(query, 6)).isEqualTo(1L);
-        assertThat(cache.getWithoutViews(query)).isSameAs(cached);
+        assertThat(cache.get(query, true, KnownLabels.NONE)).isSameAs(cached);
         assertThat(cache.get(query)).isNull();
       });
     }
@@ -1919,7 +1922,7 @@ class GavViewQueryTest {
     }
 
     private PhysicalPlan cachedPlanWithoutViews() {
-      return ((DatabaseInternal) database).getCypherPlanCache().getWithoutViews(QUERY);
+      return ((DatabaseInternal) database).getCypherPlanCache().get(QUERY, true, KnownLabels.NONE);
     }
 
     @Test

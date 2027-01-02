@@ -28,6 +28,7 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
@@ -46,6 +47,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
+import static com.arcadedb.query.opencypher.paths.LegacySteps.MARK;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -1781,7 +1783,7 @@ class CypherGAVTest {
                     for (final String end : new String[] { "(b:V) ", "(b) " })
                       for (final String tail : tails) {
                         final String eligible = "MATCH " + mode + start + hop + end + tail;
-                        final String reference = "MATCH p = " + mode + start + hop + end + tail;
+                        final String reference = MARK + "MATCH p = " + mode + start + hop + end + tail;
                         assertThat(profileOf(eligible)).as(eligible).contains("provider=" + VIEW);
                         if (end.equals("(b:V) ")) {
                           assertThat(planOf(eligible)).as(eligible).contains(OPERATOR);
@@ -1854,7 +1856,7 @@ class CypherGAVTest {
 
       // the path, the relationship variable read downstream, an inline property map or WHERE: none of them is the view's to answer
       for (final String query : new String[] {
-          "MATCH p = (a:V)-[:E*1..3]->(b:V) RETURN a.id AS s, count(DISTINCT b) AS c ORDER BY s",
+          "MATCH p = (a:V)-[:E*1..3]->(b:V) RETURN a.id AS s, count(DISTINCT b) AS c, max(length(p)) AS l ORDER BY s",
           "MATCH (a:V)-[r:E*1..3]->(b:V) RETURN a.id AS s, count(DISTINCT b) AS c, collect(DISTINCT size(r)) AS l ORDER BY s",
           "MATCH (a:V)-[:E*1..3 {w: 1}]->(b:V) RETURN a.id AS s, count(DISTINCT b) AS c ORDER BY s",
           "MATCH (a:V)-[r:E*1..3 WHERE r.w = 1]->(b:V) RETURN a.id AS s, count(DISTINCT b) AS c ORDER BY s",
@@ -1906,11 +1908,11 @@ class CypherGAVTest {
           "MATCH (a:V)-[:E*1..3]->(b:V) RETURN count(DISTINCT b.id) AS c" };
       for (final String query : fused) {
         assertThat(profileOf(query)).as(query).contains(FUSED_COUNT);
-        assertThat(rows(query)).as(query).isEqualTo(rows(query.replace("MATCH ", "MATCH p = ")));
+        assertThat(rows(query)).as(query).isEqualTo(rows(MARK + query.replace("MATCH ", "MATCH p = ")));
       }
       for (final String query : notFused) {
         assertThat(profileOf(query)).as(query).doesNotContain(FUSED_COUNT);
-        assertThat(rows(query)).as(query).isEqualTo(rows(query.replace("MATCH ", "MATCH p = ")));
+        assertThat(rows(query)).as(query).isEqualTo(rows(MARK + query.replace("MATCH ", "MATCH p = ")));
       }
       // the fused count is not a constant: it is what the rows count
       assertThat(rows(fused[3])).doesNotContain("c=0");
@@ -1942,8 +1944,8 @@ class CypherGAVTest {
       assertThat(view.isStale()).isTrue();
       assertThat(view.isReady()).isFalse();
 
-      assertThat(rows(query)).isEqualTo(rows(query.replace("MATCH ", "MATCH p = ")));
-      assertThat(rows(count)).isNotEqualTo(before).isEqualTo(rows(count.replace("MATCH ", "MATCH p = ")));
+      assertThat(rows(query)).isEqualTo(rows(MARK + query.replace("MATCH ", "MATCH p = ")));
+      assertThat(rows(count)).isNotEqualTo(before).isEqualTo(rows(MARK + count.replace("MATCH ", "MATCH p = ")));
     }
 
     /** Writes committed after the view was built reach the walk: a new vertex, new edges, a deleted edge. */
@@ -1952,7 +1954,7 @@ class CypherGAVTest {
       buildGraph(5);
       createView();
       final String query = "MATCH (a:V)-[:E*1..4]-(b:V) RETURN a.id AS s, count(DISTINCT b) AS c ORDER BY s";
-      final String reference = "MATCH p = (a:V)-[:E*1..4]-(b:V) RETURN a.id AS s, count(DISTINCT b) AS c ORDER BY s";
+      final String reference = MARK + "MATCH p = (a:V)-[:E*1..4]-(b:V) RETURN a.id AS s, count(DISTINCT b) AS c ORDER BY s";
       assertThat(rows(query)).isEqualTo(rows(reference));
 
       database.transaction(() -> {
@@ -1999,13 +2001,13 @@ class CypherGAVTest {
     }
 
     private String planOf(final String query) {
-      try (final ResultSet resultSet = database.query("opencypher", "EXPLAIN " + query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, "EXPLAIN " + query)) {
         return String.valueOf(resultSet.next().<Object>getProperty("executionPlan"));
       }
     }
 
     private String profileOf(final String query) {
-      try (final ResultSet resultSet = database.query("opencypher", "PROFILE " + query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, "PROFILE " + query)) {
         while (resultSet.hasNext())
           resultSet.next();
         return resultSet.getExecutionPlan().get().prettyPrint(0, 2);
@@ -2015,7 +2017,7 @@ class CypherGAVTest {
     /** The rows as text, with the elements of every list value sorted: a collected list has no order the statement promised. */
     private List<String> rows(final String query) {
       final List<String> rows = new ArrayList<>();
-      try (final ResultSet resultSet = database.query("opencypher", query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, query)) {
         while (resultSet.hasNext()) {
           final Result row = resultSet.next();
           final List<String> cells = new ArrayList<>();

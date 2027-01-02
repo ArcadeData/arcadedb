@@ -167,6 +167,14 @@ final class RaftStorageFiles {
   }
 
   /**
+   * The marker saying every peer has advertised {@link PeerCapabilities#DERIVED_TOKEN_CHECK}, a sibling of the Raft storage
+   * directory like {@link #clusterTokenFingerprintFile}: a restarted node applies the rule before it has asked anyone.
+   */
+  static File derivedTokenCheckFile(final File raftStorageDir) {
+    return new File(raftStorageDir.getAbsoluteFile().getParentFile(), raftStorageDir.getName() + ".derived-token-check");
+  }
+
+  /**
    * Wipes the Raft storage of a node that does not persist it across starts ({@code arcadedb.ha.raftPersistStorage}
    * false), together with the crash-loop escalation record kept beside it: that record describes a crash loop on the
    * storage being discarded, and the fresh log this start formats has not crash-looped yet. Before issue #8380 the
@@ -180,6 +188,10 @@ final class RaftStorageFiles {
     if (fingerprint.exists() && !fingerprint.delete() && fingerprint.exists())
       LogManager.instance().log(RaftHAServer.class, Level.WARNING,
           "Cannot delete the cluster token fingerprint '%s' of the discarded Raft storage", fingerprint.getAbsolutePath());
+    final File tokenCheck = derivedTokenCheckFile(raftStorageDir);
+    if (tokenCheck.exists() && !tokenCheck.delete() && tokenCheck.exists())
+      LogManager.instance().log(RaftHAServer.class, Level.WARNING,
+          "Cannot delete the derived token marker '%s' of the discarded Raft storage", tokenCheck.getAbsolutePath());
     final File record = crashLoopEscalationMarkerFile(raftStorageDir);
     if (record.exists() && !record.delete() && record.exists())
       LogManager.instance().log(RaftHAServer.class, Level.WARNING,

@@ -162,7 +162,9 @@ public class TypeConversionTest extends TestHelper {
 
       doc.set("date", df.format(now));
       doc.set("datetime_millis", df.format(now));
-      assertThat(df.format(doc.get("date"))).isEqualTo(df.format(now));
+      // a DATE holds the day the text names, as the UTC midnight the record reads back (issue #16381)
+      assertThat(doc.get("date")).isEqualTo(
+          new Date(now.toInstant().atZone(ZoneId.systemDefault()).toLocalDate().toEpochDay() * DateUtils.MS_IN_A_DAY));
       assertThat(df.format(doc.get("datetime_millis"))).isEqualTo(df.format(now));
 
       final LocalDate localDate = LocalDate.now();

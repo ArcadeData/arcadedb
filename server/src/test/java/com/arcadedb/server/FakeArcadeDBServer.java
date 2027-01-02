@@ -61,8 +61,8 @@ public class FakeArcadeDBServer extends ArcadeDBServer {
   private volatile SecurityConvergenceGate     securityConvergenceGate;
 
   // Calls whose effect, or whose moment, a test observes: recorded, and answered by a function the test may set
-  private static final Set<String> RECORDED = Set.of("getBackupCoordinator", "getDatabaseForOperator", "existsDatabase",
-      "getDatabaseNames", "removeDatabase", "stop", "getHA", "getConfiguration", "getServerName");
+  private static final Set<String> RECORDED = Set.of("getBackupCoordinator", "getDatabaseForOperator", "getDatabase",
+      "existsDatabase", "getDatabaseNames", "removeDatabase", "stop", "getHA", "getConfiguration", "getServerName");
   private volatile CallLog         log     = new CallLog();
   private final    CallLog.Answers answers = new CallLog.Answers(RECORDED);
 
@@ -233,6 +233,17 @@ public class FakeArcadeDBServer extends ArcadeDBServer {
   @Override
   public ServerDatabase getDatabaseForOperator(final String databaseName) {
     return (ServerDatabase) call("getDatabaseForOperator", () -> databases.get(databaseName), databaseName);
+  }
+
+  /**
+   * The lookup that takes the two flags, which production code calls with both {@code false} to resolve a database without opening
+   * it. Unanswered it is the real server's, which knows none of the databases of this fake and refuses every name: a test of
+   * code that reads an open database through it answers {@code "getDatabase"}.
+   */
+  @Override
+  public ServerDatabase getDatabase(final String databaseName, final boolean createIfNotExists, final boolean allowLoad) {
+    return (ServerDatabase) call("getDatabase", () -> super.getDatabase(databaseName, createIfNotExists, allowLoad), databaseName,
+        createIfNotExists, allowLoad);
   }
 
   /** A client resolves the database the way the operator does here: there is no mark on a name of a server that never started. */

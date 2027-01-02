@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.serializer.BinaryComparator;
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -231,6 +233,78 @@ class FetchFromIndexStepResetTest extends TestHelper {
     assertThat(secondRun).isEqualTo(firstRun);
 
     step.close();
+  }
+
+  /**
+   * The check of a full-text entry is kept for the key of the last one (issue #16049): a record is held to the key it is asked about, and
+   * a step run again for another word does not answer for the first one.
+   */
+  @Test
+  void theFullTextCheckFollowsTheKey() {
+    createNotes("Java", "cobol");
+
+    final Document java = note("Java");
+    final Document cobol = note("cobol");
+    final FetchFromIndexStep step = fullTextStep("java");
+    final Object javaKey = firstKey(step);
+    assertThat(step.isStillInRange(java, javaKey)).isTrue();
+    assertThat(step.isStillInRange(cobol, javaKey)).isFalse();
+
+    step.reset();
+    step.context.setInputParameters(Map.of("word", "cobol"));
+    final Object cobolKey = firstKey(step);
+    assertThat(step.isStillInRange(cobol, cobolKey)).isTrue();
+    assertThat(step.isStillInRange(java, cobolKey)).isFalse();
+
+    // two keys in turn, with no reset between them
+    assertThat(step.isStillInRange(java, javaKey)).isTrue();
+    assertThat(step.isStillInRange(java, cobolKey)).isFalse();
+    step.close();
+  }
+
+  /** The key is the same after the reset, and the index of that name is another one, with an analyzer that stems (issue #16049). */
+  @Test
+  void resetForgetsTheFullTextCheckOfTheOldIndex() {
+    createNotes("runs", "running");
+
+    final Document running = note("running");
+    final FetchFromIndexStep step = fullTextStep("runs");
+    assertThat(step.isStillInRange(running, firstKey(step))).isFalse();
+
+    step.reset();
+    database.command("sql", "DROP INDEX `Note[body]`");
+    database.command("sql",
+        "CREATE INDEX ON Note (body) FULL_TEXT METADATA {\"analyzer\": \"org.apache.lucene.analysis.en.EnglishAnalyzer\"}");
+
+    assertThat(step.isStillInRange(running, firstKey(step))).isTrue();
+    step.close();
+  }
+
+  private void createNotes(final String... bodies) {
+    database.command("sql", "CREATE DOCUMENT TYPE Note");
+    database.command("sql", "CREATE PROPERTY Note.body STRING");
+    database.command("sql", "CREATE INDEX ON Note (body) FULL_TEXT");
+    database.transaction(() -> {
+      for (final String body : bodies)
+        database.newDocument("Note").set("body", body).save();
+    });
+  }
+
+  private Document note(final String body) {
+    try (final ResultSet rows = database.query("sql", "SELECT FROM Note WHERE body = ?", body)) {
+      return rows.next().getElement().orElseThrow();
+    }
+  }
+
+  private FetchFromIndexStep fullTextStep(final String word) {
+    try (final ResultSet rows = database.query("sql", "SELECT FROM Note WHERE body CONTAINSTEXT :word", Map.of("word", word))) {
+      final FetchFromIndexStep planned = indexStep(rows);
+      return (FetchFromIndexStep) planned.copy(planned.context);
+    }
+  }
+
+  private Object firstKey(final FetchFromIndexStep step) {
+    return step.syncPull(step.context, 1).next().getProperty("key");
   }
 
   private void collectRids(final FetchFromIndexStep step, final List<Object> out) {

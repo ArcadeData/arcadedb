@@ -134,8 +134,8 @@ public final class CorrelatedSubqueryRunner {
   }
 
   private static CypherExecutionPlan planFor(final CypherStatement body, final CommandContext context) {
-    // Planned once per execution of a statement that cannot write, and its step chain run again for each outer row when
-    // it can be (issue #12136); planned per row otherwise
+    // Planned once per execution of the statement, and in one that cannot write its step chain is run again for each outer row when
+    // it can be (issue #12136); planned per row by a parallel worker
     final SubqueryPlans subqueryPlans = SubqueryPlans.of(context);
     if (subqueryPlans != null) {
       final CypherExecutionPlan planned = subqueryPlans.get(body);
@@ -146,14 +146,15 @@ public final class CorrelatedSubqueryRunner {
     final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
     final Map<String, Object> parameters = context.getInputParameters();
 
-    // No physical plan: the optimizer is keyed on a query string this body never had, and the seed row is exactly the
-    // input the physical operators do not model. The outer variables are global to the body: a WITH of it that does not list them
-    // leaves them readable (issue #14315)
+    // Its MATCH clauses are planned when it first runs, for the names of the row it starts from (#15593). The outer variables are global
+    // to the body: a WITH of it that does not list them leaves them readable (issue #14315)
     final CypherExecutionPlan plan = new CypherExecutionPlan(database, body, parameters != null ? parameters : Map.of(),
         context.getConfiguration(), null, OpenCypherQueryEngine.getExpressionEvaluator()).withSeedGlobalToBody(true);
-    CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.EXISTS_COUNT_COLLECT_BODY, body);
     if (subqueryPlans != null)
       subqueryPlans.put(body, plan);
+    else
+      // A parallel worker plans it per row, so on the steps
+      CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.EXISTS_COUNT_COLLECT_BODY, body);
     return plan;
   }
 

@@ -19,6 +19,7 @@
 package com.arcadedb.server.http.handler;
 
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.PeerRequest;
 import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpServer;
@@ -68,7 +69,9 @@ public class PostClusterAuthSessionHandler extends AbstractServerHttpHandler {
     switch (action) {
     case "validate" -> {
       final HttpAuthSession session = httpServer.getAuthSessionManager().getSessionByToken(token);
-      if (session == null || session.isRemote())
+      // A server outside the cluster does not know its current users, so it answers for no session either
+      final HAServerPlugin ha = httpServer.getServer().getHA();
+      if (session == null || session.isRemote() || (ha != null && ha.getForwardRefusal() != null))
         return new ExecutionResponse(404,
             new JSONObject().put("error", "Invalid or expired authentication token").toString());
       return new ExecutionResponse(200, new JSONObject()

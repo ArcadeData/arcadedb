@@ -274,6 +274,17 @@ class ArcadeStateMachineHeldConfigurationRetryTest {
     assertThat(sm.takeSnapshot()).isEqualTo(7L);
   }
 
+  // Regression for #15541: the scope refusal of "set database setting" is the command's, not the apply's
+  /** A peer that predates the refusal replicates a server setting: the entry is applied here as it is there. */
+  @Test
+  void aSettingOfAnotherScopeReplicatedByAnOlderPeerIsApplied() throws Exception {
+    sm = stateMachine();
+    assertThat(apply(DB_NAME, "{\"configuration\":{\"ssl.keyStorePassword\":\"s15541\"},\"removed\":[]}", FAILED_INDEX)).isFalse();
+
+    assertThat(database.getConfiguration().getValueAsString(GlobalConfiguration.NETWORK_SSL_KEYSTORE_PASSWORD)).isEqualTo("s15541");
+    assertThat(savedSettings().getString("ssl.keyStorePassword")).isEqualTo("s15541");
+  }
+
   // ---- drivers ----
 
   private File configurationFile() {

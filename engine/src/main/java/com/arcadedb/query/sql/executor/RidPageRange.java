@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
+import com.arcadedb.engine.BucketIterator;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.query.sql.parser.BinaryCompareOperator;
@@ -111,9 +112,14 @@ final class RidPageRange {
       }
     }
 
+    final Iterator<Record> iterator;
     if (descending && fromPage < 0)
-      return bucket.inverseIterator();
-    return from == 0 && to < 0 ? bucket.iterator() : ((LocalBucket) bucket).iterator(from, to);
+      iterator = bucket.inverseIterator();
+    else
+      iterator = from == 0 && to < 0 ? bucket.iterator() : ((LocalBucket) bucket).iterator(from, to);
+    if (iterator instanceof BucketIterator scan)
+      scan.stopWhenOutOfMemory(WorkGuard.forCommandDeadline(context));
+    return iterator;
   }
 
   /** The bounds folded into a range, or null when one cannot be resolved: the WHERE clause then decides, or fails, per record. */

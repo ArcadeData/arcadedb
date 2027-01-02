@@ -50,7 +50,7 @@ class OptimizerDeclineTest extends TestHelper {
         Arguments.of("MATCH (), () RETURN 1", null),//
         Arguments.of("MATCH (a:A)-[:R]->(b:B), (c) RETURN c", null),//
         Arguments.of("MATCH (a:A)-[:R]->(b:A|B) RETURN b", null),//
-        Arguments.of("MATCH (a:A)-[:R]->(b), (a:B) RETURN b", OptimizerDecline.UNREPRESENTABLE_LABEL_SET),//
+        Arguments.of("MATCH (a:A)-[:R]->(b), (a:B) RETURN b", null),//
         Arguments.of("MATCH (a:A)-[:R]->(b) RETURN b", null),//
         Arguments.of("MATCH (a:A)-[:R]->(b:B) RETURN a, b", null));
   }

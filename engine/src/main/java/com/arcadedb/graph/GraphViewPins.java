@@ -44,14 +44,22 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class GraphViewPins {
   private final ConcurrentHashMap<GraphTraversalProvider, GraphTraversalProvider> pins;
   private final boolean                                                           nodesWithheld;
+  private final LastCommit                                                        lastCommit;
 
-  public GraphViewPins() {
-    this(new ConcurrentHashMap<>(4), false);
+  /** The pins taken since the statement last committed, null until it does. One for all the scopes of a statement. */
+  private static final class LastCommit {
+    private volatile ConcurrentHashMap<GraphTraversalProvider, GraphTraversalProvider> pins;
   }
 
-  private GraphViewPins(final ConcurrentHashMap<GraphTraversalProvider, GraphTraversalProvider> pins, final boolean nodesWithheld) {
+  public GraphViewPins() {
+    this(new ConcurrentHashMap<>(4), false, new LastCommit());
+  }
+
+  private GraphViewPins(final ConcurrentHashMap<GraphTraversalProvider, GraphTraversalProvider> pins, final boolean nodesWithheld,
+      final LastCommit lastCommit) {
     this.pins = pins;
     this.nodesWithheld = nodesWithheld;
+    this.lastCommit = lastCommit;
   }
 
   /**
@@ -60,7 +68,25 @@ public final class GraphViewPins {
    * when a property the view does not hold is asked for, and would then show what the other part wrote.
    */
   public GraphViewPins withholdingNodes() {
-    return nodesWithheld ? this : new GraphViewPins(pins, true);
+    return nodesWithheld ? this : new GraphViewPins(pins, true, lastCommit);
+  }
+
+  /**
+   * Called when this statement has committed and goes on, as {@code CALL { } IN TRANSACTIONS} does after each batch: what starts from
+   * here on reads the views as they are now (issue #15593). What is running already keeps the pins it has.
+   * Only the thread that runs the statement calls it, between two batches: never a worker that reads for the statement in parallel.
+   */
+  public void statementCommitted() {
+    lastCommit.pins = new ConcurrentHashMap<>(4);
+  }
+
+  /**
+   * The scope of a subquery body that starts now: this one, or after a commit of the statement one that reads the views as that commit
+   * left them. The body reads the graph as it is, so it must not read a view as it was before (issue #15593).
+   */
+  public GraphViewPins forBody() {
+    final ConcurrentHashMap<GraphTraversalProvider, GraphTraversalProvider> current = lastCommit.pins;
+    return current == null || current == pins ? this : new GraphViewPins(current, nodesWithheld, lastCommit);
   }
 
   /**

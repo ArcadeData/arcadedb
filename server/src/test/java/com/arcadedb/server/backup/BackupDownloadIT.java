@@ -106,7 +106,7 @@ class BackupDownloadIT extends BaseGraphServerTest {
     final JSONObject trigger = postCommand("trigger backup " + getDatabaseName());
     final String archive = trigger.getString("fileName");
 
-    final HttpResponse<byte[]> response = HttpClient.newBuilder().version(version).build()
+    final HttpResponse<byte[]> response = connectedClient(version)
         .send(request(getDatabaseName(), archive).GET().build(), HttpResponse.BodyHandlers.ofByteArray());
 
     assertThat(response.statusCode()).isEqualTo(200);
@@ -358,7 +358,7 @@ class BackupDownloadIT extends BaseGraphServerTest {
 
     try (final BackupArchiveReadProbe probe = new BackupArchiveReadProbe(() -> {
     })) {
-      final HttpResponse<InputStream> response = HttpClient.newHttpClient()
+      final HttpResponse<InputStream> response = connectedClient(HttpClient.Version.HTTP_2)
           .send(request(getDatabaseName(), "large.zip").GET().build(), HttpResponse.BodyHandlers.ofInputStream());
       assertThat(response.statusCode()).isEqualTo(200);
       try (final InputStream in = response.body()) {
@@ -752,8 +752,23 @@ class BackupDownloadIT extends BaseGraphServerTest {
     return URLEncoder.encode(segment, StandardCharsets.UTF_8).replace("+", "%20");
   }
 
+  /**
+   * Over HTTP/1.1: the JDK client can lose its place in what the server sends while it upgrades a connection to HTTP/2, and then fails
+   * with "Frame type(159) length(233657) exceeds MAX_FRAME_SIZE(16384)" although every frame of the server is valid.
+   */
   private static HttpResponse<byte[]> send(final HttpRequest.Builder request) throws Exception {
-    return HttpClient.newHttpClient().send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
+    return HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()
+        .send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
+  }
+
+  /** A client whose connection is already upgraded when the version is HTTP/2, by a request with a small answer: see {@link #send}. */
+  private HttpClient connectedClient(final HttpClient.Version version) throws Exception {
+    final HttpClient client = HttpClient.newBuilder().version(version).build();
+    final HttpResponse<Void> response = client.send(request(getDatabaseName(), "missing.zip").GET().build(),
+        HttpResponse.BodyHandlers.discarding());
+    assertThat(response.statusCode()).isEqualTo(404);
+    assertThat(response.version()).isEqualTo(version);
+    return client;
   }
 
   private HttpResponse<byte[]> get(final String database, final String archive) throws Exception {

@@ -460,24 +460,35 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   public List<Object[]> queryAscending(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final int limit, final AggregationMetrics metrics) throws IOException {
+    return queryAscending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /**
+   * Same as above, held to {@code bounds}: the rows stay charged until the bounds are closed, since the caller holds them.
+   *
+   * @param bounds may be {@code null}, see {@link TimeSeriesReadBounds}
+   */
+  public List<Object[]> queryAscending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds bounds) throws IOException {
+    final TimeSeriesReadBounds.Account account = bounds != null ? bounds.open() : null;
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
 
     final List<Object[]> merged = new ArrayList<>();
     long upperBound = toTs;
     for (final TimeSeriesShard shard : shards) {
       final List<Object[]> shardRows = shard.scanRangeAscending(fromTs, upperBound, columnIndices, tagFilter, limit,
-          metrics);
+          metrics, account);
       if (shardRows.isEmpty())
         continue;
       merged.addAll(shardRows);
       if (merged.size() >= need) {
-        TimeSeriesSealedStore.trimToAscendingLimit(merged, need);
+        TimeSeriesSealedStore.trimToAscendingLimit(merged, need, account);
         // Inclusive: rows sharing the cut-off timestamp are still eligible, ties are broken by the merge.
         upperBound = Math.min(upperBound, (long) merged.getLast()[0]);
       }
     }
 
-    TimeSeriesSealedStore.trimToAscendingLimit(merged, need);
+    TimeSeriesSealedStore.trimToAscendingLimit(merged, need, account);
     return merged;
   }
 
@@ -532,13 +543,24 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   public Iterator<Object[]> iterateQuery(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics) throws IOException {
+    return iterateQuery(fromTs, toTs, columnIndices, tagFilter, fieldFilter, metrics, null);
+  }
+
+  /**
+   * Same as above, held to {@code bounds}: the rows of each mutable bucket and of the sealed blocks in hand are charged until they are
+   * handed over, or until the bounds are closed when the iterator is left half way.
+   *
+   * @param bounds may be {@code null}, see {@link TimeSeriesReadBounds}
+   */
+  public Iterator<Object[]> iterateQuery(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final FieldFilter fieldFilter, final AggregationMetrics metrics, final TimeSeriesReadBounds bounds) throws IOException {
     if (fieldFilter != null)
       fieldFilter.validate(columns);
     final PriorityQueue<PeekableIterator> heap = new PriorityQueue<>(
         Math.max(1, shardCount), Comparator.comparingLong(it -> (long) it.peek()[0]));
 
     for (final TimeSeriesShard shard : shards) {
-      final Iterator<Object[]> it = shard.iterateRange(fromTs, toTs, columnIndices, tagFilter, fieldFilter, metrics);
+      final Iterator<Object[]> it = shard.iterateRange(fromTs, toTs, columnIndices, tagFilter, fieldFilter, metrics, bounds);
       if (it.hasNext())
         heap.add(new PeekableIterator(it));
     }
@@ -579,8 +601,14 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   public boolean forEachRow(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
       final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor) throws IOException {
+    return forEachRow(fromTs, toTs, columnIndices, tagFilter, metrics, visitor, null);
+  }
+
+  /** Same as above, held to {@code bounds}, which may be {@code null} (see {@link TimeSeriesReadBounds}). */
+  public boolean forEachRow(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor, final TimeSeriesReadBounds bounds) throws IOException {
     for (final TimeSeriesShard shard : shards)
-      if (!shard.forEachRow(fromTs, toTs, columnIndices, tagFilter, metrics, visitor))
+      if (!shard.forEachRow(fromTs, toTs, columnIndices, tagFilter, metrics, visitor, bounds))
         return false;
     return true;
   }
@@ -608,8 +636,14 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   public boolean forEachTagCombination(final long fromTs, final long toTs, final int[] columnIndices,
       final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor) throws IOException {
+    return forEachTagCombination(fromTs, toTs, columnIndices, metrics, visitor, null);
+  }
+
+  /** Same as above, held to {@code bounds}, which may be {@code null} (see {@link TimeSeriesReadBounds}). */
+  public boolean forEachTagCombination(final long fromTs, final long toTs, final int[] columnIndices, final AggregationMetrics metrics,
+      final TimeSeriesRowVisitor visitor, final TimeSeriesReadBounds bounds) throws IOException {
     for (final TimeSeriesShard shard : shards)
-      if (!shard.forEachTagCombination(fromTs, toTs, columnIndices, metrics, visitor))
+      if (!shard.forEachTagCombination(fromTs, toTs, columnIndices, metrics, visitor, bounds))
         return false;
     return true;
   }
@@ -661,6 +695,15 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   public void collectDistinctTagValues(final String tagColumnName, final long fromTs, final long toTs,
       final Set<String> out, final AggregationMetrics metrics) throws IOException {
+    collectDistinctTagValues(tagColumnName, fromTs, toTs, out, metrics, null);
+  }
+
+  /**
+   * Same as above, held to {@code bounds}, which may be {@code null} (see {@link TimeSeriesReadBounds}): the values added to
+   * {@code out} stay charged until they are closed.
+   */
+  public void collectDistinctTagValues(final String tagColumnName, final long fromTs, final long toTs, final Set<String> out,
+      final AggregationMetrics metrics, final TimeSeriesReadBounds bounds) throws IOException {
     int schemaColumnIndex = -1;
     int nonTsColumnIndex = -1;
 
@@ -681,8 +724,9 @@ public class TimeSeriesEngine implements AutoCloseable {
       throw new IllegalArgumentException(
           "TimeSeries type '" + typeName + "' declares no TAG column named '" + tagColumnName + "'");
 
+    final TimeSeriesReadBounds.Account kept = bounds != null ? bounds.open() : null;
     for (final TimeSeriesShard shard : shards)
-      shard.collectDistinctTagValues(schemaColumnIndex, nonTsColumnIndex, fromTs, toTs, out, metrics);
+      shard.collectDistinctTagValues(schemaColumnIndex, nonTsColumnIndex, fromTs, toTs, out, metrics, bounds, kept);
   }
 
   /**
@@ -701,8 +745,14 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   public boolean hasRowsInRange(final long fromTs, final long toTs, final AggregationMetrics metrics)
       throws IOException {
+    return hasRowsInRange(fromTs, toTs, metrics, null);
+  }
+
+  /** Same as above, held to {@code bounds}, which may be {@code null} (see {@link TimeSeriesReadBounds}). */
+  public boolean hasRowsInRange(final long fromTs, final long toTs, final AggregationMetrics metrics, final TimeSeriesReadBounds bounds)
+      throws IOException {
     for (final TimeSeriesShard shard : shards)
-      if (shard.hasRowsInRange(fromTs, toTs, metrics))
+      if (shard.hasRowsInRange(fromTs, toTs, metrics, bounds))
         return true;
     return false;
   }
@@ -728,24 +778,35 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   public List<Object[]> queryDescending(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final int limit, final AggregationMetrics metrics) throws IOException {
+    return queryDescending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /**
+   * Same as above, held to {@code bounds}: the rows stay charged until the bounds are closed, since the caller holds them.
+   *
+   * @param bounds may be {@code null}, see {@link TimeSeriesReadBounds}
+   */
+  public List<Object[]> queryDescending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds bounds) throws IOException {
+    final TimeSeriesReadBounds.Account account = bounds != null ? bounds.open() : null;
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
 
     final List<Object[]> merged = new ArrayList<>();
     long lowerBound = fromTs;
     for (final TimeSeriesShard shard : shards) {
       final List<Object[]> shardRows = shard.scanRangeDescending(lowerBound, toTs, columnIndices, tagFilter, limit,
-          metrics);
+          metrics, account);
       if (shardRows.isEmpty())
         continue;
       merged.addAll(shardRows);
       if (merged.size() >= need) {
-        TimeSeriesSealedStore.trimToDescendingLimit(merged, need);
+        TimeSeriesSealedStore.trimToDescendingLimit(merged, need, account);
         // Inclusive: rows sharing the cut-off timestamp are still eligible, ties are broken by the merge.
         lowerBound = Math.max(lowerBound, (long) merged.getLast()[0]);
       }
     }
 
-    TimeSeriesSealedStore.trimToDescendingLimit(merged, need);
+    TimeSeriesSealedStore.trimToDescendingLimit(merged, need, account);
     return merged;
   }
 
@@ -835,6 +896,20 @@ public class TimeSeriesEngine implements AutoCloseable {
       final List<MultiColumnAggregationRequest> requests, final long bucketIntervalMs, final long bucketOffsetMs,
       final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics, final int bucketCeiling)
       throws IOException {
+    return aggregateMulti(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, tagFilter, fieldFilter, metrics,
+        new AggregationLimits(bucketCeiling, null));
+  }
+
+  /**
+   * Same as above, held to {@code limits}: what the buckets take, which is their number TIMES the number of requests, stays charged
+   * until the bounds are closed.
+   */
+  public MultiColumnAggregationResult aggregateMulti(final long fromTs, final long toTs,
+      final List<MultiColumnAggregationRequest> requests, final long bucketIntervalMs, final long bucketOffsetMs,
+      final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics, final AggregationLimits limits)
+      throws IOException {
+    final int bucketCeiling = limits.bucketCeiling();
+    final TimeSeriesReadBounds bounds = limits.bounds();
     if (fieldFilter != null)
       fieldFilter.validate(columns);
     final int reqCount = requests.size();
@@ -895,6 +970,8 @@ public class TimeSeriesEngine implements AutoCloseable {
               // refuse a request whose real answer fits. The bound stays a bound either way, and it is the one
               // that cannot refuse an answer the caller was entitled to.
               shardResult.setBucketCeiling(bucketCeiling);
+              if (bounds != null)
+                shardResult.setReadAccount(bounds.open());
               shard.getSealedStore()
                   .aggregateMultiBlocks(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, shardResult, shardMetrics, tagFilter, fieldFilter);
               return shardResult;
@@ -917,8 +994,13 @@ public class TimeSeriesEngine implements AutoCloseable {
             metrics.mergeFrom(sm);
 
         final MultiColumnAggregationResult result = futures[0].join();
-        for (int s = 1; s < shardCount; s++)
-          result.mergeFrom(futures[s].join());
+        final TimeSeriesReadBounds.Account account = result.getReadAccount();
+        for (int s = 1; s < shardCount; s++) {
+          final MultiColumnAggregationResult shardResult = futures[s].join();
+          futures[s] = null;
+          result.mergeFrom(shardResult);
+          shardResult.releaseReadAccount();
+        }
 
         // Process mutable buckets on the calling thread (has both transaction context and the
         // compaction read locks acquired above, so compaction cannot clear mutable data now)
@@ -931,6 +1013,8 @@ public class TimeSeriesEngine implements AutoCloseable {
           while (mutableIter.hasNext()) {
             if (result.isOverBucketCeiling())
               break;
+            if (account != null)
+              account.tick(reqCount);
             final Object[] row = mutableIter.next();
             if (tagFilter != null && !tagFilter.matches(row))
               continue;
@@ -961,6 +1045,8 @@ public class TimeSeriesEngine implements AutoCloseable {
           ? new MultiColumnAggregationResult(requests, firstBucket, bucketIntervalMs, maxBuckets, exact)
           : new MultiColumnAggregationResult(requests, exact);
       result.setBucketCeiling(bucketCeiling);
+      final TimeSeriesReadBounds.Account account = bounds != null ? bounds.open() : null;
+      result.setReadAccount(account);
 
       final double[] rowValues = new double[reqCount];
       final long[] rowLongs = new long[reqCount];
@@ -979,6 +1065,8 @@ public class TimeSeriesEngine implements AutoCloseable {
           while (mutableIter.hasNext()) {
             if (result.isOverBucketCeiling())
               break;
+            if (account != null)
+              account.tick(reqCount);
             final Object[] row = mutableIter.next();
             if (tagFilter != null && !tagFilter.matches(row))
               continue;
@@ -1036,6 +1124,16 @@ public class TimeSeriesEngine implements AutoCloseable {
   public GroupedAggregationResult aggregateGrouped(final long fromTs, final long toTs, final List<MultiColumnAggregationRequest> requests,
       final long bucketIntervalMs, final long bucketOffsetMs, final int[] groupColumns, final TagFilter tagFilter,
       final FieldFilter fieldFilter, final AggregationMetrics metrics, final int bucketCeiling) throws IOException {
+    return aggregateGrouped(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, groupColumns, tagFilter, fieldFilter, metrics,
+        new AggregationLimits(bucketCeiling, null));
+  }
+
+  /** Same as above, held to {@code limits} as {@link #aggregateMulti} is: the groups and the buckets of each stay charged until they are closed. */
+  public GroupedAggregationResult aggregateGrouped(final long fromTs, final long toTs, final List<MultiColumnAggregationRequest> requests,
+      final long bucketIntervalMs, final long bucketOffsetMs, final int[] groupColumns, final TagFilter tagFilter,
+      final FieldFilter fieldFilter, final AggregationMetrics metrics, final AggregationLimits limits) throws IOException {
+    final int bucketCeiling = limits.bucketCeiling();
+    final TimeSeriesReadBounds bounds = limits.bounds();
     if (fieldFilter != null)
       fieldFilter.validate(columns);
     if (groupColumns.length == 0 || groupColumns.length > MAX_GROUP_COLUMNS)
@@ -1082,6 +1180,8 @@ public class TimeSeriesEngine implements AutoCloseable {
             try {
               final GroupedAggregationResult shardResult = new GroupedAggregationResult(requests, firstBucket, bucketIntervalMs, buckets, exact);
               shardResult.setBucketCeiling(bucketCeiling);
+              if (bounds != null)
+                shardResult.setReadAccount(bounds.open());
               shard.getSealedStore()
                   .aggregateGroupedBlocks(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, groupColumns, shardResult, shardMetric, tagFilter,
                       fieldFilter);
@@ -1110,6 +1210,8 @@ public class TimeSeriesEngine implements AutoCloseable {
       } else {
         result = new GroupedAggregationResult(requests, firstBucket, bucketIntervalMs, buckets, exact);
         result.setBucketCeiling(bucketCeiling);
+        if (bounds != null)
+          result.setReadAccount(bounds.open());
         final TimeSeriesShard shard = shards[0];
         shard.getSealedStore()
             .aggregateGroupedBlocks(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, groupColumns, result, metrics, tagFilter, fieldFilter);
@@ -1137,11 +1239,14 @@ public class TimeSeriesEngine implements AutoCloseable {
     // One array for every row: groupFor only reads it, and copies it when the group is new
     final String[] values = new String[groupRowIndices.length];
     final Iterator<Object[]> mutableIter = shard.getMutableBucket().iterateRange(fromTs, toTs, null, metrics);
+    final TimeSeriesReadBounds.Account account = result.getReadAccount();
     int sinceCeilingCheck = 0;
     while (mutableIter.hasNext()) {
       // The ceiling is a sum over every group, so it is asked every so many rows rather than for each one
       if ((++sinceCeilingCheck & 1023) == 0 && result.isOverBucketCeiling())
         break;
+      if (account != null)
+        account.tick(reqCount);
       final Object[] row = mutableIter.next();
       if (tagFilter != null && !tagFilter.matches(row))
         continue;

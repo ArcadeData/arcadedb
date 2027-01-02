@@ -32,6 +32,7 @@ import com.arcadedb.graph.StripedEdgeList;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.executor.steps.DeleteStep;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.ExecutionStep;
 import com.arcadedb.query.sql.executor.QueryStatistics;
@@ -613,9 +614,9 @@ class CypherDetachDeleteRegressionTest {
 
     // Regression: #12254
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void detachDeleteAfterWithPassthroughDeletesEveryMatchedNode(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       createFan();
       rowsOf(clauseBefore + "MATCH (a:V {k: 0})-[r]->(b) WITH a, b DETACH DELETE a, b");
       assertThat(countVertices()).isZero();
@@ -764,9 +765,9 @@ class CypherDetachDeleteRegressionTest {
      * variables of the relationship pattern, and its DETACH still removes the relationships the walk has not reached.
      */
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void nodeOnlyMatchAfterAWithFedByTheWalkDeletesEveryNeighbour(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       createFan();
       rowsOf(clauseBefore + "MATCH (a:V {k: 0})-[r]->(b) WITH b MATCH (n:V) WHERE n.k = b.k DETACH DELETE n");
       assertThat(countVertices()).isEqualTo(1);
@@ -808,9 +809,9 @@ class CypherDetachDeleteRegressionTest {
      * A delete that names only the relationships of its own segment is streaming only while no earlier walk is open.
      */
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void relationshipDeletedBehindAnEarlierOpenWalkKeepsEveryRow(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       createFan(50);
       assertThat(rowsOf(clauseBefore + "MATCH (a:V {k: 0})-[:F]->(b) WITH a MATCH (a)-[s:F]->(c) DETACH DELETE s RETURN 1 AS one"))
           .isEqualTo(2500);

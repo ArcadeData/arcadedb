@@ -59,6 +59,8 @@ public class ScanWithFilterStep extends AbstractExecutionStep {
   private       int         toPage        = -1;
 
   private Iterator<Record> iterator;
+  // #16310: the iterator, when the records the WHERE clause rejects can be given back to it for their memory to be used again
+  private BucketIterator   recyclingIterator;
   // #10655: the last candidate the WHERE clause rejected, which the next record reuses instead of a new ResultInternal.
   // This relies on WHERE evaluation not keeping a reference to the row ($current) past its own evaluation: whatever
   // kept one would see the next record once the row is re-pointed. Values read from the row are unaffected
@@ -100,6 +102,10 @@ public class ScanWithFilterStep extends AbstractExecutionStep {
         iterator = RidPageRange.open(context.getDatabase().getSchema().getBucketById(bucketId),
             RidPageRange.boundsOf(whereClause.getBaseExpression()), fromPage, toPage,
             FetchFromClusterExecutionStep.ORDER_DESC == order, context);
+        if (iterator instanceof BucketIterator bucketIterator && whereClause.keepsNoReferenceToTheRow()) {
+          bucketIterator.expectRecycledRecords();
+          recyclingIterator = bucketIterator;
+        }
       }
 
       return new ResultSet() {
@@ -132,6 +138,8 @@ public class ScanWithFilterStep extends AbstractExecutionStep {
               }
               totalFiltered++;
               rejectedCandidate = candidate;
+              if (recyclingIterator != null)
+                recyclingIterator.recycle(record);
             } finally {
               if (context.isProfiling())
                 cost += System.nanoTime() - filterBegin;

@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.LocalOnlyScope;
 import com.arcadedb.database.OutsideCallerTransaction;
 import com.arcadedb.engine.MaintenanceCoordinator;
 import com.arcadedb.engine.MaintenanceCoordinator.Operation;
@@ -60,6 +61,7 @@ public class ExportDatabaseStatement extends SimpleExecStatement {
 
   @Override
   public ResultSet executeSimple(final CommandContext context) {
+    LocalOnlyScope.check("EXPORT DATABASE");
     // EXPORT DATABASE writes a dump of the whole database to the server filesystem (data exfiltration), so it takes an explicit
     // grant (GHSA / arcadedb-operations#654): BACKUP_DATABASE, which allows nothing else (issue #11334), or UPDATE_SECURITY, the
     // one its sibling IMPORT DATABASE requires, and which 'overwrite' takes (see checkOverwriteAllowed). The records are then read
