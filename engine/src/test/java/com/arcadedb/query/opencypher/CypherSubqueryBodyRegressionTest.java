@@ -594,6 +594,104 @@ class CypherSubqueryBodyRegressionTest {
       }
     }
 
+    // Regression: #16004
+    @Test
+    void aCallBodyThatReadsAScalarIsPlannedOnceAndReadsTheLabelTwiceAtMost() {
+      final long before = readRecords();
+      final ResultSet rs = database.query("opencypher",
+          "PROFILE UNWIND range(0, $n - 1) AS x CALL (x) { MATCH (d:Doc {key: x}) RETURN d.key AS key } RETURN x, key ORDER BY x",
+          Map.of("n", DOCS));
+      final List<Result> rows = drain(rs);
+      assertThat(rows).hasSize(DOCS);
+      for (final Result row : rows)
+        assertThat(((Number) row.getProperty("key")).longValue()).isEqualTo(((Number) row.getProperty("x")).longValue());
+      assertThat(profileOf(rs)).contains("Subquery step chains: 1 built, " + (DOCS - 1) + " reused");
+      // The label read by the first row, read again into the table, and the vertex of each row: not the label for each row
+      assertThat(readRecords() - before).isLessThan(5L * DOCS);
+    }
+
+    // Regression: #16004
+    @Test
+    void aCountBodyThatReadsAScalarIsPlannedOnceForTheStatement() {
+      final ResultSet rs = database.query("opencypher",
+          "PROFILE UNWIND range(1, $n) AS x RETURN x, COUNT { MATCH (d:Doc {key: x})<-[:OF]-(i:Item) } AS n ORDER BY x",
+          Map.of("n", DOCS));
+      final List<Result> rows = drain(rs);
+      assertThat(rows).hasSize(DOCS);
+      for (final Result row : rows) {
+        final long x = ((Number) row.getProperty("x")).longValue();
+        assertThat(((Number) row.getProperty("n")).longValue()).as("x %d", x).isEqualTo(x < DOCS ? x % 4 : 0);
+      }
+      assertThat(profileOf(rs)).contains("Subquery step chains: 1 built, " + (DOCS - 1) + " reused");
+    }
+
+    // Regression: #16004
+    @Test
+    void aCollectBodyGivenValuesOfSeveralKindsIsPlannedOnceAndAnswersEach() {
+      // What the chain remembers of the value it was built for must not decide for the ones after it: a null first, a number first
+      assertKeysOfSeveralKinds("[null, 3, 'z', 3.0, 3, true, [3], {key: 3}, 99, 7, null, 7]",
+          "[]", "[3]", "[]", "[3]", "[3]", "[]", "[]", "[]", "[]", "[7]", "[]", "[7]");
+      assertKeysOfSeveralKinds("[7, null, 7, 99, {key: 3}, [3], true, 3, 3.0, 'z', 3, null]",
+          "[7]", "[]", "[7]", "[]", "[]", "[]", "[]", "[3]", "[3]", "[]", "[3]", "[]");
+    }
+
+    private void assertKeysOfSeveralKinds(final String values, final String... expected) {
+      final ResultSet rs = database.query("opencypher",
+          "PROFILE UNWIND " + values + " AS x RETURN COLLECT { MATCH (d:Doc {key: x}) RETURN d.key } AS keys");
+      final List<String> keys = new ArrayList<>();
+      for (final Result row : drain(rs))
+        keys.add(row.<Object>getProperty("keys").toString());
+      assertThat(keys).as(values).containsExactly(expected);
+      assertThat(profileOf(rs)).contains("Subquery step chains: 1 built, " + (expected.length - 1) + " reused");
+    }
+
+    // Regression: #16004
+    @Test
+    void aNodeAfterANullStillGetsItsCountPushDown() {
+      // COUNT { }: no chain runs for a node, and the null rows share one
+      ResultSet rs = database.query("opencypher", """
+          PROFILE MATCH (d:Doc) WITH d ORDER BY d.key UNWIND [null, d] AS x
+          RETURN d.key AS key, x IS NULL AS isNull, COUNT { MATCH (x)<-[:OF]-(:Item) } AS n""");
+      assertCountsOfNullAndNode(drain(rs));
+      assertThat(profileOf(rs)).contains("Subquery step chains: 1 built, " + (DOCS - 1) + " reused");
+
+      // CALL { }: the chain built for a null is not the push-down of a node, so neither is kept
+      rs = database.query("opencypher", """
+          PROFILE MATCH (d:Doc) WITH d ORDER BY d.key UNWIND [null, d] AS x
+          CALL (x) { MATCH (x)<-[:OF]-(:Item) RETURN count(*) AS n }
+          RETURN d.key AS key, x IS NULL AS isNull, n""");
+      assertCountsOfNullAndNode(drain(rs));
+      assertThat(profileOf(rs)).contains("Subquery step chains: " + 2 * DOCS + " built, 0 reused");
+    }
+
+    // Regression: #16004
+    @Test
+    void aNodeAfterANullStillGetsTheCountPushDownOfAJoinedChain() {
+      database.transaction(() -> {
+        database.command("sql", "CREATE VERTEX TYPE Tag");
+        database.command("sql", "CREATE EDGE TYPE TAGGED");
+        database.command("opencypher", "MATCH (i:Item) CREATE (i)-[:TAGGED]->(:Tag)");
+      });
+      final ResultSet rs = database.query("opencypher", """
+          PROFILE MATCH (d:Doc) WITH d ORDER BY d.key UNWIND [null, d] AS x
+          RETURN d.key AS key, x IS NULL AS isNull, COUNT { MATCH (x)<-[:OF]-(i:Item), (i)-[:TAGGED]->(:Tag) } AS n""");
+      assertCountsOfNullAndNode(drain(rs));
+      assertThat(profileOf(rs)).contains("Subquery step chains: 1 built, " + (DOCS - 1) + " reused");
+    }
+
+    private static void assertCountsOfNullAndNode(final List<Result> rows) {
+      assertThat(rows).hasSize(DOCS * 2);
+      for (final Result row : rows) {
+        final int key = row.getProperty("key");
+        final int expected = Boolean.TRUE.equals(row.getProperty("isNull")) ? 0 : key % 4;
+        assertThat(((Number) row.getProperty("n")).intValue()).as("doc %d, %s", key, row).isEqualTo(expected);
+      }
+    }
+
+    private long readRecords() {
+      return ((Number) database.getStats().get("readRecord")).longValue();
+    }
+
     // Regression: #12136
     @Test
     void aStatementThatWritesKeepsPlanningItsBodiesForEveryRow() {
