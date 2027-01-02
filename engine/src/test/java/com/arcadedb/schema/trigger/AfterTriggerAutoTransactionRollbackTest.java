@@ -371,6 +371,37 @@ class AfterTriggerAutoTransactionRollbackTest extends TestHelper {
       }
   }
 
+  /**
+   * A listener that changes the updated record again, ahead of the one of the view: the record already holds what the update wrote, which
+   * is not the state the view has to take out of its groups.
+   */
+  @Test
+  void groupedViewFollowsARecordItsUpdateListenerChangesAgain() {
+    final RID saved = createDocument();
+    final RID[] deleted = new RID[1];
+    database.transaction(() -> {
+      deleted[0] = database.newDocument("Doc").set("n", 1).save().getIdentity();
+      database.newDocument("Doc").set("n", 2).save();
+    });
+    database.command("sql", "CREATE MATERIALIZED VIEW Grouped AS SELECT n, count(*) AS c FROM Doc GROUP BY n REFRESH INCREMENTAL");
+    database.setAutoTransaction(true);
+    assertGroups("1=2", "2=1");
+
+    final AtomicInteger calls = new AtomicInteger();
+    withUpdateListener(record -> {
+      if (calls.incrementAndGet() == 1)
+        ((MutableDocument) record).set("n", 3).save();
+    }, () -> saved.asDocument().modify().set("n", 2).save());
+    assertGroups("1=1", "2=1", "3=1");
+
+    // the listener is of the whole database: the rows the refresh writes to the view are not its business
+    withUpdateListener(record -> {
+      if (record.getIdentity().equals(deleted[0]))
+        record.delete();
+    }, () -> deleted[0].asDocument().modify().set("n", 2).save());
+    assertGroups("2=1", "3=1");
+  }
+
   /** The transaction is the caller's, so the caller decides what becomes of the write its failed call made. */
   @Test
   void callerTransactionKeepsTheWrite() {
@@ -401,6 +432,12 @@ class AfterTriggerAutoTransactionRollbackTest extends TestHelper {
 
   private void assertValue(final RID rid, final int expected) {
     database.transaction(() -> assertThat(rid.asDocument(true).getInteger("n")).isEqualTo(expected));
+  }
+
+  private void assertGroups(final String... expected) {
+    try (final ResultSet rs = database.query("sql", "SELECT n, c FROM Grouped")) {
+      assertThat(rs.stream().map(r -> r.getProperty("n") + "=" + r.getProperty("c"))).containsExactlyInAnyOrder(expected);
+    }
   }
 
   /** Reads the records too: {@code countType()} answers from a cached counter. */
