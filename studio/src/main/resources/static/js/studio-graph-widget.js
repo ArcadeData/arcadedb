@@ -309,6 +309,8 @@ function initGraph() {
     displaySelectedEdge();
   });
 
+  splitViewAttachGraph();
+
   // Show full label tooltip on hover for truncated labels
   let tooltipEl = null;
   globalCy.on("mouseover", "node", function (event) {

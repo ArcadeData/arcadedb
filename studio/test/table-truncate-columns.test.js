@@ -94,6 +94,7 @@ function render(truncate, records) {
     globalStorageLoad: () => null,
     studioAction: () => "",
     STUDIO_ARG_THIS: "this",
+    splitViewTableRendered() {},
   };
   // renderTable() with the functions it calls (issue #15936), and the column list they read, as the sources write them
   const metadataColumns = /^var TABLE_METADATA_COLUMNS = .*;$/m.exec(tableSrc);
