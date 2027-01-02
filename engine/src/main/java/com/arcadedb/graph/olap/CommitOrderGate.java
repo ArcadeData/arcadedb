@@ -102,6 +102,9 @@ final class CommitOrderGate {
    * releases its place. When the wait ends early, because the time is up or the thread is interrupted, the change is not in the
    * view yet but is delivered, in order, by the next thread to pass through the gate. The {@code sink} is the same for every call
    * and must be safe to call from several threads: a change of an evicted place is handed to it beside a delivery in progress.
+   * <p>
+   * An {@link Error} the sink raises on any change this thread delivers, its own or one of another commit, is thrown from here,
+   * but only at the end, so it strands neither this change nor the ones behind it (issue #16088).
    */
   void deliver(final Place place, final TxDelta delta, final Consumer<TxDelta> sink) {
     place.delta = delta;
@@ -119,8 +122,7 @@ final class CommitOrderGate {
       }
       return;
     }
-    drain(sink, place);
-    awaitHandled(place, sink);
+    throwIfAny(awaitHandled(place, sink, drain(sink)));
   }
 
   /**
@@ -128,7 +130,7 @@ final class CommitOrderGate {
    */
   void abandon(final Place place, final Consumer<TxDelta> sink) {
     if (place.state.compareAndSet(PENDING, READY))
-      drain(sink, place);
+      throwIfAny(drain(sink));
   }
 
   /** The number of places not yet released, for tests. */
@@ -136,13 +138,20 @@ final class CommitOrderGate {
     return line.size();
   }
 
-  private void drain(final Consumer<TxDelta> sink, final Place stopAfter) {
+  /**
+   * Delivers every ready place at the head of the line, unless another thread is doing it.
+   *
+   * @return the first Error the sink raised, with the later ones suppressed, or null. It is returned and not thrown, because the
+   * caller may still have to wait for its own place, and the callers of the other places may have left already: nobody else would
+   * deliver what this thread leaves behind
+   */
+  private Error drain(final Consumer<TxDelta> sink) {
+    Error error = null;
     while (true) {
       if (!delivering.compareAndSet(false, true))
         // Whoever is delivering looks at the head again before it stops, and finds this place ready
-        return;
+        return error;
       boolean any = false;
-      Error error = null;
       try {
         Place head;
         while ((head = line.peek()) != null && head.state.get() != PENDING) {
@@ -155,40 +164,39 @@ final class CommitOrderGate {
             // One change the view cannot take must not hold back the ones behind it
             LogManager.instance().log(this, Level.WARNING, "Cannot deliver a committed change to the Graph Analytical View", e);
           } catch (final Error e) {
-            // An Error is not contained like a RuntimeException, but it must not strand the ready places behind the one that
-            // raised it either: this thread may be delivering the change of another commit on behalf of its own waiting place,
-            // and that other caller has already seen its place handled and left, so nobody would be left to deliver this
-            // thread's change. Keep draining up to this thread's own place, then throw the first Error
-            if (error == null)
-              error = e;
-            else
-              try {
-                error.addSuppressed(e);
-              } catch (final IllegalArgumentException selfSuppression) {
-                // The same Error instance again: it is already the one being thrown
-              }
+            error = firstError(error, e);
           } finally {
             head.handled = true;
             any = true;
           }
-          if (error != null && stopAfter.handled)
-            break;
         }
       } finally {
         delivering.set(false);
-        // Also when an Error escapes the sink: the places already handled must not leave their callers waiting
+        // In a finally, so the places already handled never leave their callers waiting
         if (any)
           synchronized (waitLock) {
             waitLock.notifyAll();
           }
       }
-      if (error != null)
-        throw error;
       // A place may have become ready between the last look at the head and the release: it was left to this thread
       final Place head = line.peek();
       if (head == null || head.state.get() == PENDING)
-        return;
+        return error;
     }
+  }
+
+  private static Error firstError(final Error first, final Error next) {
+    if (first == null)
+      return next;
+    // The JVM can raise the same preallocated instance again, and a Throwable cannot suppress itself
+    if (next != null && !next.equals(first))
+      first.addSuppressed(next);
+    return first;
+  }
+
+  private static void throwIfAny(final Error error) {
+    if (error != null)
+      throw error;
   }
 
   private boolean isHeldBackByThisThread() {
@@ -196,55 +204,63 @@ final class CommitOrderGate {
     return head != null && head.state.get() == PENDING && Thread.currentThread().equals(head.owner);
   }
 
-  private void awaitHandled(final Place place, final Consumer<TxDelta> sink) {
+  /**
+   * Waits until {@code place} is handled or the wait is over.
+   *
+   * @param raised the Error this thread already met while delivering, or null
+   *
+   * @return the first Error met so far, or null
+   */
+  private Error awaitHandled(final Place place, final Consumer<TxDelta> sink, final Error raised) {
+    Error error = raised;
     final long waitMs = maxWaitMs.getAsLong();
     if (waitMs <= 0)
-      return;
+      return error;
     long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs);
     while (!place.handled) {
-      // Also takes over the delivery a thread left half done when an Error escaped the view: the places it did not reach are ready
-      drain(sink, place);
+      // Also takes over from a thread that stopped half way, for whatever reason: the places it did not reach are ready
+      error = firstError(error, drain(sink));
       if (place.handled)
-        return;
+        return error;
       if (isHeldBackByThisThread())
         // A commit made by a callback of a transaction this thread is still finishing: that transaction is ahead in line
         // and delivers when the callback returns, so waiting here would be waiting for itself. The change is delivered then
-        return;
+        return error;
       final long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
       if (remainingMs <= 0) {
-        if (!evictHead(place, sink, waitMs))
-          return;
-        // The line moved: wait for what is left in front of this place
+        if (!evictHead(place, waitMs))
+          return error;
+        // The line moves: the next round delivers what was waiting behind the evicted place, then waits for what is left in front
         deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs);
         continue;
       }
       synchronized (waitLock) {
         if (place.handled)
-          return;
+          return error;
         try {
           waitLock.wait(Math.min(remainingMs, RECHECK_MS));
         } catch (final InterruptedException e) {
           Thread.currentThread().interrupt();
-          return;
+          return error;
         }
       }
     }
+    return error;
   }
 
   /**
-   * Gives up on the place at the head of the line, which has held back {@code waiter} for the whole wait, and delivers what was
-   * waiting behind it.
+   * Gives up on the place at the head of the line, which has held back {@code waiter} for the whole wait. The caller
+   * delivers what was waiting behind it.
    *
    * @return whether a place was evicted
    */
-  private boolean evictHead(final Place waiter, final Consumer<TxDelta> sink, final long waitMs) {
+  private boolean evictHead(final Place waiter, final long waitMs) {
     final Place head = line.peek();
     if (head == null || head == waiter || !head.state.compareAndSet(PENDING, EVICTED))
       return false;
     LogManager.instance().log(this, Level.WARNING,
         "A transaction did not report its change to the Graph Analytical View in %d ms after it committed: the commits behind it go"
             + " ahead, and its change is delivered out of order if it comes (setting arcadedb.gavCommitOrderMaxWait)", waitMs);
-    drain(sink, waiter);
     return true;
   }
 }
