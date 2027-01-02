@@ -1041,7 +1041,7 @@ final class MatchStepBuilder {
       return null;
 
     final List<EdgeIndexSeedPlanner.TypeSeek> seeks = EdgeIndexSeedPlanner.planSeeks(context.getDatabase().getSchema(),
-        rel.getTypes(), predicates, rangePredicates);
+        rel.getTypes(), predicates, rangePredicates, new StatisticsProvider(database));
     if (seeks == null)
       return null;
 

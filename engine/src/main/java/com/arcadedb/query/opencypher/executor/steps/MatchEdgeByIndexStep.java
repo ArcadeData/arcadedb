@@ -989,6 +989,24 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     for (final EdgeIndexSeedPlanner.TypeSeek alternative : planned.alternatives()) {
       final long entries;
       try {
+        if (!alternative.isRange()) {
+          // Its index can find fewer edges for the values of this execution than the one that does for the average ones (issue #16410)
+          final TypeIndex keyIndex = orderedIndexOf(alternative, indexOf(alternative));
+          final List<Object[]> otherKeys = resolveSeekKeys(alternative.keyValues(),
+              ridTextKeyTypes(alternative, keyIndex.getKeyTypes()), alternative.edgeType());
+          if (otherKeys == null)
+            // More keys than the type holds edges
+            continue;
+          if (otherKeys.isEmpty())
+            // No edge equals a null, and it is a conjunct of the WHERE
+            return alternative;
+          entries = IndexEntryEstimate.ofKeys(context, keyIndex, otherKeys, fewest);
+          if (entries >= 0 && entries < fewest) {
+            fewest = entries;
+            narrowest = alternative;
+          }
+          continue;
+        }
         final TypeIndex rangeIndex = orderedIndexOf(alternative, indexOf(alternative));
         final NodeIndexRangeScan.KeyBounds bounds = resolveRange(alternative, rangeIndex);
         if (bounds == null)
@@ -1254,7 +1272,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       final List<String> indexKey = wholeKey != null ? wholeKey : List.of(seek.propertyNames());
       builder.append(" [index: ").append(seek.indexName()).append(" on ").append(String.join(",", indexKey)).append("]");
       if (!seek.alternatives().isEmpty()) {
-        builder.append(" [or a narrower range of:");
+        builder.append(" [or a narrower one of:");
         for (final EdgeIndexSeedPlanner.TypeSeek alternative : seek.alternatives())
           builder.append(" ").append(alternative.indexName());
         builder.append("]");
