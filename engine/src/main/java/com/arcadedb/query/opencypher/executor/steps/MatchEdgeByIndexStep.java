@@ -57,6 +57,7 @@ import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherLocalTime;
 import com.arcadedb.query.opencypher.temporal.CypherTime;
+import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
@@ -135,6 +136,9 @@ import java.util.function.Consumer;
  * most of the type, a scan of it answers ({@link #giveWayToAScan}).
  */
 public class MatchEdgeByIndexStep extends AbstractExecutionStep {
+  /** The most keys built for an index the plan did not choose, to ask whether it finds fewer edges than the planned one. */
+  private static final long MAX_WEIGHED_KEYS = 10_000L;
+
   /** One seek per relationship type of the pattern, walked in order. */
   private final List<EdgeIndexSeedPlanner.TypeSeek> plannedSeeks;
   /** The seeks this execution reads: the planned ones, or the narrower {@link EdgeIndexSeedPlanner.TypeSeek#alternatives} of them. */
@@ -755,6 +759,11 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
    * passed alone is already in memory, and seeks as it always did.
    */
   private List<Object[]> resolveSeekKeys(final Object[] keyValues, final Type[] keyTypes, final String edgeType) {
+    return resolveSeekKeys(keyValues, keyTypes, edgeType, Long.MAX_VALUE);
+  }
+
+  /** {@link #resolveSeekKeys(Object[], Type[], String)}, null as well for more keys than {@code maxKeys}, which are then not built. */
+  private List<Object[]> resolveSeekKeys(final Object[] keyValues, final Type[] keyTypes, final String edgeType, final long maxKeys) {
     // Every column is evaluated before any key is built: a list of a later column the filter walks keeps the seek
     final Object[][] resolved = new Object[keyValues.length][];
     boolean computedList = false;
@@ -801,6 +810,14 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         if (product > typeCount.get())
           return null;
       }
+    }
+
+    if (maxKeys < Long.MAX_VALUE) {
+      long product = 1L;
+      for (final List<Object> values : columns)
+        product = CostModel.saturatingCardinalityProduct(product, values.size());
+      if (product > maxKeys)
+        return null;
     }
 
     List<Object[]> keys = new ArrayList<>();
@@ -967,9 +984,11 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     if (!(index instanceof TypeIndex plannedIndex))
       return planned;
 
+    // Keys are built here to be weighed, maybe not to be read: not when they outnumber the edges of the type (issue #16410)
+    final long typeCount = context.getDatabase().countType(planned.edgeType(), true);
     List<Object[]> keys = null;
     if (!planned.isRange()) {
-      keys = resolveSeekKeys(planned.keyValues(), ridTextKeyTypes(planned, plannedIndex.getKeyTypes()), planned.edgeType());
+      keys = resolveSeekKeys(planned.keyValues(), ridTextKeyTypes(planned, plannedIndex.getKeyTypes()), planned.edgeType(), typeCount);
       if (keys != null
           && IndexEntryEstimate.ofKeys(context, plannedIndex, keys, IndexEntryEstimate.FEW) <= IndexEntryEstimate.FEW)
         return planned;
@@ -989,6 +1008,24 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     for (final EdgeIndexSeedPlanner.TypeSeek alternative : planned.alternatives()) {
       final long entries;
       try {
+        if (!alternative.isRange()) {
+          // Its index can find fewer edges for the values of this execution than the one that does for the average ones (issue #16410)
+          final TypeIndex keyIndex = orderedIndexOf(alternative, indexOf(alternative));
+          final List<Object[]> otherKeys = resolveSeekKeys(alternative.keyValues(),
+              ridTextKeyTypes(alternative, keyIndex.getKeyTypes()), alternative.edgeType(), Math.min(typeCount, MAX_WEIGHED_KEYS));
+          if (otherKeys == null)
+            // Too many lookups to build the keys of an index the plan did not choose
+            continue;
+          if (otherKeys.isEmpty())
+            // No edge equals a null, and it is a conjunct of the WHERE
+            return alternative;
+          entries = IndexEntryEstimate.ofKeys(context, keyIndex, otherKeys, fewest);
+          if (entries >= 0 && entries < fewest) {
+            fewest = entries;
+            narrowest = alternative;
+          }
+          continue;
+        }
         final TypeIndex rangeIndex = orderedIndexOf(alternative, indexOf(alternative));
         final NodeIndexRangeScan.KeyBounds bounds = resolveRange(alternative, rangeIndex);
         if (bounds == null)
@@ -1006,8 +1043,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     }
     if (planned.isRange() || narrowest == null)
       return narrowest == null ? planned : narrowest;
-    // Null keys: the list is longer than the type, which is then read whole
-    final long found = keys == null ? context.getDatabase().countType(planned.edgeType(), true) :
+    // Null keys: they outnumber the edges of the type
+    final long found = keys == null ? typeCount :
         IndexEntryEstimate.ofKeys(context, plannedIndex, keys, fewest);
     return found > fewest ? narrowest : planned;
   }
@@ -1254,7 +1291,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       final List<String> indexKey = wholeKey != null ? wholeKey : List.of(seek.propertyNames());
       builder.append(" [index: ").append(seek.indexName()).append(" on ").append(String.join(",", indexKey)).append("]");
       if (!seek.alternatives().isEmpty()) {
-        builder.append(" [or a narrower range of:");
+        builder.append(" [or a narrower one of:");
         for (final EdgeIndexSeedPlanner.TypeSeek alternative : seek.alternatives())
           builder.append(" ").append(alternative.indexName());
         builder.append("]");

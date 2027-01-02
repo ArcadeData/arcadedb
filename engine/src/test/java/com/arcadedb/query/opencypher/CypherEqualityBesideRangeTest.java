@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
@@ -28,9 +29,11 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.IntPredicate;
@@ -39,8 +42,8 @@ import java.util.stream.IntStream;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * An equality or an {@code IN} beside a range, and several ranges of a relationship (issue #16308): the index with the fewest entries for
- * the values of the execution is read, whatever the cached plan was made for.
+ * An equality or an {@code IN} beside a range, and several ranges (issue #16308) or equalities (issue #16410) of a relationship: the
+ * index with the fewest entries for the values of the execution is read, whatever the cached plan was made for.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -275,6 +278,152 @@ class CypherEqualityBesideRangeTest extends TestHelper {
       assertThat(values(query, narrowKey)).containsExactlyInAnyOrderElementsOf(
           expected(i -> statusOf(i).equals("rare3") && tsOf(i) >= 10));
     }
+  }
+
+  /** Issue #16410: the index created first answered, which holds every relationship under the one key. */
+  @ParameterizedTest
+  @ValueSource(strings = { "MATCH (a:N)-[r:F]->(b:N) WHERE r.p0 = 1 AND r.p2 = true RETURN r.p0 AS v",
+      "MATCH ()-[r:F]->() WHERE r.p2 = true AND r.p0 = 1 RETURN r.p0 AS v",
+      "MATCH ()-[r:F {p2: true, p0: 1}]->() RETURN r.p0 AS v",
+      "MATCH ()-[r:F]->() WHERE r.p2 = true AND r.p0 IN [1, 1] RETURN r.p0 AS v" })
+  void aRelationshipStartsFromTheMoreSelectiveOfItsEqualities(final String query) {
+    createTypeOfTwoKeys(0);
+    assertThat(explain(query)).contains("[index: F[p0] on p0]").containsPattern("rows=[12]\\D");
+    assertThat(profile(query, Map.of())).contains("[index: F[p0] on p0]");
+    assertThat(values(query, Map.of())).containsExactly(1L);
+    try (final ResultSet rs = LegacySteps.query(database, "EXPLAIN " + query)) {
+      assertThat(rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).contains("[index: F[p0] on p0]");
+    }
+    try (final ResultSet rs = LegacySteps.query(database, query)) {
+      assertThat(rs.stream().map(row -> row.<Number>getProperty("v").longValue())).containsExactly(1L);
+    }
+  }
+
+  /** The plan is made once: a key that holds far more than the average one gives way to the other index, and back. */
+  @Test
+  void aRelationshipReadsTheEqualityWithTheFewestEntriesForTheValues() {
+    // p0 is 2,500 for the relationships in the middle of the index, which no sample of its ends shows
+    createTypeOfTwoKeys(2_000);
+    final String query = "MATCH ()-[r:F]->() WHERE r.p0 = $p0 AND r.p2 = $p2 RETURN r.i AS v";
+    for (int round = 0; round < 2; round++) {
+      assertThat(profile(query, Map.of("p0", 2_500, "p2", false))).contains("[index: F[p2] on p2]");
+      assertThat(values(query, Map.of("p0", 2_500, "p2", false))).containsExactlyInAnyOrder(2_000L, 2_001L, 2_002L);
+      assertThat(profile(query, Map.of("p0", 1, "p2", true))).contains("[index: F[p0] on p0]");
+      assertThat(values(query, Map.of("p0", 1, "p2", true))).containsExactly(1L);
+    }
+    final Map<String, Object> noValue = new HashMap<>();
+    noValue.put("p0", 2_500);
+    noValue.put("p2", null);
+    assertThat(values(query, noValue)).isEmpty();
+  }
+
+  @Test
+  void aStatementThatWritesTheEqualityItIsServedFromMeetsEachRelationshipOnce() {
+    createTypeOfTwoKeys(2_000);
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher",
+          "MATCH ()-[r:F]->() WHERE r.p0 = 2500 AND r.p2 = false SET r.p2 = true RETURN r.i AS v")) {
+        assertThat(rs.stream().count()).isEqualTo(3);
+      }
+    });
+    assertThat(values("MATCH ()-[r:F]->() WHERE r.p2 = false RETURN r.i AS v", Map.of())).isEmpty();
+  }
+
+  /** The keys of an index over two lists are their product: 10 billion here, never built only to weigh it against the other index. */
+  @Test
+  void theKeysOfTwoLongListsAreNotBuiltToWeighAnIndex() {
+    final EdgeType type = database.getSchema().createEdgeType("G");
+    for (final String property : List.of("i", "a", "d", "e"))
+      type.createProperty(property, Type.INTEGER);
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "a");
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "d", "e");
+    database.transaction(() -> {
+      final MutableVertex v = database.newVertex("N").set("i", -2).save();
+      for (int i = 0; i < 1_000; i++)
+        v.newEdge("G", v).set("i", i).set("a", i / 100).set("d", i).set("e", i).save();
+    });
+    final List<Integer> many = IntStream.range(0, 100_000).boxed().toList();
+    final Map<String, Object> parameters = Map.of("a", 3, "ds", many, "es", many);
+    final String query = "MATCH ()-[r:G]->() WHERE r.a = $a AND r.d IN $ds AND r.e IN $es RETURN r.i AS v";
+    assertThat(profile(query, parameters)).contains("[index: G[a] on a]");
+    assertThat(values(query, parameters)).hasSize(100);
+    // short lists are weighed
+    final Map<String, Object> few = Map.of("a", 3, "ds", List.of(300, 301), "es", List.of(300, 301));
+    assertThat(profile(query, few)).contains("[index: G[d,e] on d,e]");
+    assertThat(values(query, few)).containsExactlyInAnyOrder(300L, 301L);
+  }
+
+  /** The plan does not know the length of a list parameter: it is not taken for the one value an equality has. */
+  @Test
+  void aListParameterIsNotPlannedAsOneValue() {
+    final EdgeType type = database.getSchema().createEdgeType("L");
+    for (final String property : List.of("i", "one", "five"))
+      type.createProperty(property, Type.INTEGER);
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "one");
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "five");
+    database.transaction(() -> {
+      final MutableVertex v = database.newVertex("N").set("i", -2).save();
+      for (int i = 0; i < 1_000; i++)
+        v.newEdge("L", v).set("i", i).set("one", i).set("five", i / 5).save();
+    });
+    final String query = "MATCH ()-[r:L]->() WHERE r.one IN %s AND r.five = 1 RETURN r.i AS v";
+    assertThat(explain(query.formatted("$ones"))).contains("[index: L[five] on five]");
+    assertThat(explain(query.formatted("[$ones]"))).contains("[index: L[one] on one]");
+    assertThat(values(query.formatted("$ones"), Map.of("ones", List.of(5, 6, 700)))).containsExactlyInAnyOrder(5L, 6L);
+    assertThat(values(query.formatted("[$ones]"), Map.of("ones", 7))).containsExactly(7L);
+  }
+
+  @Test
+  void aRelationshipKeyOfMoreColumnsIsPreferredWhenItFindsNoMore() {
+    createTypeOfTwoKeys(0);
+    final EdgeType type = (EdgeType) database.getSchema().getType("F");
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "p2", "p0");
+    final String query = "MATCH ()-[r:F]->() WHERE r.p0 = 1 AND r.p2 = true RETURN r.i AS v";
+    // it finds what the others do or less, whatever the values are: nothing is left to weigh
+    assertThat(explain(query)).contains("[index: F[p2,p0] on p2,p0]").doesNotContain("narrower");
+    assertThat(values(query, Map.of())).containsExactly(1L);
+
+    // one relationship at most is not improved on by a longer key
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "i");
+    final String unique = "MATCH ()-[r:F]->() WHERE r.p0 = 1 AND r.p2 = true AND r.i = 1 RETURN r.i AS v";
+    assertThat(explain(unique)).contains("[index: F[i] on i]").doesNotContain("narrower");
+    assertThat(values(unique, Map.of())).containsExactly(1L);
+  }
+
+  /** A relationship with no item has no entry in such an index: a seek of its other column does not reach it. */
+  @Test
+  void aKeyWithAColumnByItemAnswersNoPrefix() {
+    final EdgeType type = database.getSchema().createEdgeType("T");
+    type.createProperty("k", Type.INTEGER);
+    type.createProperty("tags", Type.LIST, "STRING");
+    database.command("sql", "CREATE INDEX ON T (k, tags BY ITEM) NOTUNIQUE");
+    database.transaction(() -> {
+      final MutableVertex v = database.newVertex("N").set("i", -2).save();
+      v.newEdge("T", v).set("i", 1).set("k", 1).set("tags", List.of("a", "b")).save();
+      v.newEdge("T", v).set("i", 2).set("k", 1).set("tags", List.of()).save();
+    });
+    assertThat(values("MATCH ()-[r:T]->() WHERE r.k = 1 RETURN r.i AS v", Map.of())).containsExactlyInAnyOrder(1L, 2L);
+  }
+
+  /**
+   * 5,000 relationships F with i from 0: p2 is true for all but three of them when {@code repeated} is not 0, p0 is i, but for the
+   * {@code repeated} ones from 2,000 that all hold 2,500. The index of p2 is created first.
+   */
+  private void createTypeOfTwoKeys(final int repeated) {
+    final EdgeType type = database.getSchema().createEdgeType("F");
+    type.createProperty("i", Type.INTEGER);
+    type.createProperty("p0", Type.INTEGER);
+    type.createProperty("p2", Type.BOOLEAN);
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "p2");
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "p0");
+    database.transaction(() -> {
+      final MutableVertex from = database.newVertex("N").set("i", -2).save();
+      final MutableVertex to = database.newVertex("N").set("i", -3).save();
+      for (int i = 0; i < SIZE; i++) {
+        final boolean inRun = i >= 2_000 && i < 2_000 + repeated;
+        from.newEdge("F", to).set("i", i).set("p0", inRun ? 2_500 : i).set("p2", !inRun || i > 2_002).save();
+      }
+    });
   }
 
   @Test
