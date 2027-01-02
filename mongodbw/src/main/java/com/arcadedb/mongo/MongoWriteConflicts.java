@@ -26,7 +26,6 @@ import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.utility.RetryBackoff;
 
-import java.util.concurrent.locks.Lock;
 import java.util.function.Supplier;
 
 /**
@@ -57,10 +56,10 @@ final class MongoWriteConflicts {
   /**
    * Runs {@code transaction} until it commits, or until it has conflicted {@link #MAX_ATTEMPTS} times.
    *
-   * @param held        the lock of the collection's unique indexes the caller holds, or {@code null} when it holds none. It is given
-   *                    back while an attempt waits for the next one, and taken again before it: no transaction is open then, and a
-   *                    waiting retry must not keep whoever builds an index of the collection (and, behind it, every other write of
-   *                    the collection) waiting with it
+   * @param held        the locks of the unique indexes the caller holds, or {@code null} when it holds none. They are given back
+   *                    while an attempt waits for the next one, and taken again before it: no transaction is open then, and a
+   *                    waiting retry must not keep whoever builds an index of the collection, or of one it extends (and, behind
+   *                    it, every other write of those), waiting with it
    * @param upserts     whether the transaction may create a document its filter did not find. Two such upserts of one key both miss
    *                    it and both create it, and the unique index refuses the second at its commit with a duplicated key, not with
    *                    a conflict: it is run again once, as {@code mongod} does, and finds the document to update. A genuine
@@ -69,7 +68,7 @@ final class MongoWriteConflicts {
    *                    is left behind by a failed attempt, so running it again starts from the same state. Work done in a
    *                    transaction the caller holds would not be undone, and must not be passed here
    */
-  static <T> T retry(final Database database, final Lock held, final boolean upserts, final Supplier<T> transaction) {
+  static <T> T retry(final Database database, final MongoWriteLocks held, final boolean upserts, final Supplier<T> transaction) {
     final TransactionRetryPolicy policy = TransactionRetryPolicy.onThisNode();
     for (int attempt = 1; ; attempt++)
       try {
@@ -88,19 +87,20 @@ final class MongoWriteConflicts {
   }
 
   /**
-   * Waits before the attempt that follows the {@code attempt}-th, without the caller's lock. Every caller holds it once: were it held
-   * twice by the thread, giving it back once would release nothing, and the wait would only be as it was before, under the lock.
+   * Waits before the attempt that follows the {@code attempt}-th, without the caller's locks. Every caller holds them once: were they
+   * held twice by the thread, giving them back once would release nothing, and the wait would only be as it was before, under the
+   * locks. They are taken again as a write takes them first ({@link MongoWriteLocks}): an index may have been built meanwhile.
    */
-  private static void backoff(final Database database, final Lock held, final int attempt) {
+  private static void backoff(final Database database, final MongoWriteLocks held, final int attempt) {
     final ContextConfiguration configuration = database.getConfiguration();
     if (held != null)
-      held.unlock();
+      held.release();
     try {
       RetryBackoff.sleep(attempt - 1, configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY_BASE),
           configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY));
     } finally {
       if (held != null)
-        held.lock();
+        held.acquire();
     }
   }
 }

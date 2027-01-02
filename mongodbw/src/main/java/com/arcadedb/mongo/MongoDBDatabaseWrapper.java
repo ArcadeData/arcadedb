@@ -1752,17 +1752,15 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
 
     int n = 0;
     if (database.getSchema().existsType(collectionName) && deletes != null) {
-      // before the lock of the unique indexes is taken and before any record is read
+      // before the locks of the unique indexes are taken and before any record is read
       MongoDBCollectionWrapper.checkAccess(database, collectionName, SecurityDatabaseUser.ACCESS.DELETE_RECORD);
-      MongoDBCollectionWrapper.reconcileKeysIfNeeded(database, collectionName);
-      final Lock indexLock = MongoDBCollectionWrapper.idIndexLock(database, collectionName).readLock();
-      indexLock.lock();
+      final MongoWriteLocks indexLock = MongoWriteLocks.acquire(database, collectionName, false);
       try {
         // one regex budget for the whole command, whatever the number of entries
         final MongoFilter.RegexBudget budget = MongoFilter.RegexBudget.of(database);
         n = MongoWriteConflicts.retry(database, indexLock, false, () -> deleteInOwnTransaction(collectionName, deletes, budget));
       } finally {
-        indexLock.unlock();
+        indexLock.release();
       }
     } else if (deletes != null) {
       // nothing to delete from, but an invalid filter is an error whether or not the collection exists
@@ -1905,18 +1903,16 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
           new MongoFilter(database, (Document) upd.get("q"), budget);
         throw MongoTimeSeriesWrites.updateRefusal(timeSeries);
       }
-      // before the lock of the unique indexes is taken and before any record is read
+      // before the locks of the unique indexes are taken and before any record is read
       MongoDBCollectionWrapper.checkAccess(database, collectionName, SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
-      MongoDBCollectionWrapper.reconcileKeysIfNeeded(database, collectionName);
-      // a schema change cannot happen inside the transaction: an upsert creates the collection with its _id index up front
-      final boolean upserts = prepareUpsertIdIndex(collectionName, updates);
+      // a schema change cannot happen inside the transaction: an upsert creates the collection up front, and has its _id index built
+      // before the locks are held
+      final boolean upserts = prepareUpsert(collectionName, updates);
 
       // the transaction maintains the unique _id index, which must not be dropped and rebuilt under it. A collection that does not
       // exist has none: its name is the client's, so it gets no lock, and its statements are only validated and answer nothing matched
       final boolean locked = upserts || database.getSchema().existsType(collectionName);
-      final Lock indexLock = locked ? MongoDBCollectionWrapper.idIndexLock(database, collectionName).readLock() : null;
-      if (locked)
-        indexLock.lock();
+      final MongoWriteLocks indexLock = locked ? MongoWriteLocks.acquire(database, collectionName, upserts) : null;
       try {
         // FAST PATH: every statement in the command's OWN transaction, so a failure rolls back this one, never one the caller holds
         // (issue #9977)
@@ -1963,7 +1959,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         }
       } finally {
         if (locked)
-          indexLock.unlock();
+          indexLock.release();
       }
     }
 
@@ -2112,11 +2108,12 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
-   * A schema change cannot happen inside the transaction, so an upsert creates the collection and its {@code _id} index up front.
+   * A schema change cannot happen inside the transaction, so an upsert creates the collection up front. Its {@code _id} index is built
+   * when the locks of the command are taken ({@link MongoWriteLocks}).
    *
    * @return whether a statement asks for an upsert, in which case the collection exists now
    */
-  private boolean prepareUpsertIdIndex(final String collectionName, final List<Document> updates) {
+  private boolean prepareUpsert(final String collectionName, final List<Document> updates) {
     for (final Document upd : updates)
       // a statement refused as it is parsed (a replacement with multi) does not upsert: nothing is prepared for it, or the keys
       // of the whole collection would be written for a request that changes nothing
@@ -2124,8 +2121,6 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         database.getSchema().getOrCreateDocumentType(collectionName);
         // an upsert inserts: asked before the _id index is built under the exclusive lock
         MongoDBCollectionWrapper.checkAccess(database, collectionName, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
-        if (!MongoDBCollectionWrapper.idIndexReady(database, collectionName))
-          MongoDBCollectionWrapper.ensureIdIndexLocked(database, collectionName);
         return true;
       }
     return false;
