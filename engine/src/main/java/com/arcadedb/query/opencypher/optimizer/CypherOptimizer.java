@@ -2423,7 +2423,7 @@ public class CypherOptimizer {
         }
       EdgeIndexSeedPlanner.collectInlinePredicates(relProperties, predicates);
       final List<EdgeIndexSeedPlanner.TypeSeek> seeks = EdgeIndexSeedPlanner.planSeeks(database.getSchema(), rel.getTypes(),
-          predicates, rangePredicates);
+          predicates, rangePredicates, statisticsProvider);
       if (seeks == null) {
         // No index answers the predicates: a scan of the types does when the property map or the WHERE clause requires a property of
         // the relationship, or when the statement only aggregates properties of it
@@ -2548,14 +2548,20 @@ public class CypherOptimizer {
     long edgeCount = 0;
     for (final String edgeType : edgeTypes)
       edgeCount += statisticsProvider.getCardinality(edgeType);
-    // With no predicate on the relationship every edge of the types is a row
-    final long kept = filtered || !relationshipConjuncts.isEmpty() ?
+    // Every edge of the types is a row but for the predicates the scan decides: one that reads another variable too (r.k = a.x) is
+    // evaluated above it, after the endpoints are loaded and maybe after more hops (issue #16409)
+    boolean decides = relProperties != null;
+    for (int i = 0; i < relationshipConjuncts.size() && !decides; i++)
+      decides = WhereClause.extractForVariables(relationshipConjuncts.get(i), Set.of(relVar)) != null;
+    final long kept = decides ?
         Math.max(1L, (long) (edgeCount * CostModel.SELECTIVITY_EQUALITY)) :
         Math.max(1L, edgeCount);
     // An undirected hop answers each edge in both orders of its endpoints
     final long rows = kept * (rel.getDirection() == Direction.BOTH ? 2 : 1);
-    // Every edge of the types is read; each one kept is read with its two endpoints, the work of an expansion step
-    final double cost = edgeCount * CostModel.SCAN_COST_PER_ROW + rows * CostModel.EXPAND_COST_PER_ROW;
+    // Every edge of the types is read; each one kept is read with its two endpoints, the work of an expansion step. The read of an edge
+    // is not charged on its own when all of them are kept: the walk reads each of them for its property too, and its estimate leaves
+    // that out. Charged to the scan alone, it gave way to the slower walk from every vertex (issue #16409)
+    final double cost = (decides ? edgeCount * CostModel.SCAN_COST_PER_ROW : 0) + rows * CostModel.EXPAND_COST_PER_ROW;
 
     final LogicalNode target = logicalPlan.getPatternNode(rel.getTargetVariable());
     final String seededVariable = seededVariable(rel, needsEdgeTracking);

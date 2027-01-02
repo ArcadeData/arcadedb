@@ -308,6 +308,36 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
     assertThat(rowsPerKey("K[five,distinct]", 2)).isEqualTo(1);
   }
 
+  /** #16411: a key too large for the sample was taken for a tenth of the type, here a fifth of what each of the two holds. */
+  @Test
+  void anIndexOfFewLargeKeysIsNotTakenForASelectiveOne() {
+    database.command("sql", "CREATE VERTEX TYPE N");
+    database.command("sql", "CREATE PROPERTY N.x INTEGER");
+    database.command("sql", "CREATE EDGE TYPE R");
+    database.command("sql", "CREATE PROPERTY R.k INTEGER");
+    database.command("sql", "CREATE INDEX ON N (x) NOTUNIQUE");
+    database.command("sql", "CREATE INDEX ON R (k) NOTUNIQUE");
+    database.transaction(() -> database.command("opencypher", "CREATE (b:N) WITH b UNWIND range(1, 560) AS i CREATE (a:N {x: 0}) "
+        + "WITH a, b UNWIND range(1, 10) AS j CREATE (a)-[:R {k: j % 2}]->(b)"));
+
+    assertThat(new StatisticsProvider((DatabaseInternal) database).estimateRowsPerKey("R[k]", 1, 5_600)).isBetween(2_500L, 3_100L);
+    // a type that inherits the index has its share of the entries
+    assertThat(new StatisticsProvider((DatabaseInternal) database).estimateRowsPerKey("R[k]", 1, 560)).isBetween(250L, 310L);
+
+    final String match = "MATCH (a:N)-[r:R]->(b:N) WHERE a.x < 0 AND r.k IN [0, 1] RETURN a.x AS v";
+    assertThat(explain(match, Map.of())).contains("NodeIndexRangeScan").doesNotContain("EdgeIndexSeek");
+    assertThat(column(match, Map.of(), "v")).isEmpty();
+    final String every = "MATCH (a:N)-[r:R]->(b:N) WHERE a.x < 1 AND r.k IN [0, 1] RETURN a.x AS v";
+    assertThat(column(every, Map.of(), "v")).hasSize(5_600);
+
+    // a relationship index that does find few is still the start
+    database.command("sql", "CREATE PROPERTY R.id INTEGER");
+    database.command("sql", "CREATE INDEX ON R (id) NOTUNIQUE");
+    database.transaction(() -> database.command("opencypher", "MATCH (a:N)-[r:R]->(b:N) WITH r, id(r) AS i ORDER BY i "
+        + "WITH collect(r) AS rels UNWIND range(0, size(rels) - 1) AS i WITH rels[i] AS r, i SET r.id = i"));
+    assertThat(explain("MATCH (a:N)-[r:R]->(b:N) WHERE a.x < 1 AND r.id IN [0, 1] RETURN a.x AS v", Map.of())).contains("EdgeIndexSeek");
+  }
+
   private long rowsPerKey(final String indexName, final int columns) {
     return new StatisticsProvider((DatabaseInternal) database).estimateRowsPerKey(indexName, columns, 2_000);
   }
