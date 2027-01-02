@@ -76,6 +76,7 @@ import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.ImmutableVertex;
+import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableEdgeSegment;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.StripeDirectory;
@@ -1913,6 +1914,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // INVOKE EVENT CALLBACKS
     final boolean beforeListened = events.hasBeforeCreateListeners()
         || record instanceof Document typed && ((LocalDocumentType) typed.getType()).hasBeforeCreateListeners();
+    final MutableEdge edge = beforeListened && record instanceof MutableEdge e ? e : null;
+    final RID originalIn = edge != null ? edge.getIn() : null;
+    final RID originalOut = edge != null ? edge.getOut() : null;
     final int edgeAppend = suspendEdgeAppendForListeners(beforeListened);
     try {
       if (!events.onBeforeCreate(record))
@@ -1922,6 +1926,16 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           return false;
     } finally {
       resumeEdgeAppendAfterListeners(edgeAppend);
+    }
+
+    // #16041: AN ENDPOINT A LISTENER OR TRIGGER NAMED IS THE ONE THE EDGE IS WIRED TO (the lists follow the record, as for an @out /
+    // @in among the properties, #12247). It is held to what a FROM or TO is held to here, before anything is stored, so a refused
+    // endpoint leaves no record behind
+    if (edge != null) {
+      if (!Objects.equals(originalOut, edge.getOut()))
+        graphEngine.checkNamedEdgeEndpoint(edge, Vertex.DIRECTION.OUT);
+      if (!Objects.equals(originalIn, edge.getIn()))
+        graphEngine.checkNamedEdgeEndpoint(edge, Vertex.DIRECTION.IN);
     }
 
     // #14976: WHAT A BEFORE CREATE LISTENER OR TRIGGER WROTE IS VALIDATED TOO. The validation above stays first, so an invalid record

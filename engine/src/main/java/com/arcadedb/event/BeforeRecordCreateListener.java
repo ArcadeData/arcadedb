@@ -33,6 +33,11 @@ import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
 public interface BeforeRecordCreateListener {
   /**
    * Callback invoked right before a new record (documents, vertices and edges) has been saved.
+   * <p>
+   * What the callback writes into the record is saved with it. On an edge that includes its endpoints: setting {@code @out} or
+   * {@code @in} names another vertex for the edge, which is then linked to the vertices its record is saved with, whatever way
+   * it is created. The vertex named must exist, as the one the creation asked for: otherwise the creation is refused and nothing
+   * is stored.
    *
    * @return true if the record must be saved, otherwise false to prevent the record to be created.
    */

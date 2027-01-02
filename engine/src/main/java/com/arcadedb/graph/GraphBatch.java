@@ -1904,8 +1904,43 @@ public class GraphBatch implements AutoCloseable {
           throw new DatabaseOperationException(
               "The creation of an edge of type '" + edgeType.getName() + "' was refused by a before-create listener");
         edgeRIDs[i] = edge.getIdentity();
+        if (!srcRID.equals(edge.getOut()) || !dstRID.equals(edge.getIn()))
+          followSavedEndpoints(i, edge);
       }
     }
+  }
+
+  /**
+   * Re-points buffered edge {@code i} at the endpoints its record was saved with: a before-create listener or trigger, or an
+   * {@code @out} / {@code @in} among the properties, named another vertex than the one buffered, and the connect passes wire the
+   * edge from the buffer (issue #16041). The named vertex is held to what {@code Vertex.newEdge()} holds it to (it exists and is
+   * a vertex) and to what {@link #newEdgeWithHints} asked of the buffered one: the update grant of the vertex types written,
+   * and that the vertex is in this database. A refusal fails the flush, which takes the saved record back. Whatever the caller
+   * vouched for was about the vertices it named, so the hints are dropped.
+   */
+  private void followSavedEndpoints(final int i, final MutableEdge edge) {
+    final RID out = edge.getOut();
+    final RID in = edge.getIn();
+    if (out.getBucketId() > RID.MAX_LINK_BUCKET || in.getBucketId() > RID.MAX_LINK_BUCKET)
+      throw new IllegalArgumentException("A graph batch cannot create the edge of type '" + edge.getTypeName() + "' from " + out
+          + " to " + in + ", as its record was saved: an endpoint named while the edge is saved must be a vertex of this database");
+
+    final GraphEngine graphEngine = database.getGraphEngine();
+    if (out.getBucketId() != edgeSrcBucketIds[i] || out.getPosition() != edgeSrcPositions[i])
+      graphEngine.checkNamedEdgeEndpoint(edge, Vertex.DIRECTION.OUT);
+    if (in.getBucketId() != edgeDstBucketIds[i] || in.getPosition() != edgeDstPositions[i])
+      graphEngine.checkNamedEdgeEndpoint(edge, Vertex.DIRECTION.IN);
+
+    if (out.getBucketId() != edgeSrcBucketIds[i])
+      database.checkPermissionsOnFile(out.getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+    if (edgeIsBidirectional[i] && in.getBucketId() != edgeDstBucketIds[i])
+      database.checkPermissionsOnFile(in.getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+
+    edgeSrcBucketIds[i] = out.getBucketId();
+    edgeSrcPositions[i] = out.getPosition();
+    edgeDstBucketIds[i] = in.getBucketId();
+    edgeDstPositions[i] = in.getPosition();
+    edgeEndpointHints[i] = 0;
   }
 
   /**
