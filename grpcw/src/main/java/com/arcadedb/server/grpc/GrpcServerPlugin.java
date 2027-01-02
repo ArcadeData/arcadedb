@@ -360,7 +360,10 @@ public class GrpcServerPlugin implements ServerPlugin {
     serverBuilder.intercept(GrpcTransportSecurityInterceptor.forConfiguration(arcadeServer.getConfiguration()));
     // Publish gRPC metrics into the server's shared JVM-wide registry so the same exporters that
     // scrape the rest of the server (Prometheus, OTLP, JMX, Studio) also see gRPC telemetry.
-    serverBuilder.intercept(new GrpcMetricsInterceptor(Metrics.globalRegistry));
+    // It counts the calls from here, inside the authentication; its other part is registered at the end, outside
+    // the interceptors that can refuse a call this one has counted (issue #15953).
+    final GrpcMetricsInterceptor metricsInterceptor = new GrpcMetricsInterceptor(Metrics.globalRegistry);
+    serverBuilder.intercept(metricsInterceptor);
     // Carries back the verdict "your own transaction published a commit under this call", which the retry loop
     // RemoteGrpcDatabase inherits from RemoteDatabase needs in order NOT to replay a block whose earlier half
     // is already durable (issue #8134). Registered unconditionally and on this shared path, so both the
@@ -420,6 +423,12 @@ public class GrpcServerPlugin implements ServerPlugin {
     // outside them: once a request comes back from them, it was judged
     serverBuilder.addStreamTracerFactory(unauthenticatedCallLimit.tracerFactory());
     serverBuilder.intercept(unauthenticatedCallLimit);
+
+    // The outer part of the metrics interceptor (issue #15953). Added after the admission gate, the authentication, the request
+    // size limit and the unauthenticated call limit, so it runs outside them and sees the status each of them refuses a call
+    // with: a call the metrics interceptor counted is then recorded with the status its client received, not left without a
+    // duration. It counts nothing itself, so a call refused before it reaches the metrics interceptor stays uncounted.
+    serverBuilder.intercept(metricsInterceptor.closeObserver());
 
     // Bounds the description of every status to what a client's metadata limit lets through (issue #13440). LAST, so it runs
     // outside every interceptor above and sees the status whichever of them, or the handler, closed the call with
