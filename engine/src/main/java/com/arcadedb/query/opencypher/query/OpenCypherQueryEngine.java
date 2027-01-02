@@ -38,6 +38,7 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ConstraintDropFailedException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.IndexDropFailedException;
@@ -90,6 +91,8 @@ import com.arcadedb.utility.DateUtils;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.LocalProperty;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.schema.Property;
@@ -114,11 +117,12 @@ import com.arcadedb.index.vector.VectorUtils;
 
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
-import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -1216,20 +1220,30 @@ public class OpenCypherQueryEngine implements QueryEngine {
     } catch (final Throwable e) {
       // the schema is not transactional: until the declaration is back, a concurrent write is not validated against it
       try {
-        if (type.existsProperty(propName))
-          type.dropProperty(propName);
-        // Every attribute that can be put back is. One the schema refuses now - a DEFAULT an earlier release accepted and the schema
-        // refuses at DDL time since #12040 (#6134 before it) - is left off: stopping at it would also drop every attribute applied
-        // after it (MANDATORY, READONLY, NOTNULL, the bounds, the pattern, the custom values), and the default was failing every
-        // record create of the type already.
-        type.createProperty(propName, previous, (attribute, refusal) -> LogManager.instance().log(this, Level.WARNING,
-            "The %s of property '%s.%s' was not put back after the refused change of its type, because the schema refuses it: %s",
-            attribute, typeName, propName, refusal.getMessage()), (p, value) -> setDefaultValueOf(existing, p, value));
+        putDeclarationBack(type, existing, previous);
       } catch (final Throwable restoreFailure) {
         e.addSuppressed(restoreFailure);
       }
       throw e;
     }
+  }
+
+  /**
+   * Puts back the declaration a retype replaced. Every attribute that can be put back is. One the schema refuses now - a DEFAULT an
+   * earlier release accepted and the schema refuses at DDL time since #12040 (#6134 before it) - is left off: stopping at it would
+   * also drop every attribute applied after it (MANDATORY, READONLY, NOTNULL, the bounds, the pattern, the custom values), and the
+   * default was failing every record create of the type already.
+   *
+   * @param existing the property as it was before the retype
+   * @param previous its declaration, read before the retype
+   */
+  private static void putDeclarationBack(final DocumentType type, final Property existing, final JSONObject previous) {
+    final String propName = existing.getName();
+    if (type.existsProperty(propName))
+      type.dropProperty(propName);
+    type.createProperty(propName, previous, (attribute, refusal) -> LogManager.instance().log(OpenCypherQueryEngine.class, Level.WARNING,
+        "The %s of property '%s.%s' was not put back after the refused change of its type, because the schema refuses it: %s",
+        attribute, type.getName(), propName, refusal.getMessage()), (p, value) -> setDefaultValueOf(existing, p, value));
   }
 
   /** The default of the previous declaration keeps its creator: who changes the type of the property did not write it. */
@@ -1404,233 +1418,311 @@ public class OpenCypherQueryEngine implements QueryEngine {
             + String.join(", " + typeName + ".", ddl.getPropertyNames()) + ": drop it before requiring IS :: " + ddl.getTypedName());
     }
 
-    // A vector's dimension is the MIN and MAX of its declaration (an item count): bounds already there that say something else
-    // cannot hold it, and are not this statement's to replace. Checked before anything is created (#10862). Refused for what the
-    // schema holds, as a retype the declaration cannot follow is (#14109)
-    if (isTyped && explicitPropertyType.isVector() && schema.existsType(typeName))
-      for (final String propName : propertyNames) {
-        final Property existing = schema.getType(typeName).getPropertyIfExists(propName);
-        if (existing != null && (existing.getMin() != null || existing.getMax() != null) && !hasDimensionBounds(existing,
-            explicitPropertyType.dimension()))
-          throw new ObjectInUseException("Cannot require " + typeName + "." + propName + " IS :: " + ddl.getTypedName()
-              + ": the property already carries MIN " + existing.getMin() + " and MAX " + existing.getMax()
-              + ", and a vector's dimension is enforced through them. Change or remove them with ALTER PROPERTY first");
-      }
-
-    // A stored value the type constraint does not hold refuses it, as in Neo4j. Checked before anything is created, like the
-    // name and the declared type: the undo of a declaration the statement had already made could be refused itself (the schema
-    // keeps a property an index uses declared), which left the refused constraint's type converting every later write (#15506)
+    // Checked before anything is created, like the name and the declared type
     if (isTyped && schema.existsType(typeName))
-      requireStoredValuesConform(schema.getType(typeName), propertyNames, ddl.getTypedName(), explicitPropertyType);
+      requireBoundsLeaveRoomForDimension(schema.getType(typeName), propertyNames, ddl.getTypedName(), explicitPropertyType);
 
     autoCreateDDLType(schema, ddl, typeName);
 
-    // An existence constraint over a node that lacks the property is refused, as Neo4j does (#9112): the node would stay
-    // in the database unable to take any update, and out of any index on the property. Checked first, so a refusal leaves
-    // no property or index behind.
-    final CypherDDLStatement.ConstraintKind kind = ddl.getConstraintKind();
-    if (kind == CypherDDLStatement.ConstraintKind.NOT_NULL || kind == CypherDDLStatement.ConstraintKind.KEY) {
-      final Database database = schema.getEmbedded().getDatabase();
-      final DocumentType constrainedType = schema.getType(typeName);
-      // already MANDATORY (an IF NOT EXISTS that will be a no-op): nothing new to check
-      final String[] toCheck = Arrays.stream(propertyNames).filter(n -> {
-        final Property declared = constrainedType.getPropertyIfExists(n);
-        return declared == null || !declared.isMandatory();
-      }).toArray(String[]::new);
-      ExistingRecordsCheck.requireExistence(database, constrainedType, toCheck, true, false);
+    switch (ddl.getConstraintKind()) {
+    case TYPED -> createTypeConstraint(ddl, schema, typeName, propertyNames, explicitPropertyType, stats);
+    case NOT_NULL -> createExistenceConstraint(ddl, schema, typeName, propertyNames, stats);
+    case UNIQUE, KEY -> createUniquenessConstraint(ddl, schema, typeName, propertyNames, stats);
+    default -> throw new IllegalStateException("Unhandled constraint kind: " + ddl.getConstraintKind());
     }
+  }
 
-    // Track properties whose type stays undeclared so the index can fall back to STRING keys
-    // without coercing future writes (see issue #4222).
-    final Type[] defaultKeyTypes = new Type[propertyNames.length];
-    boolean anyUndeclared = false;
-    // Tracks whether the TYPED branch below actually created/changed a property; if every property
-    // already had the requested type this loop is a no-op and must not count toward the statistics.
-    boolean typedChanged = false;
+  /**
+   * {@code REQUIRE n.p IS :: type}: declares the properties with the type. The stored values are checked, the properties declared and the
+   * constraint recorded in one schema session, see {@link #declareOverStoredRecords}: the record of the constraint is what tells the
+   * transactions still open which Cypher type holds the values they wrote ({@link CypherTypeConstraintCheck}).
+   */
+  private void createTypeConstraint(final CypherDDLStatement ddl, final Schema schema, final String typeName,
+      final String[] propertyNames, final DeclaredType target, final QueryStatistics stats) {
     // The properties this statement declared, and the declarations a type constraint replaced: both are undone when the
     // constraint is dropped (#9706)
     final List<String> declared = new ArrayList<>(propertyNames.length);
     final JSONObject previous = new JSONObject();
     // The properties whose MIN and MAX a vector type constraint set to its dimension, cleared when it is dropped (#10862)
     final List<String> ownedBounds = new ArrayList<>(0);
-    for (int i = 0; i < propertyNames.length; i++) {
-      final String propName = propertyNames[i];
-      final Property existing = schema.getType(typeName).getPropertyIfExists(propName);
-      if (isTyped) {
+    final Runnable record = () -> recordConstraint(ddl, schema, schema.getType(typeName),
+        new CypherConstraintRegistry.Ownership(null, null, List.of(), declared, previous, target.type(), target.ofType(),
+            target.dimension(), ownedBounds, ddl.getTypedName().toString()),
+        !declared.isEmpty() || !previous.isEmpty() || !ownedBounds.isEmpty());
+
+    // Declared already as it asks: nothing to check nor to declare, as in an IF NOT EXISTS re-run, which excludes no other transaction
+    if (!changesDeclaration(schema.getType(typeName), propertyNames, target)) {
+      record.run();
+      return;
+    }
+
+    final Deque<Runnable> undo = new ArrayDeque<>();
+    declareOverStoredRecords(schema, typeName, () -> {
+      final DocumentType type = schema.getType(typeName);
+      requireBoundsLeaveRoomForDimension(type, propertyNames, ddl.getTypedName(), target);
+      // A stored value the type constraint does not hold refuses it, as in Neo4j, before the schema changes (#15506)
+      requireStoredValuesConform(type, propertyNames, ddl.getTypedName(), target);
+    }, () -> {
+      final DocumentType type = schema.getType(typeName);
+      for (final String propName : propertyNames) {
+        final Property existing = type.getPropertyIfExists(propName);
         if (existing == null) {
-          schema.getType(typeName).createProperty(propName, explicitPropertyType.type(), explicitPropertyType.ofType());
+          type.createProperty(propName, target.type(), target.ofType());
+          undo.push(() -> CypherConstraintRegistry.undeclareIfUnused(type, propName));
           declared.add(propName);
-          typedChanged = true;
-        } else if (!explicitPropertyType.isSatisfiedBy(existing)) {
-          final JSONObject replaced = CypherConstraintRegistry.declaration(existing.getType(), existing.getOfType());
-          retypeProperty(schema, typeName, existing, explicitPropertyType);
-          previous.put(propName, replaced);
-          typedChanged = true;
+        } else if (!target.isSatisfiedBy(existing)) {
+          final JSONObject before = existing.toJSON();
+          retypeProperty(schema, typeName, existing, target);
+          undo.push(() -> putDeclarationBack(type, existing, before));
+          previous.put(propName, CypherConstraintRegistry.declaration(existing.getType(), existing.getOfType()));
+        }
+        if (target.isVector()) {
+          // the dimension, enforced on every later write as the item count of the array
+          final Property vector = type.getProperty(propName);
+          if (vector.getMin() == null && vector.getMax() == null) {
+            final String bound = String.valueOf(target.dimension());
+            undo.push(() -> {
+              vector.setMin(null);
+              vector.setMax(null);
+            });
+            vector.setMin(bound);
+            vector.setMax(bound);
+            ownedBounds.add(propName);
+          }
         }
       }
-      if (isTyped && explicitPropertyType.isVector()) {
-        // the dimension, enforced on every later write as the item count of the array
-        final Property vector = schema.getType(typeName).getProperty(propName);
-        if (vector.getMin() == null && vector.getMax() == null) {
-          final String bound = String.valueOf(explicitPropertyType.dimension());
-          vector.setMin(bound);
-          vector.setMax(bound);
-          ownedBounds.add(propName);
-          typedChanged = true;
-        }
-      } else if (!isTyped && existing == null) {
+      record.run();
+    }, undo);
+    stats.incConstraintsAdded();
+  }
+
+  /** {@code REQUIRE n.p IS NOT NULL}: makes the properties MANDATORY, declaring them first when they are not. */
+  private void createExistenceConstraint(final CypherDDLStatement ddl, final Schema schema, final String typeName,
+      final String[] propertyNames, final QueryStatistics stats) {
+    final List<String> declared = new ArrayList<>(propertyNames.length);
+    final List<String> ownedMandatory = new ArrayList<>(propertyNames.length);
+    final Runnable record = () -> recordConstraint(ddl, schema, schema.getType(typeName),
+        new CypherConstraintRegistry.Ownership(null, null, ownedMandatory, declared, new JSONObject(), null, null,
+            CypherTypeName.NO_DIMENSION, List.of(), null), !ownedMandatory.isEmpty());
+
+    if (notMandatory(schema.getType(typeName), propertyNames).length == 0) {
+      record.run();
+      return;
+    }
+
+    final Type[] inferred = new Type[propertyNames.length];
+    final Deque<Runnable> undo = new ArrayDeque<>();
+    declareOverStoredRecords(schema, typeName, () -> {
+      // An existence constraint over a node that lacks the property is refused, as Neo4j does (#9112): the node would stay
+      // in the database unable to take any update, and out of any index on the property
+      final DocumentType type = schema.getType(typeName);
+      ExistingRecordsCheck.requireExistence(schema.getEmbedded().getDatabase(), type, notMandatory(type, propertyNames), true, false);
+      for (int i = 0; i < propertyNames.length; i++)
+        if (type.getPropertyIfExists(propertyNames[i]) == null)
+          inferred[i] = inferPropertyTypeFromExistingData(typeName, propertyNames[i]);
+    }, () -> {
+      final DocumentType type = schema.getType(typeName);
+      for (int i = 0; i < propertyNames.length; i++)
+        declareMandatory(type, propertyNames[i], inferred[i], declared, ownedMandatory, undo);
+      record.run();
+    }, undo);
+    if (!ownedMandatory.isEmpty())
+      stats.incConstraintsAdded();
+  }
+
+  /**
+   * {@code REQUIRE n.p IS UNIQUE} and {@code REQUIRE n.p IS NODE KEY}: a unique index, and for a KEY the properties MANDATORY too.
+   * <p>
+   * The index build cannot run inside the schema session of the existence check, because it waits for the asynchronous writers, which
+   * wait for the session to end. So a KEY checks the stored records twice: before the build, for the refusal to cost no build, and in
+   * the session that makes the properties MANDATORY, for the records committed meanwhile (issue #15560).
+   */
+  private void createUniquenessConstraint(final CypherDDLStatement ddl, final Schema schema, final String typeName,
+      final String[] propertyNames, final QueryStatistics stats) {
+    final boolean isKey = ddl.getConstraintKind() == CypherDDLStatement.ConstraintKind.KEY;
+    final Database database = schema.getEmbedded().getDatabase();
+    if (isKey)
+      ExistingRecordsCheck.requireExistence(database, schema.getType(typeName), notMandatory(schema.getType(typeName), propertyNames),
+          true, false);
+
+    // Track properties whose type stays undeclared so the index can fall back to STRING keys
+    // without coercing future writes (see issue #4222).
+    final Type[] defaultKeyTypes = new Type[propertyNames.length];
+    boolean anyUndeclared = false;
+    for (int i = 0; i < propertyNames.length; i++)
+      if (schema.getType(typeName).getPropertyIfExists(propertyNames[i]) == null) {
         // A uniqueness constraint says nothing about the kind of the values, like a range index (issue #11579): declaring the
         // kind the records hold converted every later write of another kind, so 2.5 on integers was stored as 2 and then
         // refused as a duplicate of the 2 already there. Its index keys an undeclared property as text, as CREATE INDEX does.
-        // An existence constraint (NOT NULL, NODE KEY) needs a declared property to be mandatory, so it keeps the inference.
-        final Type inferred = kind == CypherDDLStatement.ConstraintKind.UNIQUE ? null : inferPropertyTypeFromExistingData(typeName, propName);
-        if (inferred != null && kind == CypherDDLStatement.ConstraintKind.NOT_NULL) {
-          schema.getType(typeName).createProperty(propName, inferred);
-          declared.add(propName);
-        } else {
-          // A NODE KEY declares the property once its index is built, with the type the index keys it as: a duplicate refuses the
-          // build, and a declaration made before it could not be taken back from under an index put back over it (issue #16374)
-          defaultKeyTypes[i] = inferred != null ? inferred : Type.STRING;
-          anyUndeclared = true;
-        }
+        // A NODE KEY needs a declared property to be mandatory, so it keeps the inference. It declares the property once its
+        // index is built, with the type the index keys it as: a duplicate refuses the build, and a declaration made before it
+        // could not be taken back from under an index put back over it (issue #16374)
+        defaultKeyTypes[i] = isKey ? keyTypeOfExistingData(typeName, propertyNames[i]) : Type.STRING;
+        anyUndeclared = true;
       }
-    }
 
-    // What this statement created, recorded under the constraint's name so DROP CONSTRAINT can undo exactly that (#9646)
-    String ownedIndex = null;
+    final boolean existedBefore = uniqueIndexExistsOnProperties(schema, typeName, propertyNames);
+    final TypeIndexBuilder b = schema.buildTypeIndex(typeName, propertyNames);
+    b.withType(Schema.INDEX_TYPE.LSM_TREE);
+    b.withUnique(true);
+    b.withIgnoreIfExists(ddl.isIfNotExists());
+    // A constraint says what the data must satisfy, so a plain index already on the property is upgraded rather than
+    // reported as being in the way (#5675): ArcadeDB has one index per property set, and a unique one indexes the same keys.
+    // Neo4j refuses the constraint with IndexAlreadyExists instead (#14495). The index comes back when the constraint is
+    // dropped (#16374).
+    b.withReplaceIfIncompatible(true);
+    if (anyUndeclared)
+      b.withDefaultKeyTypesForUndeclaredProperties(defaultKeyTypes);
+    final TypeIndex created = createConstraintIndex(b, ddl, schema, typeName);
     // The index the constraint's unique index took the place of, put back when the constraint is dropped (issue #16374)
-    PendingIndexRebuild replacedIndex = null;
+    final PendingIndexRebuild replacedIndex = b.getReplacedIndex();
+    // a unique index of another kind (HASH) was there before, and is replaced as well
+    final boolean indexAdded = !existedBefore || replacedIndex != null;
+    // What this statement created, recorded under the constraint's name so DROP CONSTRAINT can undo exactly that (#9646)
+    final String ownedIndex = indexAdded ? created.getName() : null;
+    final List<String> declared = new ArrayList<>(propertyNames.length);
     final List<String> ownedMandatory = new ArrayList<>(propertyNames.length);
-    boolean changed;
 
-    switch (ddl.getConstraintKind()) {
-    case UNIQUE: {
-      final boolean existedBefore = uniqueIndexExistsOnProperties(schema, typeName, propertyNames);
-      final TypeIndexBuilder b = schema.buildTypeIndex(typeName, propertyNames);
-      b.withType(Schema.INDEX_TYPE.LSM_TREE);
-      b.withUnique(true);
-      b.withIgnoreIfExists(ddl.isIfNotExists());
-      // A constraint says what the data must satisfy, so a plain index already on the property is upgraded rather than
-      // reported as being in the way (#5675): ArcadeDB has one index per property set, and a unique one indexes the same keys.
-      // Neo4j refuses the constraint with IndexAlreadyExists instead (#14495). The index comes back when the constraint is
-      // dropped (#16374).
-      b.withReplaceIfIncompatible(true);
-      if (anyUndeclared)
-        b.withDefaultKeyTypesForUndeclaredProperties(defaultKeyTypes);
-      final TypeIndex created = createConstraintIndex(b, ddl, schema, typeName);
-      replacedIndex = b.getReplacedIndex();
-      // a unique index of another kind (HASH) was there before, and is replaced as well
-      changed = !existedBefore || replacedIndex != null;
-      if (changed) {
-        ownedIndex = created.getName();
-        stats.incConstraintsAdded();
-      }
-      break;
-    }
-
-    case NOT_NULL: {
-      changed = false;
-      for (final String propName : propertyNames) {
-        Property prop = schema.getType(typeName).getPropertyIfExists(propName);
-        if (prop == null) {
-          // NOT NULL implies the property must be tracked, declare it with a generic STRING
-          // since we have no value yet to infer from.
-          prop = schema.getType(typeName).createProperty(propName, Type.STRING);
-          declared.add(propName);
-          changed = true;
-        }
-        if (!prop.isMandatory()) {
-          prop.setMandatory(true);
-          ownedMandatory.add(propName);
-          changed = true;
-        }
-      }
-      if (changed)
-        stats.incConstraintsAdded();
-      break;
-    }
-
-    case KEY: {
-      // NODE KEY = unique index + mandatory properties
-      final boolean existedBefore = uniqueIndexExistsOnProperties(schema, typeName, propertyNames);
-      final TypeIndexBuilder b = schema.buildTypeIndex(typeName, propertyNames);
-      b.withType(Schema.INDEX_TYPE.LSM_TREE);
-      b.withUnique(true);
-      b.withIgnoreIfExists(ddl.isIfNotExists());
-      // Same reasoning as the UNIQUE arm above: NODE KEY is a constraint, so it upgrades a plain index on the same
-      // properties instead of colliding with it.
-      b.withReplaceIfIncompatible(true);
-      if (anyUndeclared)
-        b.withDefaultKeyTypesForUndeclaredProperties(defaultKeyTypes);
-      final TypeIndex created = createConstraintIndex(b, ddl, schema, typeName);
-      replacedIndex = b.getReplacedIndex();
-      final boolean indexAdded = !existedBefore || replacedIndex != null;
-      if (indexAdded)
-        ownedIndex = created.getName();
-      try {
-        for (int i = 0; i < propertyNames.length; i++) {
-          final String propName = propertyNames[i];
-          Property prop = schema.getType(typeName).getPropertyIfExists(propName);
-          if (prop == null) {
-            prop = schema.getType(typeName).createProperty(propName, defaultKeyTypes[i] != null ? defaultKeyTypes[i] : Type.STRING);
-            declared.add(propName);
-          }
-          if (!prop.isMandatory()) {
-            prop.setMandatory(true);
-            ownedMandatory.add(propName);
-          }
-        }
-      } catch (final RuntimeException e) {
-        undoUniqueness(schema, typeName, ownedIndex, replacedIndex, ownedMandatory, declared, e);
-        throw e;
-      }
-      changed = indexAdded || !ownedMandatory.isEmpty();
-      if (indexAdded)
-        stats.incConstraintsAdded();
-      break;
-    }
-
-    case TYPED:
-      // Property type already set above, once the stored values were found to hold it; for IF NOT EXISTS, silently succeed if
-      // the property already has the correct type
-      changed = typedChanged;
-      if (typedChanged)
-        stats.incConstraintsAdded();
-      break;
-
-    default:
-      throw new IllegalStateException("Unhandled constraint kind: " + ddl.getConstraintKind());
-    }
-
-    // An IF NOT EXISTS that found the constraint already in place is a no-op and claims no name, as in Neo4j. A constraint
-    // without a name is recorded under the one it is listed with (#9706), unless it changed nothing - what it requires was
-    // there already and is listed as it was - or a constraint requiring the same is recorded already
-    final DocumentType constrained = schema.getType(typeName);
-    final Type recordedType = isTyped ? explicitPropertyType.type() : null;
-    final String recordedOfType = isTyped ? explicitPropertyType.ofType() : null;
-    String recordAs = constraintName;
-    final int recordedDimension = isTyped ? explicitPropertyType.dimension() : CypherTypeName.NO_DIMENSION;
+    final Runnable record = () -> {
+      final DocumentType type = schema.getType(typeName);
+      recordConstraint(ddl, schema, type, new CypherConstraintRegistry.Ownership(ownedIndex,
+          CypherConstraintRegistry.describeReplacedIndex(type, replacedIndex), ownedMandatory, declared, new JSONObject(), null, null,
+          CypherTypeName.NO_DIMENSION, List.of(), null), indexAdded || !ownedMandatory.isEmpty());
+    };
     try {
-      final JSONObject recordedReplaced = CypherConstraintRegistry.describeReplacedIndex(constrained, replacedIndex);
-      if (recordAs == null && changed) {
-        final String equivalent = CypherConstraintRegistry.findEquivalent(constrained, kind, ddl.getPropertyNames(), recordedType,
-            recordedOfType, recordedDimension);
-        if (equivalent == null)
-          recordAs = CypherConstraintRegistry.freeGeneratedName(schema, typeName, kind, ddl.getPropertyNames());
-        else if (ownedIndex != null)
-          CypherConstraintRegistry.ownIndex(constrained, equivalent, ownedIndex, recordedReplaced);
-      }
-      if (recordAs != null && (changed || !ddl.isIfNotExists()))
-        CypherConstraintRegistry.register(constrained, recordAs, kind, propertyNames,
-            new CypherConstraintRegistry.Ownership(ownedIndex, recordedReplaced, ownedMandatory, declared, previous, recordedType,
-                recordedOfType, recordedDimension, ownedBounds, isTyped ? ddl.getTypedName().toString() : null));
+      if (!isKey || notMandatory(schema.getType(typeName), propertyNames).length == 0)
+        record.run();
+      else
+        declareOverStoredRecords(schema, typeName, () -> {
+          final DocumentType type = schema.getType(typeName);
+          ExistingRecordsCheck.requireExistence(database, type, notMandatory(type, propertyNames), true, false);
+          for (int i = 0; i < propertyNames.length; i++)
+            if (defaultKeyTypes[i] != null && type.getPropertyIfExists(propertyNames[i]) == null
+                && keyTypeOfExistingData(typeName, propertyNames[i]) != defaultKeyTypes[i])
+              throw new ConcurrentModificationException("Cannot create the constraint on " + typeName + "." + propertyNames[i]
+                  + ": values of another type were stored while its index was being built. Please retry");
+        }, () -> {
+          final DocumentType type = schema.getType(typeName);
+          for (int i = 0; i < propertyNames.length; i++)
+            declareMandatory(type, propertyNames[i], defaultKeyTypes[i], declared, ownedMandatory, null);
+          record.run();
+          // what was declared is taken back with the index, below: a property an index is on cannot go before it
+        }, null);
     } catch (final RuntimeException e) {
-      // nothing records that the unique index took the place of another one: neither may stay
-      if (ownedIndex != null)
-        undoUniqueness(schema, typeName, ownedIndex, replacedIndex, ownedMandatory, declared, e);
+      undoUniqueness(schema, typeName, ownedIndex, replacedIndex, ownedMandatory, declared, e);
       throw e;
     }
-    CypherConstraintRegistry.forgetReplacedIndex(constrained, replacedIndex);
+    CypherConstraintRegistry.forgetReplacedIndex(schema.getType(typeName), replacedIndex);
+    if (indexAdded)
+      stats.incConstraintsAdded();
+  }
+
+  /** The type a NODE KEY keys and declares an undeclared property with: the one its stored values settle, or STRING. */
+  private Type keyTypeOfExistingData(final String typeName, final String propertyName) {
+    final Type inferred = inferPropertyTypeFromExistingData(typeName, propertyName);
+    return inferred != null ? inferred : Type.STRING;
+  }
+
+  /** The properties of {@code propertyNames} that are not MANDATORY yet: what an existence constraint has to check and declare. */
+  private static String[] notMandatory(final DocumentType type, final String[] propertyNames) {
+    return Arrays.stream(propertyNames).filter(name -> {
+      final Property declared = type.getPropertyIfExists(name);
+      return declared == null || !declared.isMandatory();
+    }).toArray(String[]::new);
+  }
+
+  /**
+   * Makes a property MANDATORY, which needs it declared: as {@code typeIfUndeclared}, or with a generic STRING when no value says
+   * better. What it did is added to {@code declared} and {@code ownedMandatory}, and its undo to {@code undo} when there is one.
+   */
+  private static void declareMandatory(final DocumentType type, final String propertyName, final Type typeIfUndeclared,
+      final List<String> declared, final List<String> ownedMandatory, final Deque<Runnable> undo) {
+    Property property = type.getPropertyIfExists(propertyName);
+    if (property == null) {
+      property = type.createProperty(propertyName, typeIfUndeclared != null ? typeIfUndeclared : Type.STRING);
+      declared.add(propertyName);
+      if (undo != null)
+        undo.push(() -> CypherConstraintRegistry.undeclareIfUnused(type, propertyName));
+    }
+    if (!property.isMandatory()) {
+      property.setMandatory(true);
+      ownedMandatory.add(propertyName);
+      if (undo != null) {
+        final Property mandatory = property;
+        undo.push(() -> mandatory.setMandatory(false));
+      }
+    }
+  }
+
+  /**
+   * Checks the stored records and declares what the constraint needs in one schema session, as ALTER PROPERTY does (issue #15560): a
+   * record committed between the two was seen by neither. The records of the transactions still open are checked by their commits
+   * (issue #14770). Other work on the database waits for the scan of the type. The samples of a TIMESERIES type are not records, and
+   * their check stays outside the session: it waits for a compaction of the type, which can be waiting for the same lock.
+   * <p>
+   * A refusal of {@code check}, which changes nothing, ends the session with nothing to publish. A failure of {@code declaration} is
+   * rethrown once the session has ended: on an HA leader the property names it added to the dictionary must reach the followers.
+   *
+   * @param undo what takes back each change {@code declaration} made, the last one first, filled by {@code declaration}. Null when the
+   *             caller takes them back itself
+   */
+  private static void declareOverStoredRecords(final Schema schema, final String typeName, final Runnable check,
+      final Runnable declaration, final Deque<Runnable> undo) {
+    final LocalSchema local = schema.getEmbedded();
+    final RuntimeException[] failure = new RuntimeException[1];
+    final Runnable declareOrTakeBack = () -> {
+      try {
+        declaration.run();
+      } catch (final RuntimeException e) {
+        failure[0] = e;
+        if (undo != null)
+          takeBack(local, typeName, undo, e);
+      }
+    };
+
+    if (schema.getType(typeName) instanceof LocalTimeSeriesType) {
+      check.run();
+      declareOrTakeBack.run();
+    } else
+      local.recordCheckedChange(() -> {
+        check.run();
+        declareOrTakeBack.run();
+      });
+
+    if (failure[0] != null)
+      throw failure[0];
+  }
+
+  private static void takeBack(final LocalSchema schema, final String typeName, final Deque<Runnable> undo, final RuntimeException failure) {
+    while (!undo.isEmpty())
+      try {
+        schema.recordTakeBack(undo.pop());
+      } catch (final RuntimeException undoFailure) {
+        failure.addSuppressed(undoFailure);
+        LogManager.instance().log(OpenCypherQueryEngine.class, Level.SEVERE,
+            "Cannot undo the refused constraint on type '%s'", undoFailure, typeName);
+      }
+  }
+
+  /**
+   * Records the constraint. An IF NOT EXISTS that found the constraint already in place is a no-op and claims no name, as in Neo4j. A
+   * constraint without a name is recorded under the one it is listed with (#9706), unless it changed nothing - what it requires was
+   * there already and is listed as it was - or a constraint requiring the same is recorded already.
+   */
+  private static void recordConstraint(final CypherDDLStatement ddl, final Schema schema, final DocumentType constrained,
+      final CypherConstraintRegistry.Ownership owned, final boolean changed) {
+    final CypherDDLStatement.ConstraintKind kind = ddl.getConstraintKind();
+    String recordAs = ddl.getConstraintName();
+    if (recordAs == null && changed) {
+      final String equivalent = CypherConstraintRegistry.findEquivalent(constrained, kind, ddl.getPropertyNames(), owned.declaredType(),
+          owned.declaredOfType(), owned.dimension());
+      if (equivalent == null)
+        recordAs = CypherConstraintRegistry.freeGeneratedName(schema, constrained.getName(), kind, ddl.getPropertyNames());
+      else if (owned.ownedIndex() != null)
+        CypherConstraintRegistry.ownIndex(constrained, equivalent, owned.ownedIndex(), owned.replacedIndex());
+    }
+    if (recordAs != null && (changed || !ddl.isIfNotExists()))
+      CypherConstraintRegistry.register(constrained, recordAs, kind, ddl.getPropertyNames().toArray(new String[0]), owned);
   }
 
   /**
@@ -1722,12 +1814,35 @@ public class OpenCypherQueryEngine implements QueryEngine {
         declaredOfType, dimension);
   }
 
-  /** A stored value as a refusal names it: an array by its component type and length, which is what a vector type checks. */
-  private static String describeStoredValue(final Object value) {
-    final Class<?> component = value.getClass().getComponentType();
-    if (component != null)
-      return component.getSimpleName() + "[" + Array.getLength(value) + "]";
-    return value + " (" + CypherFunctionHelper.cypherTypeName(value) + ")";
+  /**
+   * A vector's dimension is the MIN and MAX of its declaration (an item count): bounds already there that say something else cannot
+   * hold it, and are not the statement's to replace (#10862). Refused for what the schema holds, as a retype the declaration cannot
+   * follow is (#14109).
+   */
+  private static void requireBoundsLeaveRoomForDimension(final DocumentType type, final String[] propertyNames,
+      final CypherTypeName cypherType, final DeclaredType target) {
+    if (!target.isVector())
+      return;
+    for (final String propName : propertyNames) {
+      final Property existing = type.getPropertyIfExists(propName);
+      if (existing != null && (existing.getMin() != null || existing.getMax() != null) && !hasDimensionBounds(existing, target.dimension()))
+        throw new ObjectInUseException("Cannot require " + type.getName() + "." + propName + " IS :: " + cypherType
+            + ": the property already carries MIN " + existing.getMin() + " and MAX " + existing.getMax()
+            + ", and a vector's dimension is enforced through them. Change or remove them with ALTER PROPERTY first");
+    }
+  }
+
+  /**
+   * Whether the type constraint changes a declaration: false when every property is declared as it asks (and, for a vector, already
+   * bounded), as an IF NOT EXISTS re-run is.
+   */
+  private static boolean changesDeclaration(final DocumentType type, final String[] propertyNames, final DeclaredType target) {
+    for (final String propertyName : propertyNames) {
+      final Property existing = type.getPropertyIfExists(propertyName);
+      if (existing == null || !target.isSatisfiedBy(existing) || target.isVector() && existing.getMin() == null && existing.getMax() == null)
+        return true;
+    }
+    return false;
   }
 
   /** Whether the property's MIN and MAX are both the item count {@code dimension}, as a vector type constraint sets them. */
@@ -1752,8 +1867,6 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * constraint answers false for ({@code n.d IS :: DURATION}). So every stored value is read as Cypher will read it once the
    * constraint is in place and asked {@code IS :: type}, in one scan of the type. A FLOAT32 or a decimal is a FLOAT to Cypher, but the
    * DOUBLE the constraint declares would key it unlike a scan compares it, so it is refused as CREATE PROPERTY refuses it (#15826).
-   * Nothing is scanned when the constraint changes nothing: every property already declared as it asks (and, for a vector, already
-   * bounded), as an IF NOT EXISTS re-run is.
    */
   private void requireStoredValuesConform(final DocumentType type, final String[] propertyNames, final CypherTypeName cypherType,
       final DeclaredType target) {
@@ -1762,18 +1875,13 @@ public class OpenCypherQueryEngine implements QueryEngine {
     // the declaration the records of the type resolve now, which the new one shadows or replaces
     final Property[] resolvedNow = new Property[propertyNames.length];
     final boolean[] redeclared = new boolean[propertyNames.length];
-    boolean changes = false;
     for (int i = 0; i < propertyNames.length; i++) {
       final Property existing = type.getPropertyIfExists(propertyNames[i]);
       final boolean satisfied = existing != null && target.isSatisfiedBy(existing);
-      if (!satisfied || (target.isVector() && existing.getMin() == null && existing.getMax() == null))
-        changes = true;
       declaredAfter[i] = satisfied ? existing.getType() : target.type();
       redeclared[i] = !satisfied;
       resolvedNow[i] = type.getPolymorphicPropertyIfExists(propertyNames[i]);
     }
-    if (!changes)
-      return;
 
     final Iterator<Record> records = database.iterateType(type.getName(), true);
     while (records.hasNext()) {
@@ -1801,7 +1909,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
         // of the constraint it violates (#12436, #12809)
         throw new ValidationException(ValidationException.Kind.TYPE,
             "Cannot require " + type.getName() + "." + propertyName + " IS :: " + cypherType + ": record " + document.getIdentity()
-                + " holds " + describeStoredValue(value));
+                + " holds " + CypherTypeConstraintCheck.describe(value));
       }
     }
   }

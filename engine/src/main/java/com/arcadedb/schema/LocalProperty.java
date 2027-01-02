@@ -112,6 +112,11 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     return ((DatabaseInternal) owner.getSchema().getEmbedded().getDatabase()).getTransactionManager().constraintDeclared();
   }
 
+  /** The type that declares this property. */
+  public DocumentType getOwner() {
+    return owner;
+  }
+
   /** The sequence of the declaration of this property, see {@code TransactionManager#constraintDeclared()}. */
   public long getDeclaredAt() {
     return declaredAt;

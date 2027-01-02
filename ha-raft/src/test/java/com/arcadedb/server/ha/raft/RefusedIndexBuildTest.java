@@ -25,6 +25,7 @@ import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.WALFile;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
@@ -197,6 +198,40 @@ class RefusedIndexBuildTest {
         .hasRootCauseInstanceOf(DuplicatedKeyException.class);
 
     assertReplacedIndexRestoredAndPublished(broker, replacedFiles, filesBefore);
+  }
+
+  /**
+   * The check and the declaration of a Cypher constraint are one session (issue #15560). Refused over a stored record, it has nothing to
+   * publish. Refused half way through the declaration, what it declared is taken back and the session still publishes: the names it added
+   * to the dictionary are pages no other node has.
+   */
+  @Test
+  void aRefusedCypherConstraintDoesNotQuarantineTheLeader() {
+    final DocumentType type = db.getSchema().buildVertexType().withName("Work").withTotalBuckets(1).create();
+    final DocumentType subType = db.getSchema().buildVertexType().withName("SubWork").withTotalBuckets(1).create();
+    subType.addSuperType(type);
+    subType.createProperty("other", Type.DATE);
+    subType.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "other");
+    db.getSchema().buildVertexType().withName("Stored").withTotalBuckets(1).create();
+    db.transaction(() -> db.newVertex("Stored").set("id", 86_400).save());
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
+
+    for (final String requirement : List.of("n.id IS :: DURATION", "n.missing IS NOT NULL")) {
+      assertThatThrownBy(() -> replicated.command("opencypher", "CREATE CONSTRAINT FOR (n:Stored) REQUIRE " + requirement))
+          .hasRootCauseInstanceOf(ValidationException.class);
+      assertThat(broker.calls("replicateSchema")).as("nothing was published for " + requirement).isEmpty();
+      assertThat(stateMachine.isDatabaseDiverged(db.getName())).isFalse();
+    }
+
+    assertThatThrownBy(() -> replicated.command("opencypher", "CREATE CONSTRAINT FOR (n:Work) REQUIRE (n.fresh, n.other) IS NOT NULL"))
+        .hasStackTraceContaining("'other'");
+    assertThat(stateMachine.isDatabaseDiverged(db.getName())).isFalse();
+    assertThat(stateMachine.quarantineCause(db.getName())).isNull();
+    assertThat(broker.calls("replicateSchema")).hasSize(1);
+    assertThat((List<?>) broker.calls("replicateSchema").getFirst().get(4)).as("the pages of the dictionary are shipped").isNotEmpty();
+    assertThat(type.getPropertyNames()).isEmpty();
+    assertThat(db.getFileManager().getRecordedChanges()).as("the recording session is released").isNull();
   }
 
   @SuppressWarnings("unchecked")
