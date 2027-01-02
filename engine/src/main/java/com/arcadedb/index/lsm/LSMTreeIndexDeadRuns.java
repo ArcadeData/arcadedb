@@ -23,12 +23,11 @@ import com.arcadedb.database.RID;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.MutablePage;
 
-import java.nio.ByteBuffer;
 import java.time.temporal.Temporal;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Date;
-import java.util.List;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -48,56 +47,84 @@ import java.util.concurrent.atomic.LongAdder;
 final class LSMTreeIndexDeadRuns {
   /** Fewer deleted keys than this are passed again: finding out that a run still holds costs two searches in each page. */
   static final         int MIN_DEAD_KEYS = 16;
-  private static final int MAX_RUNS      = 4_096;
+  static final         int MAX_RUNS      = 4_096;
 
   private final LSMTreeIndexMutable index;
-  private final Map<Bound, Run>     runs = new ConcurrentHashMap<>();
+  private final Map<Start, Run>     runs = new ConcurrentHashMap<>();
   // for tests only
   private final LongAdder           keysPassed = new LongAdder();
 
-  private record Bound(boolean ascending, boolean inclusive, List<Object> keys) {
-  }
-
   /**
-   * Where a scan starts, with its own copy of the bound: the caller can change the values it gave while the scan is still on its way
-   * to the first live key.
-   *
-   * @param from the copy of the bound's keys, null for a scan without one
+   * Where a scan starts. Every range scan makes one, so it takes over the keys it is given and copies only a value that can be changed
+   * in place.
    */
-  record Start(Bound bound, Object[] from) {
-    /** Null when the keys cannot be kept, see {@link #copyOf}: such a scan neither uses a run nor leaves one. */
+  static final class Start {
+    private final boolean  ascending;
+    private final boolean  inclusive;
+    /** Null for a scan without a bound. */
+    private final Object[] from;
+
+    private Start(final boolean ascending, final boolean inclusive, final Object[] from) {
+      this.ascending = ascending;
+      this.inclusive = inclusive;
+      this.from = from;
+    }
+
+    /**
+     * Null when the keys cannot be kept, see {@link #ownKeys}: such a scan neither uses a run nor leaves one.
+     *
+     * @param keys the converted bound: the array is the cursor's own, its values can still be the caller's
+     */
     static Start of(final boolean ascending, final boolean inclusive, final Object[] keys) {
       if (keys == null)
-        return new Start(new Bound(ascending, inclusive, List.of()), null);
-      final Object[] copy = copyOf(keys);
-      if (copy == null)
-        return null;
-      // an array is equal only to itself: a binary key is compared by its bytes
-      final Object[] compared = copy.clone();
-      for (int i = 0; i < compared.length; i++)
-        if (compared[i] instanceof byte[] bytes)
-          compared[i] = ByteBuffer.wrap(bytes);
-      return new Start(new Bound(ascending, inclusive, Arrays.asList(compared)), copy);
+        return new Start(ascending, inclusive, null);
+      final Object[] own = ownKeys(keys);
+      return own == null ? null : new Start(ascending, inclusive, own);
+    }
+
+    @Override
+    public boolean equals(final Object o) {
+      // deepEquals: a binary key is compared by its bytes
+      return o instanceof Start other && ascending == other.ascending && inclusive == other.inclusive && Arrays.deepEquals(from, other.from);
+    }
+
+    @Override
+    public int hashCode() {
+      return (Arrays.deepHashCode(from) * 31 + Boolean.hashCode(ascending)) * 31 + Boolean.hashCode(inclusive);
     }
   }
 
   /**
-   * The keys with their own copy of every value that can be changed in place: none is shared with a cursor or its caller. Null for
-   * a value of another kind, a list for one, which is then not remembered.
+   * The keys with their own copy of every value that can be changed in place, the same array when there is none. Null for a value of
+   * another kind, a list for one, which is then not remembered.
    */
-  private static Object[] copyOf(final Object[] keys) {
-    final Object[] copy = keys.clone();
-    for (int i = 0; i < copy.length; i++)
-      if (copy[i] instanceof byte[] bytes)
-        copy[i] = bytes.clone();
-      else if (copy[i] instanceof Date date)
-        copy[i] = date.clone();
-      else if (copy[i] instanceof Calendar calendar)
-        copy[i] = calendar.clone();
-      else if (!(copy[i] == null || copy[i] instanceof String || copy[i] instanceof Number || copy[i] instanceof Boolean
-          || copy[i] instanceof Temporal || copy[i] instanceof RID || copy[i] instanceof UUID))
+  private static Object[] ownKeys(final Object[] keys) {
+    Object[] own = keys;
+    for (int i = 0; i < keys.length; i++) {
+      final Object key = keys[i];
+      final Object copy;
+      if (key == null || key instanceof String || key instanceof Number || key instanceof Boolean || key instanceof Temporal
+          || key instanceof RID || key instanceof UUID)
+        continue;
+      else if (key instanceof byte[] bytes)
+        copy = bytes.clone();
+      else if (key instanceof Date date)
+        copy = date.clone();
+      else if (key instanceof Calendar calendar)
+        copy = calendar.clone();
+      else
         return null;
-    return copy;
+      if (own == keys)
+        own = keys.clone();
+      own[i] = copy;
+    }
+    return own;
+  }
+
+  /** A copy of the keys that shares neither the array nor a value that can be changed with a cursor or its caller, see {@link #ownKeys}. */
+  private static Object[] copyOf(final Object[] keys) {
+    final Object[] own = ownKeys(keys);
+    return own == keys ? keys.clone() : own;
   }
 
   /**
@@ -111,20 +138,23 @@ final class LSMTreeIndexDeadRuns {
     this.index = index;
   }
 
-  /** The key a scan of {@code pages} can start at in place of {@code from}, itself included, or null when it has to start at the bound. */
+  /**
+   * The key a scan of {@code pages} can start at, itself included, or null when it has to start at its bound. It is the array that is
+   * kept here: only to be read, and never to be handed to the caller of the cursor.
+   */
   Object[] find(final BasePage[] pages, final Start start) {
     if (runs.isEmpty())
       return null;
-    final Run run = runs.get(start.bound);
+    final Run run = runs.get(start);
     if (run == null || pages.length < run.entries.length)
       return null;
-    final int[] entries = countEntries(pages, start.bound.ascending, start.from, run.reached);
+    final int[] entries = countEntries(pages, start.ascending, start.from, run.reached);
     if (entries == null)
       return null;
     for (int i = 0; i < entries.length; i++)
       if (entries[i] != (i < run.entries.length ? run.entries[i] : 0))
         return null;
-    return copyOf(run.reached);
+    return run.reached;
   }
 
   /** Every key from the bound up to {@code reached} is dead in {@code pages}, the compacted series included. */
@@ -132,12 +162,29 @@ final class LSMTreeIndexDeadRuns {
     final Object[] kept = copyOf(reached);
     if (kept == null)
       return;
-    final int[] entries = countEntries(pages, start.bound.ascending, start.from, reached);
+    final int[] entries = countEntries(pages, start.ascending, start.from, reached);
     if (entries == null)
       return;
-    if (runs.size() >= MAX_RUNS)
-      runs.clear();
-    runs.put(start.bound, new Run(kept, entries));
+    if (runs.size() >= MAX_RUNS && !runs.containsKey(start))
+      dropHalf();
+    runs.put(start, new Run(kept, entries));
+  }
+
+  /**
+   * Every second run, whichever they are: with more bounds than there is room for, each scan would find nothing if all were dropped. A
+   * dropped one costs the next scan from its bound the deleted keys it passes again.
+   */
+  private void dropHalf() {
+    boolean drop = true;
+    for (final Iterator<Start> it = runs.keySet().iterator(); it.hasNext(); drop = !drop) {
+      it.next();
+      if (drop)
+        it.remove();
+    }
+  }
+
+  int getRunsForTesting() {
+    return runs.size();
   }
 
   void addKeysPassed(final int deadKeys) {

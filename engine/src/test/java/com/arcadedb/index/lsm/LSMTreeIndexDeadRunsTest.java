@@ -21,6 +21,8 @@ package com.arcadedb.index.lsm;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
@@ -35,8 +37,14 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.ByteBuffer;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Collections;
+import java.util.Date;
 import java.util.List;
 import java.util.Random;
 import java.util.TreeSet;
@@ -310,9 +318,14 @@ class LSMTreeIndexDeadRunsTest extends TestHelper {
 
   private List<Integer> ids(final boolean ascending, final Object[] from, final Object[] to) {
     final List<Integer> ids = new ArrayList<>();
-    for (final IndexCursor cursor = index().range(ascending, from, false, to, true); cursor.hasNext(); ) {
-      cursor.next();
-      ids.add((Integer) cursor.getKeys()[1]);
+    final IndexCursor cursor = index().range(ascending, from, false, to, true);
+    try {
+      while (cursor.hasNext()) {
+        cursor.next();
+        ids.add((Integer) cursor.getKeys()[1]);
+      }
+    } finally {
+      cursor.close();
     }
     return ids;
   }
@@ -455,6 +468,74 @@ class LSMTreeIndexDeadRunsTest extends TestHelper {
       for (int i = 0; i < removed.length; i++)
         index().put(new Object[] { 1, from + i }, new RID[] { removed[i] });
     });
+  }
+
+  /** More bounds than there is room for: some runs make place, not all of them, and an old bound that is found anew drops none. */
+  @Test
+  void moreBoundsThanThereIsRoomForDoNotDropEveryRun() {
+    createQueue(true, 64 * 1024);
+    final int bounds = LSMTreeIndexDeadRuns.MAX_RUNS;
+    database.transaction(() -> add(1, bounds, bounds + 300));
+    database.transaction(() -> database.command("sql", "DELETE FROM Queue WHERE id < ?", bounds + 100));
+    final LSMTreeIndexDeadRuns runs = index().getMutableIndex().getDeadRuns();
+
+    for (int from = 0; from < bounds; from++)
+      assertThat(firstFrom(from)).isEqualTo(bounds + 100);
+    assertThat(runs.getRunsForTesting()).isEqualTo(bounds);
+
+    database.transaction(() -> database.command("sql", "DELETE FROM Queue WHERE id < ?", bounds + 150));
+    assertThat(firstFrom(0)).isEqualTo(bounds + 150);
+    assertThat(runs.getRunsForTesting()).isEqualTo(bounds);
+
+    assertThat(firstFrom(bounds)).isEqualTo(bounds + 150);
+    assertThat(runs.getRunsForTesting()).isBetween(bounds / 2, bounds / 2 + 1);
+    for (int from = 0; from <= bounds; from += 97)
+      assertThat(firstFrom(from)).isEqualTo(bounds + 150);
+  }
+
+  private int firstFrom(final int from) {
+    final IndexCursor cursor = index().range(true, new Object[] { 1, from }, true, new Object[] { 1 }, true);
+    try {
+      cursor.next();
+      return (Integer) cursor.getKeys()[1];
+    } finally {
+      cursor.close();
+    }
+  }
+
+  /** The remembered key is a date read from a page, in the class the database hands dates out in. */
+  @ParameterizedTest
+  @ValueSource(classes = { Date.class, Calendar.class, LocalDateTime.class, ZonedDateTime.class, Instant.class })
+  void aDateKeyIsReachedAgainInEveryDateImplementation(final Class<?> implementation) {
+    database.command("sql", "CREATE DOCUMENT TYPE Due BUCKETS 1");
+    database.command("sql", "CREATE PROPERTY Due.day DATE");
+    database.command("sql", "CREATE PROPERTY Due.at DATETIME");
+    database.command("sql", "CREATE INDEX ON Due (at) UNIQUE");
+    database.command("sql", "CREATE INDEX ON Due (day) NOTUNIQUE");
+    final LocalDateTime start = LocalDateTime.of(1969, 12, 1, 3, 4, 5);
+    database.transaction(() -> {
+      for (int i = 0; i < 200; i++)
+        database.newDocument("Due").set("at", start.plusDays(i)).set("day", start.toLocalDate().plusDays(i)).set("i", i).save();
+    });
+    final LocalDatabase local = (LocalDatabase) ((DatabaseInternal) database).getEmbedded();
+    local.getSerializer().setDateTimeImplementation(implementation);
+    local.getSerializer().setDateImplementation(implementation == Date.class || implementation == Calendar.class ? implementation : LocalDate.class);
+    database.transaction(() -> database.command("sql", "DELETE FROM Due WHERE i < 50 OR i >= 150"));
+
+    for (final String property : List.of("at", "day")) {
+      final LSMTreeIndex index = (LSMTreeIndex) ((TypeIndex) database.getSchema().getIndexByName("Due[" + property + "]")).getIndexesOnBuckets()[0];
+      final LSMTreeIndexDeadRuns runs = index.getMutableIndex().getDeadRuns();
+      for (final boolean ascending : new boolean[] { true, false }) {
+        long before = 0;
+        for (int i = 0; i < 2; i++) {
+          before = runs.getKeysPassedForTesting();
+          final IndexCursor cursor = index.range(ascending, null, true, null, true);
+          assertThat(cursor.next().asDocument().getInteger("i")).isEqualTo(ascending ? 50 : 149);
+          cursor.close();
+        }
+        assertThat(runs.getKeysPassedForTesting()).as("%s, ascending %s", property, ascending).isEqualTo(before);
+      }
+    }
   }
 
   @Test
