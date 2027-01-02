@@ -218,7 +218,7 @@ public class CypherExecutionPlanner {
           if (node.getVariable() != null && node.getLabels() != null && node.getLabels().size() == 1 && !node.hasDynamicLabels())
             labels.putIfAbsent(node.getVariable(), node.getFirstLabel());
       }
-    if (patterns.size() < 2 || labels.isEmpty() || patterns.stream().allMatch(PathPattern::isSingleNode))
+    if (patterns.size() < 2 || labels.isEmpty() || patterns.stream().skip(1).allMatch(PathPattern::isSingleNode))
       return false;
 
     // By the variable of a node an index can find, the names each value it is found by reads: none for a value of the statement
