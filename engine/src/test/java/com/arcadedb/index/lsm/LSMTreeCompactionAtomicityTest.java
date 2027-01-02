@@ -49,6 +49,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.logging.Level;
 import org.junit.jupiter.api.BeforeEach;
@@ -1113,17 +1114,22 @@ class LSMTreeCompactionAtomicityTest {
       final DatabaseInternal db = (DatabaseInternal) database;
       final File file = compactedFile();
       final int publishedPages = Math.max(1, bucketIndex().getMutableIndex().getSubIndex().getPublishedTotalPages());
+      final AtomicBoolean killed = new AtomicBoolean();
       LSMTreeIndexCompactor.setCompactionTestHook(compacted -> {
         db.kill();
+        killed.set(true);
         throw new IOException("killed");
       });
       try {
         new LSMTreeIndexCompactor().compact(bucketIndex());
       } catch (final Exception e) {
         // what the killed instance does from here on reaches no file
+        if (!killed.get())
+          throw e;
       } finally {
         LSMTreeIndexCompactor.setCompactionTestHook(null);
       }
+      assertThat(killed).as("the round reached the kill").isTrue();
       database.close();
 
       if (halfWay)

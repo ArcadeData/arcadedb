@@ -143,7 +143,7 @@ class CompactionAfterAKilledRoundTest {
     assertThat(shipped.get()).as("the compaction was shipped").isNotNull();
 
     final ArcadeStateMachine follower = stateMachineOver(followerDb);
-    follower.applyTransaction(entry(follower, shipped.get(), 1));
+    follower.applyTransaction(entry(follower, shipped.get(), 1)).join();
     assertThat(follower.isDatabaseDiverged(DB)).isFalse();
 
     assertHoldsEveryKey(leaderDb, "leader");
