@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.planner;
 
+import com.arcadedb.query.opencypher.LoadCSVRowContext;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
@@ -31,6 +32,7 @@ import com.arcadedb.query.opencypher.ast.MergeClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.OrderByClause;
 import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
@@ -61,7 +63,8 @@ import java.util.Set;
  * @param lastClause  the position of its last MATCH clause there
  * @param matches     its MATCH clauses, in order
  * @param boundNodes  the node variables of its patterns the input row binds
- * @param boundNames  every name the input row holds, for an OPTIONAL MATCH the number of the row too. Exact when
+ * @param boundNames  every name the input row holds, for an OPTIONAL MATCH the number of the row too, and for a segment that reads them
+ *                    the line and the file of the LOAD CSV, but those the segment binds anew. Exact when
  *                    {@code knowsItsInput}: {@link CypherExecutionPlanner#segmentRoute} keeps any other segment on the steps
  * @param readLater   the names the row holds after the segment that a later clause may read. When a later clause reads what
  *                    cannot be listed (a {@code RETURN *}, a {@code WITH DISTINCT *}, a write), every name
@@ -87,14 +90,15 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
    * The position of the last clause of the run of MATCH clauses that starts at {@code first}. A named path is assembled when every hop
    * of its run is done, so a run ends before the next clause when that one would only multiply rows a path has yet to decide, or finds
    * its nodes by one (see {@link #hasToWaitForAPath}). It ends too before a clause that names one of its relationships again, or with a
-   * pattern nothing joins to it (see {@link #startsFromItsRows}).
+   * pattern nothing joins to it (see {@link #startsFromItsRows}), or that binds a name a filter of the run reads as one of its own (see
+   * {@link #bindsANameReadBefore}).
    */
   public static int lastClauseOf(final List<ClauseEntry> clauses, final int first) {
     int last = first;
     if (!isOptionalMatch(clauses.get(first))) {
       final Set<String> paths = new HashSet<>();
       while (isPlainMatchAt(clauses, last + 1) && !hasToWaitForAPath(clauses, first, last, paths)
-          && !startsFromItsRows(clauses, first, last))
+          && !startsFromItsRows(clauses, first, last) && !bindsANameReadBefore(clauses, first, last))
         last++;
     }
     return last;
@@ -113,9 +117,35 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
   }
 
   /**
+   * Whether the clause after {@code last} binds a name that the run {@code first} to {@code last} does not bind, and that a filter of the
+   * run reads (#14180): it is a name of its own there, declared by the body of an EXISTS or by a pattern comprehension, and a filter of
+   * one run is tested where every name it reads is bound. Yes when the names a filter reads cannot all be listed.
+   */
+  private static boolean bindsANameReadBefore(final List<ClauseEntry> clauses, final int first, final int last) {
+    final Set<String> added = variablesOf(List.of(clauses.get(last + 1).<MatchClause>getTypedClause()));
+    for (int i = first; i <= last; i++)
+      added.removeAll(variablesOf(List.of(clauses.get(i).<MatchClause>getTypedClause())));
+    if (added.isEmpty())
+      return false;
+    for (int i = first; i <= last; i++) {
+      final MatchClause match = clauses.get(i).getTypedClause();
+      final WhereClause where = match.getWhereClause();
+      if (where != null && where.getConditionExpression() != null
+          && CypherReferencedVariables.freeOf(where.getConditionExpression()).referencesAny(added))
+        return true;
+      if (match.hasPathPatterns())
+        for (final PathPattern path : match.getPathPatterns())
+          if (CypherReferencedVariables.of(path).referencesAny(added))
+            return true;
+    }
+    return false;
+  }
+
+  /**
    * Whether the clause after {@code last} is planned from the rows of the run {@code first} to {@code last} (#15593): it names a
-   * relationship of the run, which the rows hold then, or it has a pattern of several nodes that no node joins to the run, which is
-   * joined onto the rows. A later clause may join the two: they are one pattern then, and one run.
+   * relationship of the run, which the rows hold then, one of the two binds a name of the other anew, or it has a pattern of several
+   * nodes that no node joins to the run, which is joined onto the rows. A later clause may join the two: they are one pattern then,
+   * and one run.
    */
   private static boolean startsFromItsRows(final List<ClauseEntry> clauses, final int first, final int last) {
     final Set<String> relationships = new HashSet<>();
@@ -125,6 +155,12 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
       return true;
 
     final MatchClause next = clauses.get(last + 1).getTypedClause();
+    final List<MatchClause> run = new ArrayList<>(last - first + 1);
+    for (int i = first; i <= last; i++)
+      run.add(clauses.get(i).getTypedClause());
+    if (!Collections.disjoint(namesBoundAnewBy(List.of(next)), variablesOf(run))
+        || !Collections.disjoint(namesBoundAnewBy(run), variablesOf(List.of(next))))
+      return true;
     if (!next.hasPathPatterns() || next.getPathPatterns().stream().allMatch(PathPattern::isSingleNode))
       return false;
     final Set<String> joined = new HashSet<>();
@@ -160,6 +196,32 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
         for (final RelationshipPattern relationship : path.getRelationships())
           if (relationship.getVariable() != null && !relationship.isVariableLength())
             names.add(relationship.getVariable());
+    return names;
+  }
+
+  /**
+   * The names that {@code matches} bind whatever the rows before them hold under these names: the variables inside a quantified group,
+   * and the relationships of a shortest path (#15593).
+   */
+  private static Set<String> namesBoundAnewBy(final List<MatchClause> matches) {
+    final Set<String> names = namesOfTheGroupsOf(matches);
+    for (final MatchClause match : matches)
+      if (match.hasPathPatterns())
+        for (final PathPattern path : match.getPathPatterns())
+          for (final RelationshipPattern relationship : path.getRelationships())
+            if (path instanceof ShortestPathPattern)
+              names.addAll(relationship.getBoundNames());
+    return names;
+  }
+
+  private static Set<String> namesOfTheGroupsOf(final List<MatchClause> matches) {
+    final Set<String> names = new HashSet<>();
+    for (final MatchClause match : matches)
+      if (match.hasPathPatterns())
+        for (final PathPattern path : match.getPathPatterns())
+          for (final RelationshipPattern relationship : path.getRelationships())
+            if (relationship instanceof QuantifiedPathPattern)
+              names.addAll(relationship.getBoundNames());
     return names;
   }
 
@@ -200,16 +262,14 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
     final List<MatchClause> run = new ArrayList<>(index - first + 2);
     for (int i = first; i <= index + 1; i++)
       run.add(clauses.get(i).getTypedClause());
-    return joinsOnAPath(run, Set.of());
+    return joinsOnAPath(run);
   }
 
   /**
    * Whether a filter of {@code matches} reads a named path the plan assembles together with a pattern no node joins to it (#15593): a
    * conjunct of a WHERE, or the property map of a node.
-   *
-   * @param boundNames the names the rows the patterns start from bind already: the patterns that hold one are joined by the row
    */
-  static boolean joinsOnAPath(final List<MatchClause> matches, final Set<String> boundNames) {
+  static boolean joinsOnAPath(final List<MatchClause> matches) {
     final List<PathPattern> patterns = new ArrayList<>();
     boolean anyPath = false;
     for (final MatchClause match : matches)
@@ -223,7 +283,6 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
 
     // The nodes of the patterns joined to each other, one set for each group of them
     final List<Set<String>> groups = new ArrayList<>();
-    groups.add(new HashSet<>(boundNames));
     for (final PathPattern pattern : patterns) {
       final Set<String> joined = CypherExecutionPlanner.pathVariables(pattern);
       for (int i = groups.size() - 1; i >= 0; i--)
@@ -340,6 +399,12 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
                 boundNodes.add(node.getVariable());
 
       final Set<String> boundNames = new LinkedHashSet<>(scope);
+      boundNames.removeAll(namesOfTheGroupsOf(matches));
+      if ((seeded || first > 0) && readsTheLineOfACsv(clauses, first, last)) {
+        // A function of the row that names no variable of it: under these names a filter waits for the row
+        boundNames.add(LoadCSVRowContext.LINE_NUMBER);
+        boundNames.add(LoadCSVRowContext.FILE);
+      }
       scope.addAll(variablesOf(matches));
       final Set<String> readLater = readLater(reads, last + 1, scope);
       if (matches.getFirst().isOptional() && (seeded || first > 0)) {
@@ -351,6 +416,13 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
           Collections.unmodifiableSet(boundNames), Collections.unmodifiableSet(readLater), knowsScope, seeded));
     }
     return segments;
+  }
+
+  private static boolean readsTheLineOfACsv(final List<ClauseEntry> clauses, final int first, final int last) {
+    for (int i = first; i <= last; i++)
+      if (LoadCSVRowContext.isReadBy(clauses.get(i)))
+        return true;
+    return false;
   }
 
   /** The names of {@code held} that a clause from {@code from} on may read: all of them when one of the clauses cannot tell. */

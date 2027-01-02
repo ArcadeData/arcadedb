@@ -51,7 +51,7 @@ class LegacyRouteTest extends TestHelper {
   static Stream<Arguments> routes() {
     return Stream.of(//
         Arguments.of("CREATE (:A)", LegacyRoute.NO_MATCH),//
-        Arguments.of("MATCH (a:A)-[:R]->(b:B) MATCH (c:A)-[:R]->(d:B) RETURN a, d", LegacyRoute.DISCONNECTED_MULTI_HOP),//
+        Arguments.of("MATCH (a:A)-[:R]->(b:B) MATCH (c:A)-[:R]->(d:B) RETURN a, d", null),//
         Arguments.of("MATCH (a:A)-[r:R]->(b:B), (c:A)-[r:R]->(d:B) RETURN a", null),//
         Arguments.of("MATCH (a:A)-[r:R]->(b:B) MATCH (b)<-[r:R]-(a) RETURN a", null),//
         Arguments.of("MATCH (a:A) OPTIONAL MATCH (a)-->(b) RETURN b", LegacyRoute.MATCH_AFTER_NON_MATCH),//
@@ -59,26 +59,23 @@ class LegacyRouteTest extends TestHelper {
         Arguments.of("MATCH p = (a:A)-[:R]->(b) RETURN p", null),//
         Arguments.of("MATCH (a:A)-[r:KNOWS {since: 1}]->(b) RETURN b", null),//
         Arguments.of("MATCH (a:A)-[r:KNOWS WHERE r.since = b.x AND a.x > 1]->(b) RETURN b", null),//
-        Arguments.of("MATCH (a:A)-[r:KNOWS]->(b)-[s:KNOWS WHERE s.since > r.since]->(c) RETURN c",
-            LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
-        // a hop of variable length may be walked from either end: its filter reads its own relationships alone
+        Arguments.of("MATCH (a:A)-[r:KNOWS]->(b)-[s:KNOWS WHERE s.since > r.since]->(c) RETURN c", null),//
+        // the filter of a hop of variable length
         Arguments.of("MATCH (a:A)-[r:KNOWS*1..2 WHERE r.since > 1]->(b) RETURN b", null),//
-        Arguments.of("MATCH (a:A)-[r:KNOWS*1..2 WHERE r.since > a.x]->(b) RETURN b", LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
-        Arguments.of("MATCH p = (a:A), (a)-[r:KNOWS*1..2 WHERE r.since > length(p)]->(b) RETURN b",
-            LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
-        // a quantified group is planned, unless one of its names names something else too
+        Arguments.of("MATCH (a:A)-[r:KNOWS*1..2 WHERE r.since > a.x]->(b) RETURN b", null),//
+        Arguments.of("MATCH p = (a:A), (a)-[r:KNOWS*1..2 WHERE r.since > length(p)]->(b) RETURN b", null),//
+        // quantified groups, two that bind one name too
         Arguments.of("MATCH (a:A)((m)-[r:R]->(n))+(b)((u)-[s:R]->(v))+(c) RETURN c", null),//
-        Arguments.of("MATCH (a:A)((m)-[r:R]->(n))+(b)((u)-[r:R]->(v))+(c) RETURN c", LegacyRoute.GROUP_NAME_BOUND_TWICE),//
-        Arguments.of("MATCH (a:A)((m)-[r:R]->(n))+(b) MATCH (b)((u)-[s:R]->(n))+(c) RETURN c", LegacyRoute.GROUP_NAME_BOUND_TWICE),//
-        // a path joined to a pattern that shares no node with it: the steps look the nodes of that one up by it
-        Arguments.of("MATCH p = (a:A)-[:R]->(b), (d:B {x: length(p)}) RETURN d", LegacyRoute.FILTER_JOINS_ON_A_PATH),//
-        Arguments.of("MATCH (d:B), p = (a:A)-[:R]->(b) WHERE a.x = 1 AND d.x > length(p) RETURN d", LegacyRoute.FILTER_JOINS_ON_A_PATH),//
-        Arguments.of("MATCH p = (a:A), q = (d:B) WHERE length(p) = length(q) RETURN d", LegacyRoute.FILTER_JOINS_ON_A_PATH),//
+        Arguments.of("MATCH (a:A)((m)-[r:R]->(n))+(b)((u)-[r:R]->(v))+(c) RETURN c", null),//
+        Arguments.of("MATCH (a:A)((m)-[r:R]->(n))+(b) MATCH (b)((u)-[s:R]->(n))+(c) RETURN c", null),//
+        // a path joined to a pattern that shares no node with it
+        Arguments.of("MATCH p = (a:A)-[:R]->(b), (d:B {x: length(p)}) RETURN d", null),//
+        Arguments.of("MATCH (d:B), p = (a:A)-[:R]->(b) WHERE a.x = 1 AND d.x > length(p) RETURN d", null),//
+        Arguments.of("MATCH p = (a:A), q = (d:B) WHERE length(p) = length(q) RETURN d", null),//
         Arguments.of("MATCH p = (a:A)-[:R]->(b), (d:B) WHERE length(p) = 1 AND d.x = 3 RETURN d", null),//
         Arguments.of("MATCH p = (a:A)-[:R]->(b), (b)-[:KNOWS]->(d) WHERE d.x = length(p) RETURN d", null),//
         Arguments.of("MATCH (a:A) MATCH (b:B)-[r:KNOWS {since: a.x}]->(a) RETURN b", null),//
-        Arguments.of("MATCH (a:A)-[:R]->(c) MATCH (b:B)-[r:KNOWS {since: a.x}]->(c) RETURN b",
-            LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
+        Arguments.of("MATCH (a:A)-[:R]->(c) MATCH (b:B)-[r:KNOWS {since: a.x}]->(c) RETURN b", null),//
         Arguments.of("MATCH (a:A)-[:R]->(b:$('B')) RETURN b", null),//
         Arguments.of("MATCH (a:A:B) RETURN a", null),//
         Arguments.of("MATCH (:A {x: 1}) RETURN 1", null),//
@@ -87,7 +84,7 @@ class LegacyRouteTest extends TestHelper {
         Arguments.of("MATCH (a:A) CALL db.labels() YIELD label RETURN a, label", LegacyRoute.CALL_OR_FOREACH),//
         Arguments.of("MATCH (a:A) MERGE (b:B {x: 1}) MERGE (c:B {x: 2})", LegacyRoute.SEVERAL_MERGES_OR_MERGE_WITH_DELETE),//
         Arguments.of("MATCH (a:A)-[p:R]->(c) WITH p MATCH (b:B)-[r:KNOWS WHERE r.since = p.x]->(c) RETURN b",
-            LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
+            LegacyRoute.MATCH_AFTER_NON_MATCH),//
         Arguments.of("MATCH (n) RETURN n", null),//
         Arguments.of("MATCH (a:A)-[:R*1..2]->(b) RETURN b", null),//
         Arguments.of("MATCH (a:A)-[:R]->(b:B) RETURN a, b", null));

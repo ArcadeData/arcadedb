@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.executor;
 
+import com.arcadedb.query.opencypher.LoadCSVRowContext;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
@@ -483,7 +484,8 @@ public final class CypherVariableUsage {
       case PropertyAccessExpression property -> found = contains(property.getVariableName());
       case MapProjectionExpression projection -> found = contains(projection.getVariableName());
       default -> {
-        // Not a name-carrying node; the walk still descends into its children.
+        // Not a name-carrying node, but for the functions of the line of a LOAD CSV; the walk still descends into its children.
+        found = contains(LoadCSVRowContext.propertyReadBy(expression));
       }
       }
     }

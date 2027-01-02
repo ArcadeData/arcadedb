@@ -26,6 +26,7 @@ import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Logical representation of a relationship pattern in the query.
@@ -45,6 +46,8 @@ public class LogicalRelationship {
   private final int clauseIndex;
   private final RelationshipPattern pattern;
   private final String pathVariable;
+  /** The names inside a quantified group that a group after it in its clause binds again: the row holds theirs (#15593). */
+  private final Set<String> namesBoundAgain;
 
   public LogicalRelationship(final String variable, final String sourceVariable, final String targetVariable,
                             final List<String> types, final Direction direction, final Map<String, Object> properties,
@@ -69,6 +72,15 @@ public class LogicalRelationship {
                             final List<String> types, final Direction direction, final Map<String, Object> properties,
                             final Integer minHops, final Integer maxHops, final PathMode pathMode, final int clauseIndex,
                             final RelationshipPattern pattern, final String pathVariable) {
+    this(variable, sourceVariable, targetVariable, types, direction, properties, minHops, maxHops, pathMode, clauseIndex, pattern,
+        pathVariable, Set.of());
+  }
+
+  public LogicalRelationship(final String variable, final String sourceVariable, final String targetVariable,
+                            final List<String> types, final Direction direction, final Map<String, Object> properties,
+                            final Integer minHops, final Integer maxHops, final PathMode pathMode, final int clauseIndex,
+                            final RelationshipPattern pattern, final String pathVariable, final Set<String> namesBoundAgain) {
+    this.namesBoundAgain = namesBoundAgain;
     this.variable = variable;
     this.sourceVariable = sourceVariable;
     this.targetVariable = targetVariable;
@@ -99,7 +111,8 @@ public class LogicalRelationship {
   /** The names it binds on a row besides its path: its own variable, or the variables inside a quantified group (#15593). */
   public List<String> getBoundNames() {
     if (isGroup())
-      return pattern.getBoundNames();
+      return namesBoundAgain.isEmpty() ? pattern.getBoundNames() :
+          pattern.getBoundNames().stream().filter(name -> !namesBoundAgain.contains(name)).toList();
     return variable == null || variable.isEmpty() ? List.of() : List.of(variable);
   }
 

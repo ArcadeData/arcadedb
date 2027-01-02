@@ -58,7 +58,7 @@ public final class QuantifiedGroups {
     final String end = backwards ? group.getSourceVariable() : group.getTargetVariable();
     boundLater.removeAll(bound);
     boundLater.remove(end);
-    group.getBoundNames().forEach(boundLater::remove);
+    group.getPattern().getBoundNames().forEach(boundLater::remove);
     return QuantifiedPathConditions.of((QuantifiedPathPattern) group.getPattern(), backwards,
         backwards ? group.getTargetVariable() : group.getSourceVariable(), end, boundLater);
   }

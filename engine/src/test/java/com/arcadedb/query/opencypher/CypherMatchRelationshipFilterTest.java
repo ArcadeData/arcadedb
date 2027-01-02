@@ -351,12 +351,12 @@ class CypherMatchRelationshipFilterTest extends TestHelper {
     assertThat(Integer.parseInt(rows(query).getFirst())).isBetween(1700, 2300);
   }
 
-  /** A name another hop binds may not be bound yet where the plan tests the filter: the steps keep the shape. */
+  /** A filter that reads a name another hop binds is tested once that is bound (#15593). */
   @Test
-  void aFilterThatReadsAnotherHopKeepsTheSteps() {
+  void aFilterThatReadsAnotherHopIsPlanned() {
     for (final String pin : READS_THE_PATTERN) {
       assertPin(pin);
-      assertThat(explain(query(pin))).as(pin).contains("Using Traditional Execution");
+      assertThat(explain(query(pin))).as(pin).contains("Cost-Based Query Optimizer");
     }
   }
 

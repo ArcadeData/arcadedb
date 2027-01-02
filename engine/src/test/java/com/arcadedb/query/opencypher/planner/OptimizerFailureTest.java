@@ -218,7 +218,7 @@ class OptimizerFailureTest extends TestHelper {
 
   @Test
   void anUnsupportedPatternReadsAsBefore() {
-    final String query = "MATCH (a:Person)-[:KNOWS {w: 1}]->(:Person), (:Person)-[:KNOWS]->(:Person) RETURN a";
+    final String query = "UNWIND [1] AS k MATCH (a:Person) WHERE a.age > rand() RETURN a";
     final CypherExecutionPlan plan = new CypherExecutionPlanner((DatabaseInternal) database, parse(query), Map.of(), evaluator(),
         query).createExecutionPlan(database.getConfiguration());
     assertThat(plan.getOptimizerFailure()).isNull();

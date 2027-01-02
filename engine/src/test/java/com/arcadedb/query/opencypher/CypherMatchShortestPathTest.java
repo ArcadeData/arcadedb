@@ -309,6 +309,29 @@ class CypherMatchShortestPathTest extends TestHelper {
         assertPlannedAlike(query.formatted(condition));
   }
 
+  /** A lightweight relationship has no record: the search follows it, and hands it out, all the same. */
+  @Test
+  void lightweightRelationships() {
+    database.command("sql", "CREATE EDGE TYPE L");
+    database.transaction(() -> {
+      final MutableVertex[] nodes = new MutableVertex[5];
+      for (int i = 0; i < nodes.length; i++)
+        nodes[i] = database.newVertex("A").set("id", 100 + i).save();
+      for (final int[] ends : new int[][] { { 0, 1 }, { 1, 2 }, { 2, 3 }, { 0, 4 }, { 4, 2 }, { 1, 1 } })
+        nodes[ends[0]].newLightEdge("L", nodes[ends[1]]);
+    });
+    final String ends = "((a:A {id: 100})-[r:L*]->(b:A {id: 103}))";
+    assertBoth("MATCH p = shortestPath" + ends + " RETURN length(p) AS l, size(r) AS s, type(r[0]) AS t", List.of("l=3 s=3 t=L "));
+    assertBoth("MATCH p = allShortestPaths" + ends + " RETURN [n IN nodes(p) | n.id] AS i",
+        List.of("i=[100, 101, 102, 103] ", "i=[100, 104, 102, 103] "));
+    assertBoth("MATCH p = shortestPath" + ends + " WHERE none(n IN nodes(p) WHERE n.id = 101) RETURN [n IN nodes(p) | n.id] AS i",
+        List.of("i=[100, 104, 102, 103] "));
+    assertBoth("MATCH p = shortestPath((a:A {id: 103})-[:L|R*]->(b:A {id: 100})) RETURN p", List.of());
+    for (final String function : new String[] { "shortestPath", "allShortestPaths" })
+      for (final String hops : new String[] { "-[:L*]->", "<-[:L|T*]-", "-[r:L*..3]-", "-[*]-" })
+        assertPlannedAlike("MATCH p = " + function + "((a:A)" + hops + "(b:A {id: 102})) WHERE a.id >= 100 AND a <> b RETURN p");
+  }
+
   private void assertBoth(final String query, final List<String> expected) {
     assertThat(rows(database.query("opencypher", query))).as(query).isEqualTo(expected);
     assertThat(rows(LegacySteps.query(database, query))).as("%s on the steps", query).isEqualTo(expected);

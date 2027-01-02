@@ -368,7 +368,10 @@ class CypherPathVariablePlanTest extends TestHelper {
     assertThat(plan("MATCH p = (a:A) WHERE length(p) = 1 RETURN p ORDER BY a.id LIMIT 3")).contains("NodeByLabelScan");
   }
 
-  /** The filter of a variable-length hop is tested as it walks, from either end: one that reads another name of its pattern is for the steps. */
+  /**
+   * The filter of a variable-length hop that reads another name of its pattern is tested once that name is bound, whichever end the walk
+   * starts from.
+   */
   @ParameterizedTest
   @CsvSource(delimiter = '|', value = {
       "MATCH p = (a:A)-[:T]->(b), (b)-[r:T*1..2 WHERE r.w > length(p)]->(c) RETURN a.id, c.id | 28",
@@ -378,7 +381,7 @@ class CypherPathVariablePlanTest extends TestHelper {
       "MATCH (a:A)-[:T]->(b)-[r:T*1..2 WHERE r.w > a.id]->(c {id: 3}) RETURN a.id | 4",
       "MATCH (a:A)-[r:T*1..2 WHERE r.w > a.id]->(c {id: 3}) RETURN a.id | 2" })
   void aWalkWaitsForWhatItsFilterReads(final String query, final int rows) {
-    assertThat(plan(query)).doesNotContain("Physical Plan");
+    assertThat(plan(query)).contains("Physical Plan");
     try (final ResultSet rs = database.query("opencypher", query)) {
       assertThat(rs.stream().count()).isEqualTo(rows);
     }
@@ -404,8 +407,8 @@ class CypherPathVariablePlanTest extends TestHelper {
   }
 
   /**
-   * A path joined to a pattern of its clause that shares no node with it is for the steps, which look the nodes of that pattern up by it:
-   * a plan reads the path only above the product of the two, every pair of them.
+   * A path joined to a pattern of its clause that shares no node with it is bound before that pattern is read, whose nodes are looked up
+   * by it: read above the product of the two, it would be tested on every pair of them.
    */
   @ParameterizedTest
   @CsvSource(delimiter = '|', value = {
@@ -416,7 +419,8 @@ class CypherPathVariablePlanTest extends TestHelper {
       "MATCH p = (a:A), q = (d:B) WHERE length(p) = length(q) AND a.id = d.id RETURN p, q | 12",
       "OPTIONAL MATCH p = (a:A)-[:T]->(b), (d:B) WHERE d.id = length(p) RETURN d.id | 10" })
   void aPathFindsTheNodesItIsJoinedTo(final String query, final int rows) {
-    assertThat(plan(query)).doesNotContain("BindPath");
+    // The path is bound under the join, not above it
+    assertThat(plan(query)).containsPattern("(?s)Join.*BindPath");
     try (final ResultSet rs = database.query("opencypher", query)) {
       assertThat(rs.stream().count()).isEqualTo(rows);
     }

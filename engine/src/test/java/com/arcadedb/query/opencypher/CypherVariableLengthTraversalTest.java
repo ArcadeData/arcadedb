@@ -1160,14 +1160,14 @@ class CypherVariableLengthTraversalTest {
 
     // Regression: #5358
     @Test
-    void disconnectedInlineRelationshipPredicatesRemainAnExplicitFallback() {
+    void disconnectedInlineRelationshipPredicatesArePlanned() {
       assertThat(planOf("""
           MATCH (a:Node {id:'a'})-[r:LINK*1..2 WHERE r.tag = 'ok']->(b:Node),
                 (p:Node {id:'a'})-[:LINK]->(q:Node)
           RETURN b.id AS id
           """))
-          .contains("Traditional Execution")
-          .doesNotContain("VarLengthExpand");
+          .contains("VarLengthExpand")
+          .doesNotContain("Traditional Execution");
     }
 
     // Regression: #5358

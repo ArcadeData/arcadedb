@@ -233,16 +233,22 @@ class CypherOptionalMatchPlanTest extends TestHelper {
     assertThat(explain("OPTIONAL MATCH (a:A) RETURN a")).contains("OPTIMIZED OPTIONAL MATCH (physical operators, clause 0)");
   }
 
-  /** One clause the optimizer has no plan for keeps the whole statement on the steps. */
   @Test
-  void aShapeTheOptimizerRefusesKeepsTheStatementOnTheSteps() {
-    assertThat(explain("MATCH (a:A) OPTIONAL MATCH (a)-[:R {w: 1}]->(b), (:A)-[:R]->(:B) RETURN b")).doesNotContain("OPTIMIZED");
-    assertThat(explain("MATCH (a:A)-[:R {w: 1}]->(b:B), (:A)-[:R]->(:B) OPTIONAL MATCH (b)-[:S]->(c) RETURN a, c")).doesNotContain("OPTIMIZED");
+  void aShapeTheOptimizerRefusesStaysOnTheSteps() {
     // a range the input row bounds is read in the index for each row (#15778)
     assertThat(explain("UNWIND [1, 50, 2] AS k OPTIONAL MATCH (a:A) WHERE a.id > k RETURN k, a.id")).doesNotContain("OPTIMIZED");
   }
 
-  /** A shortest path is no such shape any more (#15593). */
+  /** Patterns that share no node, with the filter of a relationship, are no such shape any more (#15593). */
+  @Test
+  void disconnectedPatternsWithARelationshipFilterArePlanned() {
+    assertThat(explain("MATCH (a:A) OPTIONAL MATCH (a)-[:R {w: 1}]->(b), (:A)-[:R]->(:B) RETURN b"))
+        .contains("OPTIMIZED OPTIONAL MATCH (physical operators, clause 1)");
+    assertThat(explain("MATCH (a:A)-[:R {w: 1}]->(b:B), (:A)-[:R]->(:B) OPTIONAL MATCH (b)-[:S]->(c) RETURN a, c"))
+        .contains("OPTIMIZED MATCH (physical operators, clause 0)", "OPTIMIZED OPTIONAL MATCH (physical operators, clause 1)");
+  }
+
+  /** Nor is a shortest path (#15593). */
   @Test
   void aShortestPathIsPlanned() {
     assertThat(explain("MATCH (a:A) OPTIONAL MATCH p = shortestPath((a)-[:R*]->(b:B)) RETURN b"))

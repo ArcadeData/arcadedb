@@ -114,9 +114,9 @@ class MatchSegmentTest extends TestHelper {
             List.of(segment(1, 1, 1, Set.of(), LegacyRoute.RANGE_FROM_THE_INPUT_ROW))),//
         // the line of a LOAD CSV belongs to the input row, though no variable names it; a later clause may read it
         Arguments.of("LOAD CSV FROM 'f' AS x MATCH (n:A {id: linenumber()}) RETURN n",
-            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.LINE_OF_A_CSV))),//
+            List.of(segment(1, 1, 1, Set.of(), null))),//
         Arguments.of("LOAD CSV FROM 'f' AS x MATCH (n:A) WHERE FILE() = 'f' RETURN n",
-            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.LINE_OF_A_CSV))),//
+            List.of(segment(1, 1, 1, Set.of(), null))),//
         Arguments.of("LOAD CSV FROM 'f' AS x MATCH (n:A {id: x[0]}) RETURN linenumber()", List.of(segment(1, 1, 1, Set.of(), null))),//
         Arguments.of("UNWIND [1] AS x MATCH (n:A) WHERE n.id > 3 RETURN n", List.of(segment(1, 1, 1, Set.of(), null))),//
         Arguments.of("UNWIND [1] AS x MATCH (n:B) WHERE n.id > x RETURN n", List.of(segment(1, 1, 1, Set.of(), null))),//
@@ -132,7 +132,7 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("MATCH (a:A)-[r:R]->(b) WITH r MATCH ()-[r]->(c) RETURN c",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of(), null))),//
         Arguments.of("MATCH (a:A)-[r:R*1..2]->(b) WITH r MATCH ()-[r*1..2]->(c) RETURN c",
-            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of(), LegacyRoute.RELATIONSHIP_BOUND_BEFORE))),//
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of(), null))),//
         // a relationship named again ends the run before the clause that does (#15593), a name of another clause does not
         Arguments.of("MATCH (a:A)-[r:R]->(b) MATCH (b)-[s:S]->(c) MATCH (c)-[r]-(d) RETURN d",
             List.of(segment(0, 1, 2, Set.of(), null), segment(2, 2, 1, Set.of("c"), null))),//
@@ -149,7 +149,7 @@ class MatchSegmentTest extends TestHelper {
             List.of(segment(0, 3, 4, Set.of(), null))),//
         // patterns of one clause, the first of its run, that a later clause goes on from
         Arguments.of("MATCH (a:A)-[:R]->(b), (c:C)-[:S]->(d) MATCH (b)-[:S]->(e) RETURN d",
-            List.of(segment(0, 1, 2, Set.of(), LegacyRoute.DISCONNECTED_MULTI_HOP))),//
+            List.of(segment(0, 1, 2, Set.of(), null))),//
         Arguments.of("UNWIND [1] AS x MATCH (a:A)-[:R]->(b), (c:C)-[:S]->(d) MATCH (b)-[:S]->(e) RETURN d",
             List.of(segment(1, 2, 2, Set.of(), null))),//
         Arguments.of("MATCH (a:A)-[:R]->(b) MATCH (c:C) RETURN c", List.of(segment(0, 1, 2, Set.of(), null))),//
@@ -164,7 +164,7 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("MATCH (a:A) WITH a MATCH (b)-[r:R WHERE r.w = a.x]->(c)-[:R]->(a) RETURN b",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a)-[r:R]->(b)-[s:R WHERE s.w = r.w]->(c) RETURN b",
-            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN))),//
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a:A:B)-[:R]->(b) RETURN b",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         Arguments.of("MATCH (a:A) WITH a OPTIONAL MATCH (a)-[:R]->(b) RETURN b",
@@ -392,11 +392,11 @@ class MatchSegmentTest extends TestHelper {
 
   @Test
   void aSegmentOnTheStepsHasNoPlan() {
-    final String query = "MATCH (a:A) WITH a MATCH (a)-[:R {w: 1}]->(b:B), (c:A)-[:R]->(d:B) RETURN b, d";
+    final String query = "UNWIND [1] AS x MATCH (n:A) WHERE n.id > x RETURN n";
     final CypherStatement statement = parse(query);
     final CypherExecutionPlanner planner = planner(statement, query);
-    assertThat(planner.segmentRoute(MatchSegment.of(statement).get(1))).isEqualTo(LegacyRoute.DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE);
-    // and the statement, refused for the shape of that clause, keeps the steps of its every run
+    assertThat(planner.segmentRoute(MatchSegment.of(statement).getFirst())).isEqualTo(LegacyRoute.RANGE_FROM_THE_INPUT_ROW);
+    // and the statement, with no other run, has no plan either
     assertThat(planner.createExecutionPlan(database.getConfiguration()).getPhysicalPlan()).isNull();
   }
 

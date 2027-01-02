@@ -85,8 +85,8 @@ class CypherPlanningObserverTest extends TestHelper {
 
   @Test
   void hearsTheGateRoute() {
-    rows("MATCH (n:A)-[:R {w: 1}]->(m:B), (o:A)-[:R]->(:B) RETURN n");
-    assertThat(events).containsExactly("routed:DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE:null:false");
+    rows("UNWIND [1] AS x RETURN x");
+    assertThat(events).containsExactly("routed:NO_MATCH:null:false");
   }
 
   @Test
@@ -107,7 +107,8 @@ class CypherPlanningObserverTest extends TestHelper {
   @Test
   void aStatementWithNoRunPlannedKeepsTheGateRoute() {
     rows("UNWIND [1] AS x MATCH (c:A) WHERE c.x > rand() RETURN c");
-    assertThat(events).containsExactly("segment 1:null:NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART", "routed:MATCH_AFTER_NON_MATCH:null:false");
+    assertThat(events).containsExactly("segment 1:null:NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART",
+        "routed:MATCH_AFTER_NON_MATCH:null:false");
   }
 
   /** The runs of a statement that writes are planned too (#15799), up to its first write. */
@@ -136,8 +137,9 @@ class CypherPlanningObserverTest extends TestHelper {
 
     // none of its runs planned, the statement keeps the gate's route
     events.clear();
-    write("UNWIND [1] AS x MATCH (c:A {id: x})-[:R {w: 1}]->(d:B), (e:A)-[:R]->(:B) SET c.w = x");
-    assertThat(events).containsExactly("routed:DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE:null:false");
+    write("UNWIND [1] AS x MATCH (c:A) WHERE c.x > rand() SET c.w = x");
+    assertThat(events).containsExactly("segment 1:null:NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART",
+        "routed:MATCH_AFTER_NON_MATCH:null:false");
   }
 
   /** A range the input row bounds on a property an ordered index covers keeps the steps, which read it in the index (#15778). */
