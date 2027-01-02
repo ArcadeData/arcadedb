@@ -47,19 +47,23 @@ public class MatchMultiEdgeTraverser extends MatchEdgeTraverser {
 
     OperationHeapLimit pathsLimit = null;
     final List<MatchPathItem> subItems = item.getItems();
-    // ONLY THE ROWS OF THE LAST SUB-ITEM REACH next(), WHICH READS THEIR $matchPath FOR THE pathAlias OF THE MULTI-HOP ITEM. A
-    // MULTI-HOP ITEM WITH ITS OWN while/maxDepth REPORTS THE PATH OF ITS OWN WALK INSTEAD, SO NO SUB-ITEM ROW IS READ (ISSUE #14294)
+    // ONLY THE ROWS OF THE LAST SUB-ITEM REACH next(), WHICH READS THEIR $matchPath AND $depth FOR THE pathAlias AND THE
+    // depthAlias OF THE MULTI-HOP ITEM. A MULTI-HOP ITEM WITH ITS OWN while/maxDepth REPORTS THE PATH AND THE DEPTH OF ITS OWN WALK
+    // INSTEAD, SO NO SUB-ITEM ROW IS READ (ISSUES #14294, #13766)
     final boolean readsLastPath = declaresPathAlias(item) && !isRecursive(item);
+    final boolean readsLastDepth = declaresDepthAlias(item) && !isRecursive(item);
     for (int i = 0; i < subItems.size(); i++) {
       final MatchPathItem sub = subItems.get(i);
       final boolean recursive = isRecursive(sub);
+      final boolean last = i == subItems.size() - 1;
       // THE NEXT SUB-ITEM STARTS FROM EVERY PATH, SO THEY ARE COLLECTED: A WHILE WALK CAN MEET EXPONENTIALLY MANY, SO
       // THE LIST IS HELD UNDER THE ELEMENT CAP RATHER THAN UNTIL THE HEAP IS GONE (ISSUE #11501). ITS BYTES ARE NOT CHARGED
       // TO THE QUERY BUDGET: THE LIST IS HANDED TO THE CALLER AS THIS HOP'S RESULT, WHICH HAS NO POINT AT WHICH TO RELEASE THEM
       if (recursive && pathsLimit == null)
         pathsLimit = OperationHeapLimit.of(iCommandContext, "paths", "MATCH while/maxDepth traversal");
 
-      final MatchEdgeTraverser subtraverser = new MatchEdgeTraverser(sourceRecord, sub, readsLastPath && i == subItems.size() - 1);
+      final MatchEdgeTraverser subtraverser = new MatchEdgeTraverser(sourceRecord, sub, readsLastPath && last,
+          readsLastDepth && last);
       final List<ResultInternal> rightSide = new ArrayList<>();
       for (final Object o : nextStep) {
         final Identifiable current = o instanceof Result r ? r.getElement().orElse(null) : (Identifiable) o;
@@ -73,9 +77,5 @@ public class MatchMultiEdgeTraverser extends MatchEdgeTraverser {
       result = rightSide;
     }
     return result;
-  }
-
-  private static boolean isRecursive(final MatchPathItem item) {
-    return item.getFilter() != null && (item.getFilter().getWhileCondition() != null || item.getFilter().getMaxDepth() != null);
   }
 }

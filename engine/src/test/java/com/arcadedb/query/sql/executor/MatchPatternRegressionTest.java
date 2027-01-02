@@ -1305,4 +1305,60 @@ class MatchPatternRegressionTest extends TestHelper {
       database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, previousCap);
     }
   }
+
+  // ---- #13766: a while hop asks for no prefetched candidates ----
+
+  /**
+   * Regression test for issue #13766.
+   * <p>
+   * The target of a {@code while:}/{@code maxDepth:} hop is never prefetched (issue #10216), but the walk looked its candidates up
+   * at every vertex, through the enclosing contexts too. A nested MATCH whose target has the name of an alias the enclosing
+   * statement prefetched then walked only through THAT alias's candidates, and lost every path through another vertex.
+   */
+  @Test
+  void aNestedWhileHopIsNotRestrictedToTheCandidatesOfAnEnclosingAlias() {
+    whileLazyPathsGraph();
+    for (final String depthBound : List.of("while: ($depth < 3)", "maxDepth: 3")) {
+      // THE OUTER b IS PREFETCHED, AND HOLDS THE VERTEX 0 ONLY. THE NESTED WALK REACHES THE VERTEX 1, WHICH IS z
+      final String query = "MATCH {type: C, as: b, where: (id = 0)}.out('CE'){as: z, where: (id IN (MATCH {type: C, where: (id = 0), "
+          + "as: a}.out('CE'){" + depthBound + ", as: %1$s} RETURN %1$s.id AS reached).reached)} RETURN z.id AS id";
+      assertThat(ids(query.formatted("other"))).as("control, %s", depthBound).containsExactly(1);
+      assertThat(ids(query.formatted("b"))).as(depthBound).containsExactly(1);
+    }
+  }
+
+  /**
+   * Regression test for issue #13766.
+   * <p>
+   * Expanding a vertex binds {@code $current} for the hop's method and gives it back: every {@code while:} condition of the walk
+   * reads the {@code $current} the walk started with, never the vertex expanded before it.
+   */
+  @Test
+  void expandingAVertexGivesCurrentBack() {
+    whileLazyPathsGraph();
+    final List<Object> seen = new ArrayList<>();
+    final SQLQueryEngine sql = (SQLQueryEngine) database.getQueryEngine("sql");
+    sql.getFunctionFactory().register(new SQLFunctionAbstract(BINDING_PROBE) {
+      @Override
+      public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
+          final CommandContext context) {
+        seen.add(context.getVariable("current"));
+        return true;
+      }
+
+      @Override
+      public String getSyntax() {
+        return BINDING_PROBE + "()";
+      }
+    });
+    try {
+      assertThat(ids("MATCH {type: C, where: (id = 0), as: a}.out('CE'){while: ($depth < 3 AND " + BINDING_PROBE
+          + "()), as: b} RETURN b.id AS id")).containsExactly(0, 1, 0, 1);
+      assertThat(seen).hasSize(3);
+      assertThat(seen.get(1)).isSameAs(seen.get(0));
+      assertThat(seen.get(2)).isSameAs(seen.get(0));
+    } finally {
+      sql.getFunctionFactory().unregister(BINDING_PROBE);
+    }
+  }
 }
