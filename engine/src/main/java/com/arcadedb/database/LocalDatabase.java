@@ -71,7 +71,6 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.TransactionException;
-import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.GraphEngine;
@@ -1923,9 +1922,15 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       resumeEdgeAppendAfterListeners(edgeAppend);
     }
 
-    // The adjacency lists are built from the original endpoints, so persisting a redirected edge would corrupt the graph.
-    if (edge != null && (!Objects.equals(originalIn, edge.getIn()) || !Objects.equals(originalOut, edge.getOut())))
-      throw new ValidationException("A before-create listener cannot change an edge endpoint");
+    // #16041: AN ENDPOINT A LISTENER OR TRIGGER NAMED IS THE ONE THE EDGE IS WIRED TO (the lists follow the record, as for an @out /
+    // @in among the properties, #12247). It is held to what a FROM or TO is held to here, before anything is stored, so a refused
+    // endpoint leaves no record behind
+    if (edge != null) {
+      if (!Objects.equals(originalOut, edge.getOut()))
+        graphEngine.checkNamedEdgeEndpoint(edge, Vertex.DIRECTION.OUT);
+      if (!Objects.equals(originalIn, edge.getIn()))
+        graphEngine.checkNamedEdgeEndpoint(edge, Vertex.DIRECTION.IN);
+    }
 
     // #14976: WHAT A BEFORE CREATE LISTENER OR TRIGGER WROTE IS VALIDATED TOO. The validation above stays first, so an invalid record
     // never reaches the listeners

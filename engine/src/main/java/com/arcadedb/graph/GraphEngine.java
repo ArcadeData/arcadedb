@@ -604,9 +604,14 @@ public class GraphEngine {
       if (!(bucketName != null ? edge.saveReportingVeto(bucketName) : edge.saveReportingVeto()))
         return null;
 
-      connectOutgoingEdge(source, destination, edge);
+      // A before-create listener or trigger runs inside the save and can name another endpoint too: the lists follow the record
+      // as it was saved (issue #16041). The save refused an endpoint that cannot be one before it stored anything
+      final VertexInternal savedSource = (VertexInternal) newEdgeEndpoint(edge, Vertex.DIRECTION.OUT, source);
+      final Identifiable savedDestination = newEdgeEndpoint(edge, Vertex.DIRECTION.IN, destination);
+
+      connectOutgoingEdge(savedSource, savedDestination, edge);
       if (wireIncoming && type.isBidirectional())
-        connectIncomingEdge(destination, source.getIdentity(), edge.getIdentity());
+        connectIncomingEdge(savedDestination, savedSource.getIdentity(), edge.getIdentity());
     } catch (final RuntimeException | Error e) {
       // without an identity the record was not stored, or its save took it back
       if (edge.getIdentity() != null)
@@ -674,7 +679,27 @@ public class GraphEngine {
     final RID named = direction == Vertex.DIRECTION.OUT ? edge.getOut() : edge.getIn();
     if (named == null || named.equals(given.getIdentity()))
       return given;
+    return namedEdgeEndpoint(edge, direction, named);
+  }
 
+  /**
+   * Holds the endpoint the record of a new edge names in {@code direction} to what a FROM or TO is held to: the named record must
+   * exist, be a vertex and not be deleted in this transaction. For the callers that cannot go through {@link #newEdgeEndpoint}
+   * because they hold no vertex to compare with: {@code LocalDatabase.createRecordNoLock}, which asks it of an endpoint a
+   * before-create listener or trigger named, before the record is stored (the edge is wired to the vertices it is saved with,
+   * issue #16041), and {@link GraphBatch}.
+   *
+   * @throws VertexNotFoundException  when the named vertex does not exist or was deleted in this transaction
+   * @throws IllegalArgumentException when the named record is not a vertex
+   */
+  public void checkNamedEdgeEndpoint(final Edge edge, final Vertex.DIRECTION direction) {
+    final RID named = direction == Vertex.DIRECTION.OUT ? edge.getOut() : edge.getIn();
+    if (named != null)
+      namedEdgeEndpoint(edge, direction, named);
+  }
+
+  /** The vertex {@code named} as an endpoint of a new edge, refused on the same terms as a FROM or TO is. */
+  private Identifiable namedEdgeEndpoint(final Edge edge, final Vertex.DIRECTION direction, final RID named) {
     final String side = direction == Vertex.DIRECTION.OUT ? "source" : "destination";
     final TransactionContext tx = database.getTransactionIfExists();
     if (tx != null && tx.isDeletedInTransaction(named))
@@ -838,12 +863,17 @@ public class GraphEngine {
 
         // AN @out / @in AMONG THE PROPERTIES NAMED ANOTHER ENDPOINT FOR THE RECORD: THE LISTS FOLLOW THE RECORD (issue #12247), AND A
         // REFUSED ENDPOINT STORES NOTHING OF THIS EDGE
-        final Identifiable source = newEdgeEndpoint(edge, Vertex.DIRECTION.OUT, sourceVertex);
-        final Identifiable destination = newEdgeEndpoint(edge, Vertex.DIRECTION.IN, destinationVertex);
+        final Identifiable namedSource = newEdgeEndpoint(edge, Vertex.DIRECTION.OUT, sourceVertex);
+        final Identifiable namedDestination = newEdgeEndpoint(edge, Vertex.DIRECTION.IN, destinationVertex);
 
         // A REFUSED EDGE HAS NO IDENTITY TO WIRE: IT IS LEFT OUT, AND THE RETURNED LIST HOLDS ONLY THE EDGES CREATED (issue #10085)
         if (!edge.saveReportingVeto())
           continue;
+
+        // A BEFORE-CREATE LISTENER OR TRIGGER RUNS INSIDE THE SAVE AND CAN NAME ANOTHER ENDPOINT TOO: THE LISTS FOLLOW THE RECORD AS
+        // IT WAS SAVED (issue #16041)
+        final Identifiable source = newEdgeEndpoint(edge, Vertex.DIRECTION.OUT, namedSource);
+        final Identifiable destination = newEdgeEndpoint(edge, Vertex.DIRECTION.IN, namedDestination);
 
         if (source != sourceVertex) {
           // THE RECORD NAMES ANOTHER SOURCE: THE EDGE BELONGS TO THE OUT LIST OF THAT VERTEX, NOT TO THE BATCH OF sourceVertex
@@ -2278,16 +2308,21 @@ public class GraphEngine {
             newEdge.set(entry.getKey(), entry.getValue());
       newEdge.save();
 
-      connectOutgoingEdge(fromVertex, toVertex, newEdge);
+      // The replacement is created as any edge is, so a before-create listener or trigger can name another endpoint for it: the
+      // lists follow the record as it was saved (issue #16041)
+      final VertexInternal source = (VertexInternal) newEdgeEndpoint(newEdge, Vertex.DIRECTION.OUT, fromVertex);
+      final Identifiable destination = newEdgeEndpoint(newEdge, Vertex.DIRECTION.IN, toVertex);
+
+      connectOutgoingEdge(source, destination, newEdge);
       if (edgeType.isBidirectional())
-        connectIncomingEdge(toVertex, newOut, newEdge.getIdentity());
+        connectIncomingEdge(destination, source.getIdentity(), newEdge.getIdentity());
 
       // Once the replacement exists, so a move that fails half-way has told no listener of a removal. Still the record being
       // replaced: its identity and endpoints change only on the next line
       ((RecordEventsRegistry) database.getEvents()).onAfterDelete(edge);
       ((LocalDocumentType) edge.getType()).fireAfterDelete(edge);
 
-      edge.updateIdentity(newEdge.getIdentity(), newOut, newIn, newEdge.getBuffer());
+      edge.updateIdentity(newEdge.getIdentity(), newEdge.getOut(), newEdge.getIn(), newEdge.getBuffer());
     } catch (final RuntimeException | Error e) {
       // the old edge is gone, in part or whole, and the new one is not there in full
       if (written || database.getTransaction().getCompletedRecordWrites() != writesBefore)

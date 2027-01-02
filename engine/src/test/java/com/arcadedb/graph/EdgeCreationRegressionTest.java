@@ -1178,4 +1178,248 @@ class EdgeCreationRegressionTest {
       return list;
     }
   }
+
+  /**
+   * Regression test for issue #16041: a before-create listener that named another endpoint for the edge being created
+   * ({@code edge.set("@in", other)}) left the edge record naming that vertex while the edge lists were linked to the FROM and TO
+   * of the creation, which had been resolved before the save ran the listeners. SQL {@code CREATE EDGE}, which wires the edge
+   * after its record is saved, already followed the record. Every way to create an edge now does, as for an {@code @in} among
+   * the properties (issue #12247), and an endpoint that cannot be one is refused before anything is stored.
+   */
+  @Nested
+  class CreateEdgeEndpointNamedByListener extends TestHelper {
+    private RID a, b, c;
+
+    @Override
+    protected void beginTest() {
+      database.getSchema().createVertexType("V");
+      database.getSchema().createEdgeType("F");
+      database.getSchema().buildEdgeType().withName("U").withBidirectional(false).create();
+      database.getSchema().createDocumentType("D");
+      database.transaction(() -> {
+        a = database.newVertex("V").set("name", "a").save().getIdentity();
+        b = database.newVertex("V").set("name", "b").save().getIdentity();
+        c = database.newVertex("V").set("name", "c").save().getIdentity();
+      });
+    }
+
+    /** Every new edge of {@code type} is re-pointed at {@code endpoint} on the {@code property} side ({@code @in} or {@code @out}). */
+    private void redirect(final String type, final String property, final RID endpoint) {
+      database.getSchema().getType(type).getEvents().registerListener((BeforeRecordCreateListener) record -> {
+        ((MutableEdge) record).set(property, endpoint);
+        return true;
+      });
+    }
+
+    private List<RID> edgesOf(final RID vertex, final Vertex.DIRECTION direction, final String type) {
+      final List<RID> list = new ArrayList<>();
+      for (final Edge e : vertex.asVertex().getEdges(direction, type))
+        list.add(e.getIdentity());
+      return list;
+    }
+
+    private void assertWired(final RID edgeRid, final RID expectedOut, final RID expectedIn, final boolean bidirectional) {
+      final Edge edge = edgeRid.asEdge();
+      assertThat(edge.getOut()).isEqualTo(expectedOut);
+      assertThat(edge.getIn()).isEqualTo(expectedIn);
+      final String type = edge.getTypeName();
+      for (final RID v : new RID[] { a, b, c }) {
+        assertThat(edgesOf(v, Vertex.DIRECTION.OUT, type).contains(edgeRid)).as("OUT list of " + v).isEqualTo(v.equals(expectedOut));
+        assertThat(edgesOf(v, Vertex.DIRECTION.IN, type).contains(edgeRid)).as("IN list of " + v)
+            .isEqualTo(bidirectional && v.equals(expectedIn));
+      }
+      assertCheckDatabaseClean();
+    }
+
+    private void assertCheckDatabaseClean() {
+      try (final ResultSet rs = database.command("sql", "CHECK DATABASE")) {
+        final Result check = rs.next();
+        assertThat(check.<Long>getProperty("totalWarnings")).isZero();
+        assertThat(check.<Long>getProperty("totalErrors")).isZero();
+      }
+    }
+
+    private void assertNothingCreated(final String type) {
+      assertThat(database.countType(type, true)).isZero();
+      for (final RID v : new RID[] { a, b, c }) {
+        assertThat(edgesOf(v, Vertex.DIRECTION.OUT, type)).isEmpty();
+        assertThat(edgesOf(v, Vertex.DIRECTION.IN, type)).isEmpty();
+      }
+      assertCheckDatabaseClean();
+    }
+
+    // Regression: #16041
+    @Test
+    void newEdgeFollowsTheInOfTheListener() {
+      redirect("F", "@in", c);
+      final RID[] created = new RID[1];
+      database.transaction(() -> {
+        final MutableEdge edge = a.asVertex().newEdge("F", b);
+        // the caller is handed the edge as it was saved
+        assertThat(edge.getIn()).isEqualTo(c);
+        created[0] = edge.getIdentity();
+      });
+      assertWired(created[0], a, c, true);
+    }
+
+    // Regression: #16041
+    @Test
+    void newEdgeFollowsTheOutOfTheListener() {
+      redirect("F", "@out", c);
+      final RID[] created = new RID[1];
+      database.transaction(() -> created[0] = a.asVertex().newEdge("F", b, "w", 1).getIdentity());
+      assertWired(created[0], c, b, true);
+    }
+
+    // Regression: #16041
+    @Test
+    void newEdgeOfAUnidirectionalTypeFollowsTheListener() {
+      redirect("U", "@in", c);
+      final RID[] created = new RID[1];
+      database.transaction(() -> created[0] = a.asVertex().newEdge("U", b).getIdentity());
+      assertWired(created[0], a, c, false);
+    }
+
+    // Regression: #16041
+    @Test
+    void aDatabaseLevelListenerIsFollowedToo() {
+      database.getEvents().registerListener((BeforeRecordCreateListener) record -> {
+        if (record instanceof MutableEdge edge)
+          edge.set("@in", c);
+        return true;
+      });
+      final RID[] created = new RID[1];
+      database.transaction(() -> created[0] = a.asVertex().newEdge("F", b).getIdentity());
+      assertWired(created[0], a, c, true);
+    }
+
+    // Regression: #16041
+    @Test
+    void theListenerHasTheLastWordOverAnEndpointAmongTheProperties() {
+      redirect("F", "@in", c);
+      final RID[] created = new RID[1];
+      database.transaction(() -> created[0] = a.asVertex().newEdge("F", c, "@in", b).getIdentity());
+      assertWired(created[0], a, c, true);
+    }
+
+    // Regression: #16041
+    @ParameterizedTest
+    @ValueSource(strings = { "@in", "@out" })
+    void severalEdgesOfOneSourceFollowTheListener(final String property) {
+      redirect("F", property, c);
+      final List<RID> created = new ArrayList<>();
+      database.transaction(() -> {
+        final GraphEngine graphEngine = ((DatabaseInternal) database).getGraphEngine();
+        for (final Edge edge : graphEngine.newEdges((VertexInternal) a.asVertex(),
+            List.of(new GraphEngine.CreateEdgeOperation("F", b, null), new GraphEngine.CreateEdgeOperation("F", b, new Object[] { "w", 1 })),
+            true))
+          created.add(edge.getIdentity());
+      });
+      assertThat(created).hasSize(2);
+      for (final RID edge : created)
+        assertWired(edge, "@out".equals(property) ? c : a, "@in".equals(property) ? c : b, true);
+    }
+
+    // Regression: #16041. SQL wires the edge after its record is saved, so it followed the record before the fix: pinned, so
+    // the other ways to create an edge keep agreeing with it
+    @Test
+    void sqlCreateEdgeFollowsTheListener() {
+      redirect("F", "@in", c);
+      final RID[] created = new RID[1];
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("sql", "CREATE EDGE F FROM " + a + " TO " + b + " SET w = 1")) {
+          created[0] = rs.next().getIdentity().orElseThrow();
+        }
+      });
+      assertWired(created[0], a, c, true);
+    }
+
+    // Regression: #16041
+    @Test
+    void cypherCreateFollowsTheListener() {
+      redirect("F", "@in", c);
+      database.transaction(() -> database.command("opencypher", "MATCH (x {name: 'a'}), (y {name: 'b'}) CREATE (x)-[:F]->(y)"));
+      try (final ResultSet rs = database.query("sql", "SELECT FROM F")) {
+        assertWired(rs.next().getIdentity().orElseThrow(), a, c, true);
+      }
+    }
+
+    // Regression: #16041. The move of an edge creates its replacement as any edge is created, listeners included
+    @Test
+    void theReplacementOfAMovedEdgeFollowsTheListener() {
+      final RID[] edge = new RID[1];
+      database.transaction(() -> edge[0] = a.asVertex().newEdge("F", b, "w", 1).getIdentity());
+
+      redirect("F", "@out", c);
+      database.transaction(() -> {
+        final MutableEdge moved = edge[0].asEdge().modify();
+        moved.set("@in", a);
+        // the instance the caller holds is the replacement, as it was saved
+        assertThat(moved.getOut()).isEqualTo(c);
+        assertThat(moved.getIn()).isEqualTo(a);
+        edge[0] = moved.getIdentity();
+      });
+      assertWired(edge[0], c, a, true);
+      assertThat(edge[0].asEdge().<Integer>get("w")).isEqualTo(1);
+      assertThat(database.countType("F", true)).isEqualTo(1);
+    }
+
+    // Regression: #16041
+    @Test
+    void anEndpointOfTheListenerThatDoesNotExistIsRefusedAndTheTransactionGoesOn() {
+      final RID missing = new RID(a.getBucketId(), 10_000_000L);
+      redirect("F", "@in", missing);
+      redirect("U", "@in", missing);
+
+      final RID[] later = new RID[1];
+      database.transaction(() -> {
+        assertThatThrownBy(() -> a.asVertex().newEdge("F", b)).isInstanceOf(VertexNotFoundException.class);
+        assertThatThrownBy(() -> a.asVertex().newEdge("U", b)).isInstanceOf(VertexNotFoundException.class);
+        // nothing was stored, so the transaction is whole and what it writes next is committed
+        later[0] = database.newVertex("V").set("name", "later").save().getIdentity();
+      });
+
+      assertThat(later[0].asVertex().getString("name")).isEqualTo("later");
+      assertNothingCreated("F");
+      assertNothingCreated("U");
+    }
+
+    // Regression: #16041
+    @Test
+    void anEndpointOfTheListenerThatIsNotAVertexIsRefused() {
+      final RID[] document = new RID[1];
+      database.transaction(() -> document[0] = database.newDocument("D").save().getIdentity());
+      redirect("F", "@out", document[0]);
+
+      assertThatThrownBy(() -> database.transaction(() -> a.asVertex().newEdge("F", b))).hasMessageContaining("not a vertex");
+      assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "CREATE EDGE F FROM " + a + " TO " + b)))
+          .hasMessageContaining("not a vertex");
+      assertNothingCreated("F");
+    }
+
+    // Regression: #16041
+    @Test
+    void anEndpointOfTheListenerDeletedInTheTransactionIsRefused() {
+      redirect("F", "@in", c);
+      assertThatThrownBy(() -> database.transaction(() -> {
+        c.asVertex().delete();
+        a.asVertex().newEdge("F", b);
+      })).isInstanceOf(VertexNotFoundException.class).hasMessageContaining("deleted in this transaction");
+      assertNothingCreated("F");
+      assertThat(c.asVertex().getString("name")).isEqualTo("c");
+    }
+
+    // Regression: #16041
+    @Test
+    void aListenerThatLeavesTheEndpointsAloneChangesNothing() {
+      database.getSchema().getType("F").getEvents().registerListener((BeforeRecordCreateListener) record -> {
+        ((MutableEdge) record).set("note", "from listener");
+        return true;
+      });
+      final RID[] created = new RID[1];
+      database.transaction(() -> created[0] = a.asVertex().newEdge("F", b).getIdentity());
+      assertWired(created[0], a, b, true);
+      assertThat(created[0].asEdge().getString("note")).isEqualTo("from listener");
+    }
+  }
 }
