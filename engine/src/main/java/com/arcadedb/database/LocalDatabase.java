@@ -2307,6 +2307,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       checkPermissionsOnFile(record.getIdentity().getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
 
     final long declarationsValidated = transactionManager.getLastConstraintDeclaration();
+    boolean listening = false;
     try {
       // A vertex whose edge-list head was set and whose properties were never decoded holds them exactly as they were stored: there is
       // nothing to validate or to check for lost content, and decoding them (a 1,024-float embedding among them) is what this skips
@@ -2321,6 +2322,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         final boolean beforeListened = events.hasBeforeUpdateListeners()
             || record instanceof Document typed && ((LocalDocumentType) typed.getType()).hasBeforeUpdateListeners();
         final int edgeAppend = suspendEdgeAppendForListeners(beforeListened);
+        listening = true;
         try {
           if (!events.onBeforeUpdate(record))
             return refusedUpdateOfQueuedRecordDoomsCommit(record);
@@ -2330,6 +2332,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         } finally {
           resumeEdgeAppendAfterListeners(edgeAppend);
         }
+        listening = false;
 
         // #14976: WHAT A BEFORE UPDATE LISTENER OR TRIGGER WROTE IS VALIDATED TOO, READONLY against the stored image as above. Only
         // when a listener that may write the record ran: the capture of a grouped materialized view, which every update of its
@@ -2344,6 +2347,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // Whatever refused the update, a validation, a listener, even an Error: the values are on the queued instance, and over-refusing
       // the commit is the safe side of not knowing why it failed. Counting changes nothing for an exception that is rethrown as is
       countRefusedUpdateOfQueuedRecord(record);
+      if (listening)
+        failedListenerOfQueuedRecordDoomsCommit(record, e);
       throw e;
     }
 
@@ -2545,8 +2550,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    */
   private void takeRefusedValuesOffQueuedRecord(final TransactionContext tx, final MutableDocument record, final List<IndexInternal> indexes,
       final Throwable cause) {
-    if (tx.getActiveStatement() != null)
+    if (tx.getActiveStatement() != null) {
+      // A statement that handles the refusal and goes on (a function) is not taken back: the commit looks at the record (#13169)
+      record.markAssignedAfterSave();
       return;
+    }
 
     boolean restored;
     try {
@@ -2574,11 +2582,38 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * the refusal is taken back to the content its savepoint kept of that instance (issue #10346); when it cannot be, the refusal is
    * counted as a write that stands, so the transaction is refused its commit, as for any other half-applied statement (see
    * {@link #takeBackFailedStatement}).
+   * <p>
+   * With no statement to take back, the caller that handles the refusal and goes on is answered by the commit, which validates and
+   * indexes again a record assigned after its last accepted save (#12612): it is refused while the record holds the refused value, and
+   * goes through once the caller has put it right. The record is marked here because a value changed in place, an item added to a list
+   * of the record, is no assignment: the commit did not look at it, and stored a list above its {@code MAX} (issue #13169).
    */
   private void countRefusedUpdateOfQueuedRecord(final Record record) {
     final TransactionContext tx = getTransactionIfExists();
-    if (tx != null && tx.isActive() && tx.isQueuedInstance(record))
+    if (tx != null && tx.isActive() && tx.isQueuedInstance(record)) {
       tx.countCompletedRecordWrite();
+      if (record instanceof MutableDocument document)
+        document.markAssignedAfterSave();
+    }
+  }
+
+  /**
+   * A before-update listener that throws refuses the update as one that returns {@code false} does, and the commit cannot find out as it
+   * does for a constraint: it does not ask the listeners again. A direct caller has no savepoint to take the record back to, so the
+   * commit is refused here (issue #13169). A statement is taken back to its savepoint when it fails with this; one that goes on (a
+   * function that catches the failure), or that cannot be taken back exactly, is refused its commit when it ends.
+   */
+  private void failedListenerOfQueuedRecordDoomsCommit(final Record record, final Throwable cause) {
+    final TransactionContext tx = getTransactionIfExists();
+    if (tx == null || !tx.isActive() || !tx.isQueuedInstance(record))
+      return;
+    final StatementSavepoint statement = tx.getActiveStatement();
+    if (statement != null)
+      statement.nestedStatementFailed(cause);
+    else
+      tx.setRollbackOnly("a before-update listener failed on the update of record " + record.getIdentity() + " ("
+          + cause.getClass().getSimpleName() + "), which the transaction had already updated, and the transaction has no savepoint to take "
+          + "it back to");
   }
 
   /**

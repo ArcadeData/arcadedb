@@ -8300,7 +8300,8 @@ public class TransactionContext implements Transaction {
    * <p>
    * Costs a flag read per updated record: only a record a property was assigned to since its save is diffed (see {@link
    * MutableDocument#isAssignedAfterSave}), so the common update, set and save, pays nothing. A container changed in place and not
-   * assigned is not seen, as everywhere else: it has to be saved.
+   * assigned is not seen, as everywhere else: it has to be saved. One whose save was refused is seen (issue #13169): the refused save
+   * marks the record.
    * <p>
    * The same records are validated against their schema first (issue #12612): the save validated the values the record held then, and
    * the commit writes the ones it holds now, so a value over a MAX, a mandatory property removed or a READONLY one changed after the save
