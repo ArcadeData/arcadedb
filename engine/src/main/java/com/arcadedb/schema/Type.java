@@ -418,6 +418,29 @@ public enum Type {
   }
 
   /**
+   * Issue #16391.
+   * <p>
+   * The day a text compared with a DATE property names, when the DATE is held as a {@code java.util.Date} or a {@code Calendar}:
+   * the UTC midnight such a property stores for the same text and reads back, so a record written with a text is found by that
+   * text. It is the reading of a write ({@link #convert(Database, Object, Class, Property)} with a DATE property): the patterns of
+   * the schema, a text that is an integral number as the count of days a DATE reads, a text with an offset as the UTC day of its
+   * instant, and a time of day cut away. Read as a DATETIME is, at the midnight of the default time zone of the JVM, the text
+   * equalled no record off UTC, and a range missed or took the day itself.
+   *
+   * @return the day, or null when the text is no date or names a day a {@code Date} cannot hold
+   */
+  public static Date dateDayOfTextOrNull(final Database database, final String text) {
+    try {
+      if (FileUtils.isLong(text))
+        // the milliseconds of a day are cut to the day, as the record stores them
+        return new Date(DateUtils.dateNumberToEpochDays(Long.parseLong(text)) * DateUtils.MS_IN_A_DAY);
+      return dayWrittenAsDate(database, text);
+    } catch (final IllegalArgumentException | DateTimeException e) {
+      return null;
+    }
+  }
+
+  /**
    * True when {@code property} is a DATE column: a number written into it is a count of epoch days (or the milliseconds of a UTC
    * midnight) whatever Java class the DATE is held as, not the epoch milliseconds a {@code java.util.Date}, {@code Calendar} or
    * {@code LocalDateTime} target reads for a DATETIME (issue #10910).

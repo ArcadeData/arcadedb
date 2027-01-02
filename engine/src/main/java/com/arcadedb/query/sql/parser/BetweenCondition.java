@@ -29,6 +29,7 @@ import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.DateUtils;
 
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.List;
 import java.util.Map;
 
@@ -53,19 +54,21 @@ public class BetweenCondition extends BooleanExpression {
    */
   private transient volatile ConstantCallOperand lowerOperand;
   private transient volatile ConstantCallOperand upperOperand;
+  /** The property the first operand reads, asked when a bound is a text compared with a date (issue #16391). Built at first use. */
+  private transient volatile DateDayOperand      firstDay;
 
   public BetweenCondition() {
   }
 
   @Override
   public Boolean evaluate(final Identifiable currentRecord, final CommandContext context) {
-    return evaluate(first.execute(currentRecord, context), boundOperand(true).execute(currentRecord, context),
+    return evaluate(currentRecord, first.execute(currentRecord, context), boundOperand(true).execute(currentRecord, context),
         boundOperand(false).execute(currentRecord, context), context);
   }
 
   @Override
   public Boolean evaluate(final Result currentRecord, final CommandContext context) {
-    return evaluate(first.execute(currentRecord, context), boundOperand(true).execute(currentRecord, context),
+    return evaluate(currentRecord, first.execute(currentRecord, context), boundOperand(true).execute(currentRecord, context),
         boundOperand(false).execute(currentRecord, context), context);
   }
 
@@ -96,9 +99,32 @@ public class BetweenCondition extends BooleanExpression {
    * and a side that is false still decides the result, so {@code 1 BETWEEN 5 AND NULL} is false while
    * {@code 7 BETWEEN 5 AND NULL} is unknown (issue #8979).
    */
-  private Boolean evaluate(final Object firstValue, Object secondValue, Object thirdValue, final CommandContext context) {
+  private Boolean evaluate(final Object currentRecord, Object firstValue, Object secondValue, Object thirdValue,
+      final CommandContext context) {
     if (firstValue == null)
       return null;
+
+    // A text bound of a DATE property held as a java.util.Date or a Calendar is the day it names (issue #16391)
+    final boolean lowerIsDay = DateDayOperand.applies(firstValue, secondValue);
+    if (lowerIsDay || DateDayOperand.applies(firstValue, thirdValue)) {
+      final DateDayOperand current = firstDay;
+      final DateDayOperand day = DateDayOperand.of(current, first);
+      if (day != current)
+        firstDay = day;
+      if (lowerIsDay)
+        secondValue = day.dayOf(currentRecord, secondValue, isBoundConstant(true) ? boundConversion(context, true) : null, context);
+      if (DateDayOperand.applies(firstValue, thirdValue))
+        thirdValue = day.dayOf(currentRecord, thirdValue, isBoundConstant(false) ? boundConversion(context, false) : null, context);
+    }
+    // A java.util.Calendar is its instant, as = and the index key read it: its runtime class GregorianCalendar is no conversion
+    // target, so a bound was never converted to it and the scan answered no row where the index answered the record
+    if (firstValue instanceof Calendar calendar) {
+      firstValue = calendar.getTime();
+      if (secondValue instanceof Calendar bound)
+        secondValue = bound.getTime();
+      if (thirdValue instanceof Calendar bound)
+        thirdValue = bound.getTime();
+    }
 
     // A bound with no defined ordering against firstValue (e.g. a non-numeric String bound on a numeric column)
     // makes the comparison undefined, not an error: report "not between" rather than let the raw conversion

@@ -896,12 +896,40 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
 
   /** One key converted to the class of its key type and nothing more: what {@link #convertKey} does to any key but a STRING. */
   public static Object convertToKeyType(final DatabaseInternal database, final Object key, final byte keyType) {
+    final Object day = dayOfTextKey(database, key, keyType);
+    if (day != null)
+      return day;
     final Object converted = Type.convertIndexKeyOrNull(database, key, BinaryTypes.getClassFromType(keyType));
     return switch (keyType) {
       case BinaryTypes.TYPE_DATETIME, BinaryTypes.TYPE_DATETIME_SECOND, BinaryTypes.TYPE_DATETIME_MICROS, BinaryTypes.TYPE_DATETIME_NANOS ->
           inUtc(converted);
       default -> converted;
     };
+  }
+
+  /**
+   * Issue #16391.
+   * <p>
+   * The key of a text looked up in, or written to, a DATE key held as a {@code java.util.Date} or a {@code Calendar}: the day the
+   * text names ({@link Type#dateDayOfTextOrNull}), which is the key a record written with the same text is stored under. Converted
+   * with no property, as every other key is, the text was the midnight of the default time zone of the JVM: off UTC it equalled no
+   * key, and a range bound stood before or after the midnight the keys are. Only a text is read so: a key that is a date already
+   * keeps its time of day, and 10:00 of a day finds no record ({@link #toWrittenKey}).
+   *
+   * @return the key, or null when this is no such key or the text is no date, which is converted as any other key is
+   */
+  public static Object dayOfTextKey(final DatabaseInternal database, final Object key, final byte keyType) {
+    if (keyType != BinaryTypes.TYPE_DATE || !(key instanceof String text))
+      return null;
+    final Class<?> keyClass = BinaryTypes.getClassFromType(keyType);
+    if (keyClass != Date.class && keyClass != Calendar.class)
+      return null;
+    final Date day = Type.dateDayOfTextOrNull(database, text);
+    if (day == null || keyClass == Date.class)
+      return day;
+    final Calendar utc = new GregorianCalendar(UTC);
+    utc.setTimeInMillis(day.getTime());
+    return utc;
   }
 
   /**

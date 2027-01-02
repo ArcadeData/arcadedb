@@ -30,10 +30,13 @@ import com.arcadedb.query.sql.executor.QueryOperatorEquals;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Type;
 
 import java.lang.reflect.Array;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Collection;
+import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -69,6 +72,9 @@ public class InCondition extends BooleanExpression {
   /** Answered by {@link #singleRowValue} for a row that wraps a record or holds zero or several properties. */
   static final Object NOT_A_SINGLE_VALUE_ROW = new Object();
 
+  /** Answered by {@link #evaluateAsDays} when the right-hand side is not read as days: the condition is evaluated as it is. */
+  private static final Object NO_DAYS = new Object();
+
   /** A list of sub-query rows shorter than this is scanned: a probe costs more to build than the scan it saves. */
   private static final int ROWS_PROBE_MIN_SIZE = 32;
 
@@ -83,6 +89,11 @@ public class InCondition extends BooleanExpression {
 
   /** Lazily assigned on the first row that can use the memo; see {@link #constantRightHandSide}. */
   private volatile String memoKey;
+
+  /** Lazily assigned key of the per-execution memo of {@link #textsAsDays}. */
+  private volatile String daysKey;
+  /** The property the left operand reads, asked when it is compared with a text as a date (issue #16391). Built at first use. */
+  private transient volatile DateDayOperand leftDay;
 
   /** Lazily assigned key of {@link #operandIsSearched}'s per-execution memo. */
   private volatile String searchedKey;
@@ -127,12 +138,14 @@ public class InCondition extends BooleanExpression {
     if (membership != null) {
       if (membership.getRightValue() == null)
         return null;
-      result = membership.evaluate(leftVal);
+      final Object asDays = evaluateAsDays(currentRecord, leftVal, membership.getRightValue(), true, context);
+      result = asDays != NO_DAYS ? (Boolean) asDays : membership.evaluate(leftVal);
     } else {
       final Object rightVal = evaluateRight(currentRecord, context);
       if (rightVal == null)
         return null;
-      result = evaluateAgainst(leftVal, rightVal, context);
+      final Object asDays = evaluateAsDays(currentRecord, leftVal, rightVal, false, context);
+      result = asDays != NO_DAYS ? (Boolean) asDays : evaluateAgainst(leftVal, rightVal, context);
     }
 
     if (result == null)
@@ -167,17 +180,123 @@ public class InCondition extends BooleanExpression {
     if (membership != null) {
       if (membership.getRightValue() == null)
         return null;
-      result = membership.evaluate(leftVal);
+      final Object asDays = evaluateAsDays(currentRecord, leftVal, membership.getRightValue(), true, context);
+      result = asDays != NO_DAYS ? (Boolean) asDays : membership.evaluate(leftVal);
     } else {
       final Object rightVal = evaluateRight(currentRecord, context);
       if (rightVal == null)
         return null;
-      result = evaluateAgainst(leftVal, rightVal, context);
+      final Object asDays = evaluateAsDays(currentRecord, leftVal, rightVal, false, context);
+      result = asDays != NO_DAYS ? (Boolean) asDays : evaluateAgainst(leftVal, rightVal, context);
     }
 
     if (result == null)
       return null;
     return not != result;
+  }
+
+  /**
+   * Issue #16391.
+   * <p>
+   * The membership of the value of a DATE property held as a {@code java.util.Date} or a {@code Calendar} in a right-hand side that
+   * holds a text: each text is read as the day it names, see {@link DateDayOperand}. {@link #NO_DAYS} when there is nothing to read
+   * so, which is every other case and costs it two type tests.
+   * <p>
+   * The days of a right-hand side that needs no record are read once for the instance handed in, which is the same on every record
+   * for a literal list, a parameter and a sub-query lifted into a LET (the identity of such a list stands for its contents, see
+   * {@link RowsProbe}); one that reads the record is read again on every record. A
+   * constant one is also indexed into an {@link InListMembership}, as the list itself is, so a text of it that is no date is
+   * converted once per execution and not once per record.
+   *
+   * @param currentRecord the row the condition is evaluated on, an {@link Identifiable} or a {@link Result}
+   * @param constant      whether the right-hand side is a literal or a parameter, and so has an {@link InListMembership}
+   * @return a Boolean, null for unknown, or {@link #NO_DAYS}
+   */
+  private Object evaluateAsDays(final Object currentRecord, final Object leftVal, final Object rightVal, final boolean constant,
+      final CommandContext context) {
+    if (!(leftVal instanceof Date || leftVal instanceof Calendar) || context == null)
+      return NO_DAYS;
+
+    String key = daysKey;
+    if (key == null) {
+      // A benign race: see memoKey
+      key = "$IN$D" + MEMO_KEY_SEQUENCE.incrementAndGet();
+      daysKey = key;
+    }
+    DaysOfTexts state = (DaysOfTexts) context.getCachedValue(key);
+    if (state == null) {
+      state = new DaysOfTexts();
+      context.setCachedValue(key, state);
+    }
+    // Only a right-hand side that needs no record is kept by its instance: a list read from the record, or built from it, can be
+    // the same instance with other items on the next record
+    final boolean stable = constant || isRightRecordFree(context);
+    DaysOfList known = stable ? state.known : null;
+    if (known != null && known.source == rightVal && known.days == null) // NOPMD: by identity, the list of the execution
+      // the list holds no text that names a day
+      return NO_DAYS;
+
+    final DateDayOperand current = leftDay;
+    final DateDayOperand day = DateDayOperand.of(current, left);
+    if (day != current)
+      leftDay = day;
+    if (!day.readsDate(currentRecord, state.declarations))
+      return NO_DAYS;
+
+    if (known == null || known.source != rightVal) { // NOPMD: by identity, as above
+      final Object days = daysOf(rightVal, context.getDatabase());
+      known = new DaysOfList(rightVal, days,
+          days != null && constant ? InListMembership.build(days, operandIsSearched(context), context.getDatabase()) : null);
+      if (stable)
+        state.known = known;
+    }
+    if (known.days == null)
+      return NO_DAYS;
+    if (known.membership != null)
+      return known.membership.evaluate(leftVal);
+    return evaluateExpressionThreeValued(leftVal, known.days, comparesByValue(context), null, context.getDatabase());
+  }
+
+  /** What an execution keeps for {@link #evaluateAsDays}. */
+  private static final class DaysOfTexts {
+    /** Keeps the answer of the last type asked whether it declares the property a DATE. */
+    final ConstantOperandConversion declarations = new ConstantOperandConversion();
+    volatile DaysOfList             known;
+  }
+
+  /**
+   * The days of one right-hand side: {@code days} is null when it holds no text that names a day, and {@code membership} is the
+   * index of the days of a constant one. Immutable, so a reader finds a right-hand side with its days or not at all.
+   */
+  private record DaysOfList(Object source, Object days, InListMembership membership) {
+  }
+
+  /**
+   * {@code rightVal} with each of its texts that names a day replaced by that day, or null when it holds no such text. The row of a
+   * sub-query that stands for one value ({@link #subQueryRowScalar}) is read as that value, as the comparison reads it.
+   */
+  private static Object daysOf(final Object rightVal, final Database database) {
+    if (rightVal instanceof String text)
+      return Type.dateDayOfTextOrNull(database, text);
+    if (!(rightVal instanceof Collection<?>) && !MultiValue.isSequenceArray(rightVal))
+      return null;
+
+    List<Object> days = null;
+    int index = 0;
+    for (final Object item : MultiValue.getMultiValueIterable(rightVal, false)) {
+      final Object day = subQueryRowScalar(item) instanceof String text ? Type.dateDayOfTextOrNull(database, text) : null;
+      if (day != null && days == null) {
+        // the first day: the items before it are kept as they are
+        days = new ArrayList<>(MultiValue.getSize(rightVal));
+        final Iterator<?> before = MultiValue.getMultiValueIterable(rightVal, false).iterator();
+        for (int i = 0; i < index; ++i)
+          days.add(before.next());
+      }
+      if (days != null)
+        days.add(day != null ? day : item);
+      ++index;
+    }
+    return days;
   }
 
   /**
