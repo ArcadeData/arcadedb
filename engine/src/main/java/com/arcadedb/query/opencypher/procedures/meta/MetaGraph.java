@@ -91,13 +91,24 @@ public class MetaGraph extends AbstractMetaProcedure {
 
   @Override
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
+    // Validated as a map; for meta.graph unused, as APOC answers the whole graph whatever includeLabels/includeRels say
+    final MetaConfig config = config(args);
+    return execute(context, narrowsByConfig() ? config : null);
+  }
+
+  /** Whether the config narrows the answer: not for {@code meta.graph}, as in APOC; for {@link MetaSubGraph} it does. */
+  boolean narrowsByConfig() {
+    return false;
+  }
+
+  private Stream<Result> execute(final CommandContext context, final MetaConfig filter) {
     final Database database = context.getDatabase();
-    // Validated as a map, otherwise unused: APOC answers the whole graph whatever includeLabels/includeRels say
-    optionalMapArg(args, 0, "config");
     final MetaGraphCounts counts = new MetaGraphCounts(database, new MetaLabels(database), false, newWorkGuard(context));
 
     final Map<String, Vertex> nodesByLabel = new LinkedHashMap<>();
     for (final Map.Entry<String, Long> label : counts.labels.entrySet()) {
+      if (filter != null && !filter.acceptsLabel(label.getKey()))
+        continue;
       final Map<String, Object> properties = new LinkedHashMap<>();
       properties.put("name", label.getKey());
       properties.put("count", label.getValue());
@@ -107,6 +118,8 @@ public class MetaGraph extends AbstractMetaProcedure {
     final List<Edge> relationships = new ArrayList<>();
     for (final Map.Entry<String, Map<String, Map<String, Long>>> type : counts.between.entrySet()) {
       final String typeName = type.getKey();
+      if (filter != null && !filter.includesRelType(typeName))
+        continue;
       for (final Map.Entry<String, Map<String, Long>> start : type.getValue().entrySet())
         for (final String endLabel : start.getValue().keySet()) {
           final Vertex from = nodesByLabel.get(start.getKey());
