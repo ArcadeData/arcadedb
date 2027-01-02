@@ -84,6 +84,11 @@ public final class FailPoints {
    * read the dirty generation it may have to restore, before any other of its state changes (issue #14339). Reached by every frame.
    */
   public static final String SCHEMA_FRAME_AFTER_CLAIM    = "schema.frame.afterClaim";
+  /**
+   * A schema load is about to read {@code schema.json}: the schema reports itself as being read from file to the loading thread, and
+   * nothing of the new generation is published (issue #16274). Reached by every load, the open of a database included.
+   */
+  public static final String SCHEMA_READING_CONFIGURATION = "schema.readingConfiguration";
   /** An index a truncate dropped is about to be created again from its definition, once per definition tried (issue #14339). */
   public static final String SCHEMA_BEFORE_PENDING_INDEX_REBUILD = "schema.beforePendingIndexRebuild";
   /**
