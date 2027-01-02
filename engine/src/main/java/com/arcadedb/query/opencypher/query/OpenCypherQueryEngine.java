@@ -1648,7 +1648,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
       for (final String propName : ownedMandatory)
         type.getProperty(propName).setMandatory(false);
       for (final String propName : declared)
-        CypherConstraintRegistry.undeclareIfUnused(type, propName);
+        CypherConstraintRegistry.undeclareKeepingIndexes(type, propName);
       if (replacedIndex != null)
         replacedIndex.create(schema, restore -> restore.withReplayOfOwnIndex(true));
     } catch (final RuntimeException undoFailure) {

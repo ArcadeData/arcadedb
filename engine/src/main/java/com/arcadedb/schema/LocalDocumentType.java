@@ -2671,6 +2671,104 @@ public class LocalDocumentType implements DocumentType {
     }, () -> -sizeOfProperty(propertyName));
   }
 
+  /**
+   * Removes the declaration of a property and leaves its indexes in place, over a property that is not declared any more: what dropping
+   * an openCypher type constraint asks for, where SQL {@code DROP PROPERTY} refuses (issue #15553). An index built before the property
+   * was declared keys it as text and stays as it is. One built over the declaration has keys of its type, which no value of another type
+   * fits: it is built again with the text keys an undeclared property has.
+   * <p>
+   * Refused as {@link #dropProperty} refuses it, except for the key indexes (LSM_TREE, HASH) and the full-text ones, which are the kinds
+   * an undeclared property can have. An index that cannot be built again is put back as it was, with the declaration, and the call fails.
+   * Everything runs in one frame, as the replacement of an index does: under the write lock, and as one schema entry under HA.
+   *
+   * @return the property removed, {@code null} if the type does not declare it
+   */
+  public Property dropPropertyKeepingIndexes(final String propertyName) {
+    checkForSchemaMutation();
+
+    final RuntimeException[] refusal = new RuntimeException[1];
+    final Property removed;
+    // before the frame: a build asked inside it would wait for the async workers the frame keeps from committing (issue #12375)
+    try (final AsyncQuiesce asyncPaused = ((DatabaseInternal) schema.getDatabase()).quiesceAsync()) {
+      removed = recordFileChanges(() -> {
+        final Property declaration = properties.get(propertyName);
+        if (declaration == null)
+          return null;
+
+        final List<TypeIndex> indexes = new ArrayList<>();
+        final List<PendingIndexRebuild> typed = new ArrayList<>();
+        for (final TypeIndex index : getAllIndexes(true))
+          if (index.getPropertyNames().contains(propertyName))
+            indexes.add(index);
+        for (final TypeIndex index : getSubTypeIndexesOnProperty(propertyName))
+          if (!indexes.contains(index))
+            indexes.add(index);
+        for (final TypeIndex index : indexes) {
+          final Schema.INDEX_TYPE kind = index.getType();
+          if (kind != Schema.INDEX_TYPE.LSM_TREE && kind != Schema.INDEX_TYPE.HASH && kind != Schema.INDEX_TYPE.FULL_TEXT)
+            throw new SchemaException("Cannot remove the declaration of the property '" + name + "." + propertyName + "' because the "
+                + kind + " index '" + index.getName() + "' needs it");
+          // the definition is taken while the property is declared: afterwards it would record the type of the keys as the one to keep
+          if (kind != Schema.INDEX_TYPE.FULL_TEXT && index.getKeyTypes()[index.getPropertyNames().indexOf(propertyName)] != Type.STRING)
+            typed.add(PendingIndexRebuild.of(index));
+        }
+        checkPropertyCanBeDropped(propertyName, indexes);
+
+        removeProperty(propertyName);
+        // a type that still reads the declaration of a super type keeps the keys of that one
+        typed.removeIf(index -> schema.getType(index.typeName()).getPolymorphicPropertyIfExists(propertyName) != null);
+        boolean dropped = false;
+        try {
+          dropIndexesOf(typed);
+          dropped = true;
+          createIndexesOf(typed);
+        } catch (final RuntimeException e) {
+          properties.put(propertyName, declaration);
+          if (declaration.isExternal())
+            ownExternalPropertyCount.incrementAndGet();
+          setPropertyHasDefault(propertyName, declaration.getDefaultValueDefinition() != null);
+          schema.typesChanged();
+          try {
+            // a refused drop (an index being compacted) took nothing away
+            if (dropped) {
+              dropIndexesOf(typed);
+              createIndexesOf(typed);
+            }
+          } catch (final RuntimeException restoreFailure) {
+            e.addSuppressed(restoreFailure);
+            LogManager.instance().log(this, Level.SEVERE,
+                "Cannot put back the indexes on the property '%s.%s' after its declaration could not be removed", restoreFailure, name,
+                propertyName);
+          }
+          // raised once the frame is over, so a replicated one publishes what is in place instead of failing on it (issue #10569)
+          refusal[0] = e;
+          return null;
+        }
+        return declaration;
+      }, () -> -sizeOfProperty(propertyName));
+    }
+    if (refusal[0] != null)
+      throw refusal[0];
+    return removed;
+  }
+
+  /** Drops the indexes of these definitions, those still there: all of them or none. */
+  private void dropIndexesOf(final List<PendingIndexRebuild> definitions) {
+    final List<String> existing = new ArrayList<>(definitions.size());
+    for (final PendingIndexRebuild definition : definitions) {
+      final TypeIndex index = schema.getType(definition.typeName()).getIndexByProperties(definition.propertyNames(), definition.indexType());
+      if (index != null)
+        existing.add(index.getName());
+    }
+    schema.dropIndexes(existing);
+  }
+
+  /** Creates the indexes of these definitions with the key types their properties have now. */
+  private void createIndexesOf(final List<PendingIndexRebuild> definitions) {
+    for (final PendingIndexRebuild definition : definitions)
+      definition.create(schema, builder -> builder.withReplayOfOwnIndex(true));
+  }
+
   /** Removes the property, once {@link #checkPropertyCanBeDropped} let it go. Runs inside a {@link #recordFileChanges} frame. */
   private Property removeProperty(final String propertyName) {
     final Property removed = properties.remove(propertyName);

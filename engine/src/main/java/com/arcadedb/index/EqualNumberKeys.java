@@ -81,7 +81,7 @@ public final class EqualNumberKeys {
           return null;
       }
       if (i >= keyTypes.length || keyTypes[i] != Type.STRING
-          || !LSMTreeIndexAbstract.isUndeclaredProperty(database, index.getTypeName(), index.getPropertyNames(), i))
+          || !LSMTreeIndexAbstract.isKeyedAsUndeclared(database, index.getTypeName(), index.getPropertyNames(), i))
         continue;
       final Number other = equalNumberOf((Number) key[i]);
       if (other == null)
@@ -111,7 +111,7 @@ public final class EqualNumberKeys {
 
   private static boolean isUndeclared(final DatabaseInternal database, final TypeIndex index, final Type[] keyTypes, final int i) {
     return i < keyTypes.length && keyTypes[i] == Type.STRING
-        && LSMTreeIndexAbstract.isUndeclaredProperty(database, index.getTypeName(), index.getPropertyNames(), i);
+        && LSMTreeIndexAbstract.isKeyedAsUndeclared(database, index.getTypeName(), index.getPropertyNames(), i);
   }
 
   /** Whether an item of a stored key can have an {@link #equalTextOf equal text}, judged from its length and its digits only. */
