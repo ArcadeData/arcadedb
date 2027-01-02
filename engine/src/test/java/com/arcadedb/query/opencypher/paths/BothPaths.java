@@ -652,16 +652,19 @@ public final class BothPaths {
       ordered |= listsAreOrdered(body);
       if (legacy)
         return PhysicalPlan.ofSegments(Map.of());
-      final PhysicalPlan plan = planNow(database, body, parameters, seedNames, seedsGlobal, readsViews);
-      for (int i = 0; i < body.getClausesInOrder().size() && !planned; i++)
-        planned = plan.getSegment(i) != null;
-      return plan;
+      return noted(planNow(database, body, parameters, seedNames, seedsGlobal, readsViews), body);
     }
 
     @Override
     public PhysicalPlan planCountPart(final DatabaseInternal database, final CypherStatement part, final Map<String, Object> parameters,
         final boolean readsViews) {
-      return legacy ? PhysicalPlan.ofSegments(Map.of()) : super.planCountPart(database, part, parameters, readsViews);
+      return legacy ? PhysicalPlan.ofSegments(Map.of()) : noted(super.planCountPart(database, part, parameters, readsViews), part);
+    }
+
+    private PhysicalPlan noted(final PhysicalPlan plan, final CypherStatement body) {
+      for (int i = 0; i < body.getClausesInOrder().size() && !planned; i++)
+        planned = plan.getSegment(i) != null;
+      return plan;
     }
   }
 

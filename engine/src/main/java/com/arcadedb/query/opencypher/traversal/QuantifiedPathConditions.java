@@ -499,10 +499,11 @@ public final class QuantifiedPathConditions {
         return true;
       final ResultInternal scope = copyOf(row);
       for (int i = 0; i < repetitions; i++) {
-        for (final String name : nodeNames)
-          scope.setProperty(name, element(row, name, i));
-        for (final String name : relationshipNames)
-          scope.setProperty(name, element(row, name, i));
+        // Under the names the query wrote: on the row they can be those of another group, whose lists they stay
+        for (int node = 0; node < nodeNames.length; node++)
+          bind(scope, conditions.nodes.get(node).getVariable(), row, nodeNames[written(node, nodeNames)], i);
+        for (int hop = 0; hop < relationshipNames.length; hop++)
+          bind(scope, conditions.relationships.get(hop).getVariable(), row, relationshipNames[written(hop, relationshipNames)], i);
         for (final Condition condition : conditions.afterTheWalk) {
           final Document record = condition.node() >= 0 ? element(row, nodeNames[written(condition.node(), nodeNames)], i) :
               condition.relationship() >= 0 ? element(row, relationshipNames[written(condition.relationship(), relationshipNames)], i) : null;
@@ -511,6 +512,11 @@ public final class QuantifiedPathConditions {
         }
       }
       return true;
+    }
+
+    private static void bind(final ResultInternal scope, final String variable, final Result row, final String list, final int repetition) {
+      if (variable != null && !variable.isEmpty())
+        scope.setProperty(variable, element(row, list, repetition));
     }
 
     private int written(final int index, final String[] names) {

@@ -213,7 +213,12 @@ class CypherMatchLastRoutesTest extends TestHelper {
       "MATCH (a:A {id: %d})((m)-[r:R]->(n)){1,2}(b)((m)-[r:R]->(n) WHERE n.x > 0){1,2}(c) RETURN b, c, m, r, n | MATCH (a:A {id: %d})((k)-[q:R]->(l)){1,2}(b)((m)-[r:R]->(n) WHERE n.x > 0){1,2}(c) RETURN b, c, m, r, n",
       "MATCH (a:A {id: %d})((m)-[r:R]->(n)){1,2}(b)((m)-[t:R]->(o)){1,2}(c) WHERE size(m) = 2 RETURN b, c, m, r, n | MATCH (a:A {id: %d})((k)-[r:R]->(n)){1,2}(b)((m)-[t:R]->(o)){1,2}(c) WHERE size(m) = 2 RETURN b, c, m, r, n",
       "MATCH p = (a:A {id: %d})((m)-[r:R]->(n)){1,2}(b)((m)-[r:R]->(n)){1,1}(c) RETURN p, r | MATCH p = (a:A {id: %d})((k)-[q:R]->(l)){1,2}(b)((m)-[r:R]->(n)){1,1}(c) RETURN p, r",
-      "MATCH (a:A {id: %d}) OPTIONAL MATCH (a)((m)-[r:R]->(n)){1,2}(b)((m)-[r:T]->(n)){1,1}(c) RETURN a, b, c, r | MATCH (a:A {id: %d}) OPTIONAL MATCH (a)((k)-[q:R]->(l)){1,2}(b)((m)-[r:T]->(n)){1,1}(c) RETURN a, b, c, r" })
+      "MATCH (a:A {id: %d}) OPTIONAL MATCH (a)((m)-[r:R]->(n)){1,2}(b)((m)-[r:T]->(n)){1,1}(c) RETURN a, b, c, r | MATCH (a:A {id: %d}) OPTIONAL MATCH (a)((k)-[q:R]->(l)){1,2}(b)((m)-[r:T]->(n)){1,1}(c) RETURN a, b, c, r",
+      // walked from the right end: the group written last binds the name first
+      "MATCH (a)((x)-[r:R]-(y)){1,1}(b)((m)-[r:R]-(n)){1,1}(c:A {id: %d}) RETURN a, b, c | MATCH (a)((x)-[q:R]-(y)){1,1}(b)((m)-[r:R]-(n)){1,1}(c:A {id: %d}) RETURN a, b, c",
+      // a condition of the first group that waits for a node bound after the second
+      "MATCH (a:A {id: %d})((x)-[r:R]->(y) WHERE r.w = d.x){1,1}(b)((m)-[r:R]->(n)){1,1}(c)-[:T]->(d) RETURN a, b, c, d, r | MATCH (a:A {id: %d})((x)-[q:R]->(y) WHERE q.w = d.x){1,1}(b)((m)-[r:R]->(n)){1,1}(c)-[:T]->(d) RETURN a, b, c, d, r",
+      "MATCH (a:A {id: %d})((m)-[q:R]->(n) WHERE m.x <= d.x){1,2}(b)((m)-[r:R]->(n)){1,1}(c)-[:T]->(d) RETURN b, c, d, m, n | MATCH (a:A {id: %d})((k)-[q:R]->(l) WHERE k.x <= d.x){1,2}(b)((m)-[r:R]->(n)){1,1}(c)-[:T]->(d) RETURN b, c, d, m, n" })
   void aGroupNameBoundTwice(final String twice, final String once) {
     boolean anyRow = false;
     for (int id = 0; id < NODES; id += 2)
@@ -333,7 +338,8 @@ class CypherMatchLastRoutesTest extends TestHelper {
 
   private List<String> assertPlannedRows(final String query, final List<String> expected) {
     final Outcome outcome = BothPaths.compare((DatabaseInternal) database, query, Map.of());
-    assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isNotEqualTo(Verdict.NOT_OPTIMIZED);
+    assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail())
+        .isNotIn(Verdict.NOT_OPTIMIZED, Verdict.OPTIMIZER_FAILED, Verdict.BOTH_FAILED);
     assertThat(rows(database.query("opencypher", query))).as(query).isEqualTo(expected);
     return expected;
   }

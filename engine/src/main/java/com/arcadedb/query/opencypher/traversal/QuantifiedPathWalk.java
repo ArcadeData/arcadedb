@@ -188,7 +188,8 @@ public final class QuantifiedPathWalk {
     final Set<String> before = new HashSet<>(relationshipsBoundBefore);
     before.remove(names.end());
     before.remove(names.path());
-    group.getGroupVariables().forEach(before::remove);
+    // A name of the group this walk does not bind is the list of another group of the clause, whose relationships are taken
+    before.removeAll(lists.names());
     this.relationshipsBoundBefore = before;
 
     final List<NodePattern> nodes = group.getInnerPattern().getNodes();
