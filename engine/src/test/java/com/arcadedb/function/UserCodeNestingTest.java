@@ -218,6 +218,38 @@ class UserCodeNestingTest extends TestHelper {
     assertThat(refused.getMessage()).doesNotContain("Error on execution");
   }
 
+  @Test
+  void aJavaScriptFunctionThatCallsItselfByNameIsRefusedAtTheBound() {
+    database.command("sql", "DEFINE FUNCTION js.guest 'return n <= 0 ? 0 : 1 + guest(n - 1)' PARAMETERS [n] LANGUAGE js").close();
+
+    final Throwable refused = catchThrowable(() -> {
+      try (final ResultSet rs = database.query("sql", "SELECT `js.guest`(60) AS r")) {
+        rs.next();
+      }
+    });
+
+    assertThat(refused).isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining("JavaScript function 'guest'").hasMessageContaining("nested 20 deep");
+
+    // within the bound it runs, and the depth is back to zero for the next call
+    for (int run = 0; run < 3; run++)
+      try (final ResultSet rs = database.query("sql", "SELECT `js.guest`(15) AS r")) {
+        assertThat(((Number) rs.next().getProperty("r")).intValue()).isEqualTo(15);
+      }
+  }
+
+  @Test
+  void aJavaScriptFunctionThatCallsAnotherByNameCountsALevelForEach() {
+    database.command("sql", "DEFINE FUNCTION js.ping 'return n <= 0 ? 0 : 1 + pong(n - 1)' PARAMETERS [n] LANGUAGE js").close();
+    database.command("sql", "DEFINE FUNCTION js.pong 'return n <= 0 ? 0 : 1 + ping(n - 1)' PARAMETERS [n] LANGUAGE js").close();
+
+    assertThat(catchThrowable(() -> {
+      try (final ResultSet rs = database.query("sql", "SELECT `js.ping`(60) AS r")) {
+        rs.next();
+      }
+    })).isInstanceOf(CommandSemanticException.class).hasMessageContaining("nested 20 deep");
+  }
+
   /**
    * A function that returns an object whose member calls the function again runs the call while the result is converted, after the
    * function returned. The refusal raised that deep is the host exception of a polyglot one, and the conversion tries a member twice
