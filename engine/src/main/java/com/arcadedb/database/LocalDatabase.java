@@ -2390,9 +2390,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         endImplicitTransaction(implicitLevel, success);
       }
     } catch (final RuntimeException | Error e) {
-      // The write handed the record its new content, and without read-your-writes the rollback does not know the record to reload it:
-      // saved again, it would be refused as changed by a concurrent transaction
-      if (!readYourWrites && ((RecordInternal) record).getBuffer() != readImage)
+      // The write handed the record its new content. The rollback reloads the records the transaction cached, which this one may not be
+      // (no read-your-writes, a listener deleted it): saved again, it would be refused as changed by a concurrent transaction
+      if (((RecordInternal) record).getBuffer() != readImage)
         try {
           record.reload();
         } catch (final RuntimeException fromReload) {

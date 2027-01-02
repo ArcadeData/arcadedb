@@ -29,6 +29,7 @@ import com.arcadedb.event.AfterRecordDeleteListener;
 import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.TransactionException;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -152,6 +153,23 @@ class AfterTriggerAutoTransactionRollbackTest extends TestHelper {
     }
   }
 
+  /** The delete takes the record out of the transaction's cache, so the rollback does not reload it. */
+  @Test
+  void recordCanBeSavedAgainAfterAListenerDeletedItAndFailed() {
+    final RID rid = createDocument();
+    database.setAutoTransaction(true);
+
+    final MutableDocument document = rid.asDocument().modify();
+    withUpdateListener(record -> {
+      record.delete();
+      throw new IllegalStateException("refused");
+    }, () -> assertThatThrownBy(() -> document.set("n", 2).save()).isInstanceOf(IllegalStateException.class));
+    assertValue(rid, 1);
+
+    document.set("n", 3).save();
+    assertValue(rid, 3);
+  }
+
   @Test
   void updateListenerWritesInTheSameTransaction() {
     final RID rid = createDocument();
@@ -199,7 +217,8 @@ class AfterTriggerAutoTransactionRollbackTest extends TestHelper {
 
     final Thread other = new Thread(() -> database.transaction(() -> rid.asDocument(true).modify().set("n", 5).save()));
     other.start();
-    other.join();
+    other.join(60_000);
+    assertThat(other.isAlive()).isFalse();
 
     final AtomicInteger calls = new AtomicInteger();
     withUpdateListener(record -> calls.incrementAndGet(), () -> {
@@ -239,8 +258,6 @@ class AfterTriggerAutoTransactionRollbackTest extends TestHelper {
     try {
       assertThatThrownBy(() -> database.newDocument("Doc").set("n", 2).save()).isInstanceOf(TransactionException.class);
       assertThat(database.isTransactionActive()).as("after the create").isFalse();
-      assertThatThrownBy(() -> database.command("sql", "INSERT INTO Doc SET n = 2")).isInstanceOf(TransactionException.class);
-      assertThat(database.isTransactionActive()).as("after the SQL insert").isFalse();
     } finally {
       database.getEvents().unregisterListener(onCreate);
     }
@@ -258,14 +275,57 @@ class AfterTriggerAutoTransactionRollbackTest extends TestHelper {
       database.getEvents().unregisterListener(onDelete);
     }
 
+    assertStored("Doc", 1);
+    assertValue(rid, 1);
+  }
+
+  @Test
+  void refusedCommitOfAStatementLeavesNoTransactionOpen() {
+    createDocument();
+    database.setAutoTransaction(true);
+
+    final AfterRecordCreateListener onCreate = record -> doom();
+    database.getEvents().registerListener(onCreate);
+    try {
+      assertThatThrownBy(() -> database.command("sql", "INSERT INTO Doc SET n = 2")).isInstanceOf(TransactionException.class);
+    } finally {
+      database.getEvents().unregisterListener(onCreate);
+    }
+    assertThat(database.isTransactionActive()).isFalse();
+    assertStored("Doc", 1);
+  }
+
+  @Test
+  void refusedCommitOfAScanLeavesNoTransactionOpen() {
+    createDocument();
+    database.setAutoTransaction(true);
+
     assertThatThrownBy(() -> database.scanType("Doc", false, record -> {
       doom();
       return true;
     })).isInstanceOf(TransactionException.class);
-    assertThat(database.isTransactionActive()).as("after the scan").isFalse();
+    assertThat(database.isTransactionActive()).isFalse();
+  }
 
-    assertStored("Doc", 1);
-    assertValue(rid, 1);
+  @Test
+  void createEdgeIsRolledBack() {
+    database.command("sql", "CREATE VERTEX TYPE V");
+    database.command("sql", "CREATE EDGE TYPE E");
+    final RID[] rids = new RID[2];
+    database.transaction(() -> {
+      rids[0] = database.newVertex("V").save().getIdentity();
+      rids[1] = database.newVertex("V").save().getIdentity();
+    });
+    failingTrigger("CREATE", "E");
+    database.setAutoTransaction(true);
+
+    assertThatThrownBy(() -> rids[0].asVertex().newEdge("E", rids[1].asVertex())).isInstanceOf(TriggerExecutionException.class);
+
+    assertStored("E", 0);
+    database.transaction(() -> {
+      assertThat(rids[0].asVertex(true).countEdges(Vertex.DIRECTION.OUT, "E")).isZero();
+      assertThat(rids[1].asVertex(true).countEdges(Vertex.DIRECTION.IN, "E")).isZero();
+    });
   }
 
   /** A transaction a listener began and never ended is rolled back, and the write itself is committed. */
