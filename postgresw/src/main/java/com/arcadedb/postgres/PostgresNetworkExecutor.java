@@ -2030,7 +2030,7 @@ public class PostgresNetworkExecutor extends Thread {
   private void loadRecords(final Result row) {
     if (row.isElement())
       loadRecord(row.getElement().orElse(null));
-    else
+    else if (!(row instanceof ResultInternal internal) || internal.mayHoldUnloadedValues())
       for (final String name : row.getPropertyNames())
         loadRecord(loadMultiValue(row, name));
   }
