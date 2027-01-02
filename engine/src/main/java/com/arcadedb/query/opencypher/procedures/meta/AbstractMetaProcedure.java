@@ -56,21 +56,37 @@ public abstract class AbstractMetaProcedure implements CypherProcedure {
   }
 
   /**
+   * Whether the nodes that carry no label are examined too, after the labelled ones. APOC's {@code nodeTypeProperties} and
+   * {@code relTypeProperties} go label by label, so they never see such a node (false, the default); Neo4j's own
+   * {@code db.schema.*TypeProperties} read every node, a row with an empty {@code nodeType} for the unlabelled ones, and the
+   * relationships that start at one.
+   */
+  protected boolean includesUnlabelledNodes() {
+    return false;
+  }
+
+  /**
    * Hands {@code action} the nodes APOC's {@code nodeTypeProperties} / {@code relTypeProperties} examine: label by label
    * (the labels {@code config} accepts), every {@link MetaConfig#skipFor}-th node carrying it, with the vertex type it
-   * belongs to. A node with several labels is examined once under each of them, as APOC examines it.
+   * belongs to. A node with several labels is examined once under each of them, as APOC examines it. With
+   * {@code includeUnlabelled} the nodes that carry no label follow, as one more group.
    * <p>
    * The records the sample skips are still walked, but not read: a record's properties are decoded only when it is
    * handed to {@code action}, so the cost of the part of a large label the sample leaves out is the scan alone.
    */
   protected static void forEachSampledNode(final Database database, final MetaLabels labels, final MetaConfig config,
-      final WorkGuard guard, final BiConsumer<VertexType, Record> action) {
-    forEachSampledNode(database, labels, config, guard, (label, type, record) -> action.accept(type, record));
+      final WorkGuard guard, final boolean includeUnlabelled, final BiConsumer<VertexType, Record> action) {
+    final SampledNodeAction sampled = (label, type, record) -> action.accept(type, record);
+    forEachSampledNode(database, labels, config, guard, sampled);
+    if (includeUnlabelled) {
+      guard.check();
+      forEachSampled(database, null, labels.unlabelledTypes(), config, guard, sampled);
+    }
   }
 
   /**
-   * {@link #forEachSampledNode(Database, MetaLabels, MetaConfig, WorkGuard, BiConsumer)} for an action that needs the label
-   * the node is examined under.
+   * {@link #forEachSampledNode(Database, MetaLabels, MetaConfig, WorkGuard, boolean, BiConsumer)} for an action that needs the
+   * label the node is examined under, over the labelled nodes only.
    */
   protected static void forEachSampledNode(final Database database, final MetaLabels labels, final MetaConfig config,
       final WorkGuard guard, final SampledNodeAction action) {
@@ -78,20 +94,25 @@ public abstract class AbstractMetaProcedure implements CypherProcedure {
       if (!config.acceptsLabel(label))
         continue;
       guard.check();
-      final List<VertexType> types = labels.typesCarrying(label);
-      long count = 0L;
-      for (final VertexType type : types)
-        count += database.countType(type.getName(), false);
-      final long skip = config.skipFor(count);
-      long index = 0L;
-      for (final VertexType type : types) {
-        final Iterator<Record> records = database.iterateType(type.getName(), false);
-        while (records.hasNext()) {
-          guard.checkPeriodically((int) index);
-          final Record record = records.next();
-          if (index++ % skip == 0L)
-            action.accept(label, type, record);
-        }
+      forEachSampled(database, label, labels.typesCarrying(label), config, guard, action);
+    }
+  }
+
+  /** Hands {@code action} every {@link MetaConfig#skipFor}-th node of {@code types}, examined under {@code label} (null for none). */
+  private static void forEachSampled(final Database database, final String label, final List<VertexType> types,
+      final MetaConfig config, final WorkGuard guard, final SampledNodeAction action) {
+    long count = 0L;
+    for (final VertexType type : types)
+      count += database.countType(type.getName(), false);
+    final long skip = config.skipFor(count);
+    long index = 0L;
+    for (final VertexType type : types) {
+      final Iterator<Record> records = database.iterateType(type.getName(), false);
+      while (records.hasNext()) {
+        guard.checkPeriodically((int) index);
+        final Record record = records.next();
+        if (index++ % skip == 0L)
+          action.accept(label, type, record);
       }
     }
   }

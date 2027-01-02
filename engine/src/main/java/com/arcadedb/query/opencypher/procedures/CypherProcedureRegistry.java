@@ -32,6 +32,7 @@ import com.arcadedb.query.opencypher.procedures.db.DbIndexFulltextQueryNodes;
 import com.arcadedb.query.opencypher.procedures.db.DbIndexFulltextQueryRelationships;
 import com.arcadedb.query.opencypher.procedures.db.DbIndexVectorQueryNodes;
 import com.arcadedb.query.opencypher.procedures.db.DbIndexVectorQueryRelationships;
+import com.arcadedb.query.opencypher.procedures.db.DbInfo;
 import com.arcadedb.query.opencypher.procedures.db.DbLabels;
 import com.arcadedb.query.opencypher.procedures.db.DbMigrateLegacyTemporals;
 import com.arcadedb.query.opencypher.procedures.db.DbPing;
@@ -125,6 +126,8 @@ import com.arcadedb.query.opencypher.procedures.periodic.PeriodicRepeat;
 import com.arcadedb.query.opencypher.procedures.periodic.PeriodicSubmit;
 import com.arcadedb.query.opencypher.procedures.merge.MergeNode;
 import com.arcadedb.query.opencypher.procedures.merge.MergeRelationship;
+import com.arcadedb.query.opencypher.procedures.meta.DbSchemaNodeTypeProperties;
+import com.arcadedb.query.opencypher.procedures.meta.DbSchemaRelTypeProperties;
 import com.arcadedb.query.opencypher.procedures.meta.MetaGraph;
 import com.arcadedb.query.opencypher.procedures.meta.MetaNodeTypeProperties;
 import com.arcadedb.query.opencypher.procedures.meta.MetaRelTypeProperties;
@@ -452,6 +455,7 @@ public final class CypherProcedureRegistry {
     register(new DbMigrateLegacyTemporals());
     register(new DbRelationshipTypes());
     register(new DbPropertyKeys());
+    register(new DbInfo());
     register(new DbPing());
     register(new DbmsComponents());
     register(new DbmsInfo());
@@ -470,6 +474,8 @@ public final class CypherProcedureRegistry {
     register(new MetaStats());
     register(new MetaNodeTypeProperties());
     register(new MetaRelTypeProperties());
+    register(new DbSchemaNodeTypeProperties());
+    register(new DbSchemaRelTypeProperties());
   }
 
   private static void registerControlProcedures() {

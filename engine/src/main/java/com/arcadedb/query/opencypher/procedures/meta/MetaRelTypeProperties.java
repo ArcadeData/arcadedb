@@ -108,7 +108,7 @@ public class MetaRelTypeProperties extends AbstractMetaProcedure {
     final Map<RelGroup, MetaPropertyProfile> groups = new LinkedHashMap<>();
     // an empty list of types would not narrow the walk: it would read every relationship, so it reads none instead
     if (edgeTypeNames.length > 0)
-      forEachSampledNode(database, labels, config, guard, (type, record) -> {
+      forEachSampledNode(database, labels, config, guard, includesUnlabelledNodes(), (type, record) -> {
         final Vertex vertex = record.asVertex();
         final List<String> sourceLabels = labels.labelsOf(type);
         long read = 0L;
