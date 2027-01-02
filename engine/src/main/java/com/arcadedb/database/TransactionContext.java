@@ -6000,6 +6000,12 @@ public class TransactionContext implements Transaction {
     try {
       publishCommittedPagesInternal(changes);
     } finally {
+      // The modification count moves here, once the pages can be read, on every path that publishes them (issue #13524). The
+      // callers move it themselves, but some do it before the publication (the commit of a replicated database), and what is
+      // remembered across statements about the records of a type would then outlive the commit that changed them. It also
+      // moves when the publication failed halfway, because some of the pages may already be readable.
+      if (embedded != null)
+        embedded.markModified();
       if (corpusDeltas != null)
         corpusDeltas.commitApplyFinished();
     }

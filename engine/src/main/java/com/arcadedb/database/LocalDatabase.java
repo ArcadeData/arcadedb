@@ -911,6 +911,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * write transaction committed, a replicated or recovered transaction applied to the files, and a command (which
    * may be DDL or a bulk operation that bypasses the record paths). Over-counting only costs a memoized result;
    * under-counting serves a stale one, so a NEW write path that bypasses all of these must call this too.
+   * <p>
+   * <b>A path that makes committed content readable calls this AFTER it did, not only before</b> (issue #13524). What is
+   * remembered across statements (that no vertex of a label lacks a key, in the openCypher index-ordered scan) is read from
+   * the committed records at one count and trusted until the count moves: a count that moved only before the pages could be
+   * read would leave it standing over the commit that changed them. {@code TransactionContext.publishCommittedPages} and
+   * {@code TransactionManager.applyChanges} do it for every commit and every replicated or recovered change.
    */
   public void markModified() {
     modificationCount.incrementAndGet();
