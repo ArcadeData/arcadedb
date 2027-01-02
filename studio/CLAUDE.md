@@ -54,7 +54,8 @@ All modules are loaded via `<script>` tags in `index.html` (no ES modules, no im
 8. `studio-graph.js` - Graph setup (owns the graph settings model and the live physics defaults)
 9. `studio-graph-widget.js` - Graph interactions
 10. `studio-graph-physics.js` - Live physics of the graph view (d3-force simulation)
-11. `studio-graph-functions.js` - Graph utilities
+11. `studio-graph-filter.js` - Graph Filters panel: hide/show vertex and edge types and elements by property without leaving the graph
+12. `studio-graph-functions.js` - Graph utilities
 
 ## Server API Integration
 

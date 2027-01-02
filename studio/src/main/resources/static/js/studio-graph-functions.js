@@ -27,6 +27,8 @@ function searchInGraph() {
 
     // One pass over the elements: fetching the element list again at every step is quadratic in the graph's size.
     let matched = globalCy.elements().filter(function (el) {
+      if (graphFilterIsHidden(el)) return false;
+
       let data = el.data();
 
       if (text == data.id) return true;
