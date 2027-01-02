@@ -485,10 +485,6 @@ public final class CypherFunctionRegistry {
     register(new ApocDateToISO8601());
     register(new ApocDateToYears());
     register(new ApocDateConvertFormat());
-    register(new CreateUuidHexToBase64());
-    register(new CreateUuidBase64ToHex());
-    register(new DataUrl());
-    register(new DiffNodes());
   }
 
   private static void registerUtilFunctions() {
@@ -502,6 +498,7 @@ public final class CypherFunctionRegistry {
     register(new UtilSleep());
     register(new UtilValidate());
     register(new UtilValidatePredicate());
+    register(new DataUrl());
   }
 
   private static void registerAggFunctions() {
@@ -525,6 +522,7 @@ public final class CypherFunctionRegistry {
     register(new NodeId());
     register(new NodeRelationshipExists());
     register(new NodeRelationshipTypes());
+    register(new DiffNodes());
   }
 
   private static void registerRelFunctions() {
@@ -544,6 +542,8 @@ public final class CypherFunctionRegistry {
   private static void registerCreateFunctions() {
     register(new CreateUuid());
     register(new CreateUuidBase64());
+    register(new CreateUuidHexToBase64());
+    register(new CreateUuidBase64ToHex());
     register(new CreateVNode());
     register(new CreateVRelationship());
   }

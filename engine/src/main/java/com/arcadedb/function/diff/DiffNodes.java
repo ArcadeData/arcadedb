@@ -18,12 +18,18 @@
  */
 package com.arcadedb.function.diff;
 
-import com.arcadedb.database.Document;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.sql.executor.CommandContext;
 
+import java.lang.reflect.Array;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -63,7 +69,7 @@ public class DiffNodes implements StatelessFunction {
     for (final Map.Entry<String, Object> entry : left.entrySet()) {
       if (!right.containsKey(entry.getKey()))
         leftOnly.put(entry.getKey(), entry.getValue());
-      else if (Objects.equals(entry.getValue(), right.get(entry.getKey())))
+      else if (Objects.deepEquals(entry.getValue(), right.get(entry.getKey())))
         inCommon.put(entry.getKey(), entry.getValue());
       else {
         final Map<String, Object> pair = new HashMap<>();
@@ -83,20 +89,48 @@ public class DiffNodes implements StatelessFunction {
     return result;
   }
 
-  /** A stored INTEGER reads back as an Integer, where a Cypher integer is a Long: the values are compared and answered as the latter. */
-  private static Map<String, Object> widened(final Map<String, Object> properties) {
-    final Map<String, Object> widened = new HashMap<>();
-    for (final Map.Entry<String, Object> entry : properties.entrySet()) {
-      final Object value = entry.getValue();
-      widened.put(entry.getKey(), value instanceof Integer integer ? (Object) (long) integer : value instanceof Short small ? (Object) (long) small :
-          value instanceof Byte tiny ? (Object) (long) tiny : value);
-    }
-    return widened;
+  private static Map<String, Object> properties(final Object node) {
+    DeletedEntityMarker.checkNotDeleted(node);
+    if (!(node instanceof Vertex vertex))
+      throw new InvalidArgumentException("diff.nodes() takes two nodes");
+    final Map<String, Object> properties = new HashMap<>();
+    for (final Map.Entry<String, Object> entry : vertex.propertiesAsMap().entrySet())
+      properties.put(entry.getKey(), cypherValue(entry.getValue()));
+    return properties;
   }
 
-  private static Map<String, Object> properties(final Object node) {
-    if (node instanceof Document document)
-      return widened(document.propertiesAsMap());
-    throw new InvalidArgumentException("diff.nodes() takes two nodes");
+  /**
+   * The value as Cypher reads it, at any depth, which is what is compared and answered: an integer of any stored width is a Long, and a
+   * list is a list whether it is stored as one or as a packed array, which {@code equals} would compare by identity.
+   */
+  private static Object cypherValue(final Object value) {
+    return switch (value) {
+      case Integer i -> (long) i;
+      case Short s -> (long) s;
+      case Byte b -> (long) b;
+      case Collection<?> collection -> {
+        final List<Object> list = new ArrayList<>(collection.size());
+        for (final Object item : collection)
+          list.add(cypherValue(item));
+        yield list;
+      }
+      case Map<?, ?> map -> {
+        final Map<Object, Object> copy = new LinkedHashMap<>();
+        for (final Map.Entry<?, ?> entry : map.entrySet())
+          copy.put(entry.getKey(), cypherValue(entry.getValue()));
+        yield copy;
+      }
+      case null -> null;
+      default -> {
+        // a byte[] is one binary value, not a list
+        if (!value.getClass().isArray() || value instanceof byte[])
+          yield value;
+        final int length = Array.getLength(value);
+        final List<Object> list = new ArrayList<>(length);
+        for (int i = 0; i < length; i++)
+          list.add(cypherValue(Array.get(value, i)));
+        yield list;
+      }
+    };
   }
 }

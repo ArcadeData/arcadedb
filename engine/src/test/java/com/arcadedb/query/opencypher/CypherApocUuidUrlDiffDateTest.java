@@ -23,7 +23,9 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -78,6 +80,7 @@ class CypherApocUuidUrlDiffDateTest extends TestHelper {
       "apoc.create.uuidBase64ToHex('')",
       "apoc.date.toYears(null, 'yyyy')",
       "apoc.date.toYears(date('2020-02-03'))",
+      "apoc.date.toYears([1, 2])",
       "apoc.date.toYears(datetime('2020-02-03T00:00:00Z'))",
       "apoc.date.convertFormat('x', 'yyyy', 'yyyy')",
       "apoc.date.convertFormat('2020-02-03', 'bogus', 'yyyy')",
@@ -85,9 +88,9 @@ class CypherApocUuidUrlDiffDateTest extends TestHelper {
   };
 
   private static final Object[][] DIFFS = {
-      { "apoc.diff.nodes(a, b)", m("leftOnly", m("tags", java.util.List.of("p")), "inCommon", m("x", 1L), "different", m("name", m("left", "a", "right", "b"), "id", m("left", 1L, "right", 2L)), "rightOnly", m("y", 2L)) },
-      { "apoc.diff.nodes(a, a)", m("leftOnly", m(), "inCommon", m("x", 1L, "name", "a", "id", 1L, "tags", java.util.List.of("p")), "different", m(), "rightOnly", m()) },
-      { "apoc.diff.nodes(b, a)", m("leftOnly", m("y", 2L), "inCommon", m("x", 1L), "different", m("name", m("left", "b", "right", "a"), "id", m("left", 2L, "right", 1L)), "rightOnly", m("tags", java.util.List.of("p"))) }
+      { "apoc.diff.nodes(a, b)", m("leftOnly", m("tags", List.of("p")), "inCommon", m("x", 1L), "different", m("name", m("left", "a", "right", "b"), "id", m("left", 1L, "right", 2L)), "rightOnly", m("y", 2L)) },
+      { "apoc.diff.nodes(a, a)", m("leftOnly", m(), "inCommon", m("x", 1L, "name", "a", "id", 1L, "tags", List.of("p")), "different", m(), "rightOnly", m()) },
+      { "apoc.diff.nodes(b, a)", m("leftOnly", m("y", 2L), "inCommon", m("x", 1L), "different", m("name", m("left", "b", "right", "a"), "id", m("left", 2L, "right", 1L)), "rightOnly", m("tags", List.of("p"))) }
   };
 
   @Test
@@ -107,6 +110,27 @@ class CypherApocUuidUrlDiffDateTest extends TestHelper {
     database.command("opencypher", "CREATE (:DFX {id: 1, name: 'a', x: 1, tags: ['p']}), (:DFX {id: 2, name: 'b', x: 1, y: 2})").close();
     for (final Object[] row : DIFFS)
       assertThat(single("MATCH (a:DFX {id: 1}), (b:DFX {id: 2}) RETURN " + row[0] + " AS v")).as((String) row[0]).isEqualTo(row[1]);
+  }
+
+  @Test
+  void diffNodesComparesAStoredArrayAndAListByTheirContent() {
+    database.command("sql", "CREATE VERTEX TYPE DFA").close();
+    database.transaction(() -> {
+      database.newVertex("DFA").set("id", 1, "packed", new long[] { 1, 2 }, "ints", List.of(1, 2), "bytes", new byte[] { 1 }, "other", new float[] { 1 }).save();
+      database.newVertex("DFA").set("id", 1, "packed", new long[] { 1, 2 }, "ints", List.of(1L, 2L), "bytes", new byte[] { 1 }, "other", new float[] { 2 }).save();
+    });
+    final Map<?, ?> diff = (Map<?, ?>) single("MATCH (a:DFA), (b:DFA) WHERE id(a) < id(b) RETURN apoc.diff.nodes(a, b) AS v");
+    assertThat(((Map<?, ?>) diff.get("inCommon")).keySet()).isEqualTo(Set.of("id", "packed", "ints", "bytes"));
+    assertThat(((Map<?, ?>) diff.get("inCommon")).get("ints")).isEqualTo(List.of(1L, 2L));
+    assertThat(diff.get("different")).isEqualTo(m("other", m("left", List.of(1F), "right", List.of(2F))));
+  }
+
+  @Test
+  void diffNodesTakesOnlyNodes() {
+    database.command("opencypher", "CREATE (:DFX {id: 1})-[:DFR {x: 1}]->(:DFX {id: 2})").close();
+    for (final String arguments : new String[] { "r, r", "a, r", "a, null", "null, a", "a, {x: 1}", "a, 1" })
+      assertThatThrownBy(() -> single("MATCH (a:DFX {id: 1})-[r:DFR]->() RETURN apoc.diff.nodes(" + arguments + ") AS v")).as(arguments)
+          .isInstanceOf(RuntimeException.class);
   }
 
   private Object single(final String query) {

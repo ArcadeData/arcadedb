@@ -28,6 +28,8 @@ import java.text.ParseException;
  * {@link java.text.SimpleDateFormat} pattern, which counts them from 1970 as APOC does (so {@code '2020-02-03'} is 2020.12...); a null is refused.
  */
 public class ApocDateToYears extends AbstractApocDateFunction {
+  private static final double MILLIS_PER_YEAR = 365.0D * 24 * 60 * 60 * 1000;
+
   @Override
   protected String getSimpleName() {
     return "toYears";
@@ -47,8 +49,6 @@ public class ApocDateToYears extends AbstractApocDateFunction {
   public String getDescription() {
     return "Convert milliseconds, or a date text, to years of 365 days: apoc.date.toYears(value, format = 'yyyy-MM-dd HH:mm:ss')";
   }
-
-  private static final double MILLIS_PER_YEAR = 365.0D * 24 * 60 * 60 * 1000;
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
