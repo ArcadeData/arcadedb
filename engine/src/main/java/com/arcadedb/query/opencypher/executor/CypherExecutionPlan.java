@@ -643,6 +643,10 @@ public class CypherExecutionPlan {
     // the records the rows of an earlier branch hold, and the UNION redirects them with that map (issue #10614)
     if (outerContext != null && !statement.isReadOnly() && LabelReplacements.existing(outerContext) != null)
       LabelReplacements.inherit(context, outerContext);
+    // ... and so does a nested plan of a write statement the vertices its DELETE left connected, checked at the end of the
+    // enclosing statement (issue #13998)
+    if (outerContext != null && !statement.isReadOnly())
+      DeleteStep.inheritLeftConnected(context, outerContext);
 
     AbstractExecutionStep rootStep;
 
@@ -682,7 +686,7 @@ public class CypherExecutionPlan {
     final StatementDeadlineScope.Scope outerScope = StatementDeadlineScope.enter(context);
     final ResultSet rows;
     try {
-      rows = runSteps(rootStep, context);
+      rows = runSteps(rootStep, context, outerContext != null);
     } finally {
       StatementDeadlineScope.exit(outerScope);
     }
@@ -690,7 +694,10 @@ public class CypherExecutionPlan {
     return statement.isReadOnly() ? StatementDeadlineScope.bind(context, rows) : rows;
   }
 
-  private ResultSet runSteps(final AbstractExecutionStep rootStep, final BasicCommandContext context) {
+  /**
+   * @param nested true for a nested plan (a CALL body), which leaves the nodes its DELETE left connected to the enclosing statement
+   */
+  private ResultSet runSteps(final AbstractExecutionStep rootStep, final BasicCommandContext context, final boolean nested) {
     // Execute the step chain
     final ResultSet resultSet;
     try {
@@ -724,6 +731,10 @@ public class CypherExecutionPlan {
         // A DELETE that deletes its nodes once its input is used up applies the deletes of the rows a LIMIT left unread. On the
         // success path only: a failed statement is not read again for deletes its rollback discards (issue #13673)
         DeleteStep.completeDelayedDeletes(context);
+        // Every clause has run: a node a DELETE left connected is deleted now, if a later clause deleted its relationships,
+        // or fails the statement (issue #13998). A nested plan leaves its nodes to the enclosing statement
+        if (!nested)
+          DeleteStep.deleteVerticesLeftConnected(context);
         // A row produced before a later row's label write still holds what that write deleted: answered with the live
         // records instead (issue #10614)
         if (answer != null)
@@ -1038,6 +1049,8 @@ public class CypherExecutionPlan {
       // ...and what the records the statement writes held before, which selected the rows of the outer clauses (issue #16158)
       MatchedContent.inherit(context, outerContext);
       MatchedContent.of(context).bodyRuns(statement.getClausesInOrder());
+      // ... and the vertices a DELETE of the body leaves connected go to the enclosing statement, which checks them (issue #13998)
+      DeleteStep.inheritLeftConnected(context, outerContext);
     }
     inheritCommandDeadline(context, outerContext);
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
@@ -1401,11 +1414,16 @@ public class CypherExecutionPlan {
     // Write UNION: materialize to force each branch's mutation steps to execute (mirroring the
     // non-union write path), then surface the summed per-branch statistics.
     shareLabelReplacementsWithBranches(context, outerContext);
+    if (outerContext != null)
+      DeleteStep.inheritLeftConnected(context, outerContext);
     // The rows of every branch together, under both heap limits until the result set is closed
     final HeldRows rows = new HeldRows(OperationHeapLimit.of(context, WRITE_ANSWER_OPERATION));
     try (final ResultSet rs = unionStep.syncPull(context, 100)) {
       while (rs.hasNext())
         rows.keep(rs.next());
+      // Every branch has run: what a DELETE of a branch left connected is checked now (issue #13998)
+      if (outerContext == null)
+        DeleteStep.deleteVerticesLeftConnected(context);
       // A row of an earlier branch still holds what a later branch's label write deleted (issue #10614)
       redirectHeldRows(context, rows);
     } catch (final RuntimeException | Error e) {
@@ -1813,6 +1831,7 @@ public class CypherExecutionPlan {
             if (keepRows)
               results.keep(row);
           }
+          DeleteStep.deleteVerticesLeftConnected(context);
           redirectHeldRows(context, results);
         } finally {
           LabelReplacements.endOfStatement(context);
@@ -1840,6 +1859,7 @@ public class CypherExecutionPlan {
             }
             // as execute() does: the deletes a LIMIT left to a delayed DELETE, on the success path only (issue #13673)
             DeleteStep.completeDelayedDeletes(context);
+            DeleteStep.deleteVerticesLeftConnected(context);
             redirectHeldRows(context, results);
           } finally {
             // The run is drained: no binding of a record a label write replaced is left to resolve (issue #12336)
