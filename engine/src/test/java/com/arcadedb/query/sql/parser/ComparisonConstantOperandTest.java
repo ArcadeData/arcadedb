@@ -804,8 +804,8 @@ class ComparisonConstantOperandTest extends TestHelper {
   /** Two values of one class answer alike whether an operand is a property or a literal, on whichever side the literal stands. */
   @Test
   void twoValuesOfOneClassAnswerAlikeWhicheverOperandIsTheConstant() {
-    final Object[][] values = { { "5", 5, 3, 9 }, { "'10'", "10", "1", "9" }, { "1.5", 1.5F, 0.5F, 2F }, { "[1,2]", List.of(1, 2), List.of(1),
-        List.of(3) } };
+    final Object[][] values = { { "5", 5, 3, 9 }, { "'10'", "10", "1", "9" }, { "1.5", 1.5F, 0.5F, 2F }, { "[1,2]",
+        new ArrayList<>(List.of(1, 2)), new ArrayList<>(List.of(1)), new ArrayList<>(List.of(3)) } };
     for (final Object[] value : values) {
       final String literal = (String) value[0];
       for (final String[] operator : OPERATORS)
@@ -819,6 +819,40 @@ class ComparisonConstantOperandTest extends TestHelper {
               .isEqualTo(byValue);
         }
     }
+  }
+
+  // Regression: #16135
+  /**
+   * A constant of the class of a declared property, met from a stored record: a list whose elements are of another class is still
+   * compared element by element, and a DATE and a DATETIME by their value.
+   */
+  @Test
+  void aStoredPropertyAgainstAConstantOfItsClass() {
+    database.command("sql", "CREATE DOCUMENT TYPE E");
+    database.command("sql", "CREATE PROPERTY E.l LIST OF INTEGER");
+    database.command("sql", "CREATE PROPERTY E.d DATE");
+    database.command("sql", "CREATE PROPERTY E.ts DATETIME");
+    database.transaction(() -> {
+      for (int i = 1; i <= 3; i++)
+        database.newDocument("E").set("id", i, "l", new ArrayList<>(List.of(i, 2)), "d", LocalDate.of(2024, 6, i), "ts",
+            LocalDateTime.of(2024, 6, i, 10, 0)).save();
+    });
+
+    final Object[][] constants = { { "l", new ArrayList<>(List.of(2L, 2L)) }, { "d", LocalDate.of(2024, 6, 2) },
+        { "ts", LocalDateTime.of(2024, 6, 2, 10, 0) } };
+    for (final Object[] constant : constants)
+      for (final String[] operator : OPERATORS) {
+        final List<Integer> expected = new ArrayList<>();
+        for (int i = 1; i <= 3; i++)
+          if (expected(operator[0], Integer.compare(i, 2)))
+            expected.add(i);
+        final String right = constant[0] + " " + operator[0] + " ?";
+        final String left = "? " + operator[1] + " " + constant[0];
+        assertThat(ids("SELECT FROM E WHERE " + right, constant[1])).as("%s, %s", right, constant[1]).isEqualTo(expected);
+        assertThat(ids("SELECT FROM E WHERE " + left, constant[1])).as("%s, %s", left, constant[1]).isEqualTo(expected);
+      }
+    assertThat(ids("SELECT FROM E WHERE l = ['2', '2']")).containsExactly(2);
+    assertThat(ids("SELECT FROM E WHERE ['2', '2'] = l")).containsExactly(2);
   }
 
   private static final class LookupCountingContext extends BasicCommandContext {
