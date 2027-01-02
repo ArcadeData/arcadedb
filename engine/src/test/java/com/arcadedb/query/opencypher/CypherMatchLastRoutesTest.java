@@ -205,6 +205,29 @@ class CypherMatchLastRoutesTest extends TestHelper {
     assertThat(assertPlannedAsTheSteps(query)).as(query).isNotEmpty();
   }
 
+  /** Nor is it when the rows are written: a row stays selected though it holds, by then, a name the body of its filter declares. */
+  @ParameterizedTest
+  @ValueSource(strings = { "MATCH (n2 {id: 1}) SET a.w = coalesce(a.w, 0) + 1", "MATCH (n2 {id: 1}) SET a += {w: coalesce(a.w, 0) + 1}",
+      "WITH a, b, c MATCH (n2 {id: 1}) SET a.w = coalesce(a.w, 0) + 1", "WITH a AS d, c AS c MATCH (n2 {id: 1}) SET d.w = coalesce(d.w, 0) + 1",
+      "UNWIND [1] AS n2 SET a.w = coalesce(a.w, 0) + 1", "WITH a, c, 1 AS n2 SET a.w = coalesce(a.w, 0) + 1", "MERGE (n2:A {id: 2}) SET a.w = coalesce(a.w, 0) + 1",
+      "FOREACH (n2 IN [1] | SET a.w = coalesce(a.w, 0) + 1)", "CALL (a, c) { MATCH (n2 {id: 1}) SET a.w = coalesce(a.w, 0) + 1 }",
+      "MATCH (n2 {id: 1}) CALL (a, c, n2) { SET a.w = coalesce(a.w, 0) + 1 }", "MATCH (n2 {id: 1}) CALL (*) { SET a.w = coalesce(a.w, 0) + 1 }" })
+  void aNameBoundByALaterClauseUnselectsNoRowThatIsWritten(final String write) {
+    final String match = "MATCH (a)-[:R|T]-(b:A), (c) WHERE EXISTS { MATCH (n2:B {x: 1})-[:T]-(c) } ";
+    final List<List<String>> written = new ArrayList<>();
+    for (final String first : new String[] { LegacySteps.FIRST_CLAUSE, "" }) {
+      database.begin();
+      try {
+        database.command("opencypher", first + match + write).close();
+        written.add(rows(database.query("opencypher", "MATCH (n) RETURN n.id AS id, n.w AS w")));
+      } finally {
+        database.rollback();
+      }
+    }
+    assertThat(written.get(1)).as(write).isEqualTo(written.get(0))
+        .isNotEqualTo(rows(database.query("opencypher", "MATCH (n) RETURN n.id AS id, n.w AS w")));
+  }
+
   /** The names of a group bound again: the last one written is the one on the row. */
   @ParameterizedTest
   @CsvSource(delimiter = '|', value = {
