@@ -42,8 +42,8 @@ import java.util.stream.IntStream;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * An equality or an {@code IN} beside a range, and several ranges (issue #16308) or equalities (issue #16410) of a relationship: the index with the fewest entries for
- * the values of the execution is read, whatever the cached plan was made for.
+ * An equality or an {@code IN} beside a range, and several ranges (issue #16308) or equalities (issue #16410) of a relationship: the
+ * index with the fewest entries for the values of the execution is read, whatever the cached plan was made for.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */

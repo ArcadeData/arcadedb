@@ -394,7 +394,10 @@ public final class EdgeIndexSeedPlanner {
 
   /** An index the predicates seek by {@code seek}, whose key has {@code keySize} columns. */
   private record KeySeek(TypeSeek seek, TypeIndex index, int keySize) {
-    /** Whether {@code other} finds no fewer edges whatever the values are, and takes no fewer lookups: the same columns or some of them. */
+    /**
+     * Whether {@code other} finds no fewer edges whatever the values are, as it pins the same columns or some of them, and takes no
+     * fewer lookups: a column more with a list of values multiplies the keys, each looked up on its own.
+     */
     boolean covers(final KeySeek other) {
       return seek.keyCount() <= other.seek.keyCount()
           && Arrays.asList(seek.propertyNames()).containsAll(Arrays.asList(other.seek.propertyNames()));

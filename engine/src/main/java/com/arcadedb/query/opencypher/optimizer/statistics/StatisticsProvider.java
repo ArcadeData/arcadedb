@@ -291,7 +291,9 @@ public class StatisticsProvider {
    * The rows one value of the first {@code boundColumns} columns of an index is expected to find (issues #13267, #13272): one for
    * a unique index bound by its whole key, otherwise the longest run of equal keys in the first and in the last
    * {@value #KEY_SAMPLE_LIMIT} entries of the index, so that a column of one value ({@code group_id}) reads as its type and a
-   * column of distinct values ({@code uuid}) as one row. The longest run, not the mean, so that a skewed key is not hidden.
+   * column of distinct values ({@code uuid}) as one row. The longest run, not the mean, so that a skewed key is not hidden. A key that
+   * fills its sample is taken for a tenth of the type, and when two keys fill one each, for the mean of what they hold if that is more
+   * (issue #16411).
    * <p>
    * An index that cannot be walked in key order (hash), or that cannot be read, keeps the heuristic of a tenth of the type per
    * bound column.
@@ -306,7 +308,7 @@ public class StatisticsProvider {
     long rows = -1L;
     if (database != null && indexName != null)
       try {
-        rows = rowsPerKey(indexName, boundColumns);
+        rows = rowsPerKey(indexName, boundColumns, typeCount);
       } catch (final IndexException | SecurityException e) {
         // dropped or rebuilt by a concurrent DDL, or not readable by this user: the heuristic below
       }
@@ -315,7 +317,7 @@ public class StatisticsProvider {
     return Math.max(1L, Math.min(rows, typeCount));
   }
 
-  private long rowsPerKey(final String indexName, final int boundColumns) {
+  private long rowsPerKey(final String indexName, final int boundColumns, final long typeCount) {
     final Schema schema = database.getSchema();
     if (!(SchemaIndexes.findByName(schema, indexName) instanceof TypeIndex index) || !index.isReadyForQueries())
       return -1L;
@@ -330,7 +332,7 @@ public class StatisticsProvider {
     if (graphStatisticsCache != null) {
       final long cached = graphStatisticsCache.getRowsPerKey(cacheKey, recordCount);
       if (cached >= 0)
-        return cached;
+        return shareOfType(cached, typeCount, recordCount);
     }
 
     // A REPEATABLE_READ transaction keeps what it reads: the pages of a sample taken to plan a statement are not part of its
@@ -349,7 +351,12 @@ public class StatisticsProvider {
     // a sample that read the uncommitted entries of this transaction is not for the others, which may never see them
     if (graphStatisticsCache != null && (tx == null || !tx.isActive() || tx.hasChangedNothing()))
       graphStatisticsCache.putRowsPerKey(cacheKey, rows, recordCount);
-    return rows;
+    return shareOfType(rows, typeCount, recordCount);
+  }
+
+  /** Of the rows a key finds in an index a type inherits, which holds the entries of its other types too, the ones of the type. */
+  private static long shareOfType(final long rows, final long typeCount, final long recordCount) {
+    return typeCount >= recordCount ? rows : (long) Math.ceil((double) rows * typeCount / recordCount);
   }
 
   private static long sampleRowsPerKey(final TypeIndex index, final int columns, final long recordCount) {
@@ -364,9 +371,24 @@ public class StatisticsProvider {
       return longest;
     // A key filled a sample, so its size is unknown: every record when it is the key at both ends of the index, otherwise no
     // less than the heuristic for an unsampled key
-    if (head.longestRun == head.read && tail.longestRun == tail.read && Arrays.deepEquals(head.lastKey, tail.lastKey))
+    final long guess = Math.max(longest, (long) (recordCount * CostModel.SELECTIVITY_EQUALITY));
+    if (head.longestRun < head.read || tail.longestRun < tail.read)
+      // One large key beside smaller ones: its size says nothing of theirs
+      return guess;
+    if (Arrays.deepEquals(head.lastKey, tail.lastKey))
       return recordCount;
-    return Math.max(longest, (long) (recordCount * CostModel.SELECTIVITY_EQUALITY));
+    // Large keys at both ends: a column of few values, whose keys the index can count (issue #16411)
+    final long first = entriesOfKey(index, head.lastKey);
+    final long last = entriesOfKey(index, tail.lastKey);
+    return first < 0 || last < 0 ? guess : Math.max(guess, (first + last) / 2);
+  }
+
+  /** The entries under a key, or under a prefix of it, from their positions in the pages of the index; -1 when it cannot tell. */
+  private static long entriesOfKey(final TypeIndex index, final Object[] key) {
+    for (final Object component : key)
+      if (component == null)
+        return -1L;
+    return index.estimateRange(key, true, key, true);
   }
 
   private static KeySample sampleKeys(final IndexCursor cursor, final int columns) {
