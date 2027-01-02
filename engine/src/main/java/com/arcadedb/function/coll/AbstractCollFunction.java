@@ -171,12 +171,16 @@ public abstract class AbstractCollFunction implements StatelessFunction {
   /** The numbers of a list; a null element is refused, as APOC does. */
   protected List<Number> numbers(final List<Object> list) {
     final List<Number> numbers = new ArrayList<>(list.size());
-    for (final Object item : list) {
-      if (item == null)
-        throw new CommandSemanticException(getName() + "(): the list cannot hold null");
-      numbers.add(CypherFunctionHelper.requireNumberArgument(item, getName()));
-    }
+    for (final Object item : list)
+      numbers.add(requireNumber(item));
     return numbers;
+  }
+
+  /** The number an element of a list is; a null element is refused, as APOC does. */
+  protected Number requireNumber(final Object item) {
+    if (item == null)
+      throw new CommandSemanticException(getName() + "(): the list cannot hold null");
+    return CypherFunctionHelper.requireNumberArgument(item, getName());
   }
 
   /** A whole double that a long holds exactly as the long, any other (NaN, infinite, fractional, or 2^63 and beyond) as the double. */

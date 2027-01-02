@@ -19,12 +19,15 @@
 package com.arcadedb.function.map;
 
 import com.arcadedb.database.Document;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Abstract base class for map functions.
@@ -108,8 +111,25 @@ public abstract class AbstractMapFunction implements StatelessFunction {
   /** A key argument: null or a STRING; anything else is a type error, as in APOC where the key is declared STRING (a number is not read as its text). */
   protected String requireKey(final Object key) {
     if (key != null && !(key instanceof String))
-      throw new IllegalArgumentException(getName() + "() a key must be a STRING, got " + key.getClass().getSimpleName());
+      throw CypherFunctionHelper.typeMismatch(getName(), "a STRING key", key);
     return (String) key;
+  }
+
+  /** The keys of a list argument, each null or a STRING (see {@link #requireKey(Object)}): the null ones are skipped. */
+  protected Set<String> keySet(final List<Object> keys) {
+    final Set<String> names = new HashSet<>(keys.size());
+    for (final Object key : keys)
+      if (requireKey(key) != null)
+        names.add((String) key);
+    return names;
+  }
+
+  /** The map the function works on, when it has nothing to answer without one: a null is refused, as APOC does (issue #14101). */
+  protected Map<String, Object> requireMap(final Object arg) {
+    final Map<String, Object> map = asMap(arg);
+    if (map == null)
+      throw new InvalidArgumentException(getName() + "(): the map cannot be null");
+    return map;
   }
 
   /** A list argument that may be null: a null stays null, anything else that is not a list is a type error. */

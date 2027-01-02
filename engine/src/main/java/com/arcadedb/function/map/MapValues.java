@@ -71,7 +71,7 @@ public class MapValues extends AbstractMapFunction {
     final boolean addNullsForMissing = Boolean.TRUE.equals(addNulls);
     final List<Object> result = new ArrayList<>(keys.size());
     for (final Object key : keys) {
-      final String keyStr = key != null ? key.toString() : null;
+      final String keyStr = requireKey(key);
       if (keyStr != null && map != null && map.containsKey(keyStr))
         result.add(map.get(keyStr));
       else if (addNullsForMissing)

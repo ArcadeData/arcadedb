@@ -18,6 +18,7 @@
  */
 package com.arcadedb.function.map;
 
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 
@@ -63,8 +64,13 @@ public class MapFromPairs extends AbstractMapFunction {
 
     // As in APOC, a pair holding only a key maps it to null
     for (final Object pair : pairs) {
+      // A null pair, or one that is not a list, is refused as in APOC and not skipped (issue #14101)
+      if (pair == null)
+        throw new InvalidArgumentException(getName() + "(): the list cannot hold null");
       final List<Object> p = CypherFunctionHelper.asListOrNull(pair);
-      if (p != null && !p.isEmpty() && p.get(0) != null)
+      if (p == null)
+        throw CypherFunctionHelper.typeMismatch(getName(), "a LIST [key, value]", pair);
+      if (!p.isEmpty() && p.get(0) != null)
         result.put(p.get(0).toString(), p.size() > 1 ? p.get(1) : null);
     }
 

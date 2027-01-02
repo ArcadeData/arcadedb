@@ -68,9 +68,14 @@ public class CollMax extends AbstractCollFunction {
     for (final Object item : list) {
       if (item == null)
         continue;
-      if (max == null || CypherFunctionHelper.cypherCompare(item, max) > 0)
+      if (max == null || replaces(item, max))
         max = item;
     }
     return max;
+  }
+
+  /** Whether an element takes the place of the maximum found so far: here by the total order of {@code ORDER BY}, which ranks the types too. */
+  protected boolean replaces(final Object item, final Object max) {
+    return CypherFunctionHelper.cypherCompare(item, max) > 0;
   }
 }

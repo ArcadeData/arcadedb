@@ -67,15 +67,10 @@ public class MapClean extends AbstractMapFunction {
       throw new IllegalArgumentException("map.clean() third argument must be a list of values to remove");
     }
 
+    final Set<String> keysSet = keySet(keysToRemove);
+
     if (map == null)
       return new LinkedHashMap<>();
-
-    // Build sets for efficient lookup
-    final Set<String> keysSet = new HashSet<>();
-    for (final Object key : keysToRemove) {
-      if (key != null)
-        keysSet.add(key.toString());
-    }
 
     final Set<Object> valuesSet = new HashSet<>(valuesToRemove);
     // The string form of a value can only match a listed String: skip rendering it (one allocation per entry, a full render for

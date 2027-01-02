@@ -18,6 +18,7 @@
  */
 package com.arcadedb.function.map;
 
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 
@@ -26,7 +27,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * map.fromLists(keys, values) - Create map from key and value lists.
+ * map.fromLists(keys, values) - Create map from key and value lists. As in APOC the two lists must have the same size, and a key that is
+ * not a STRING is a type error (issue #14101).
  *
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
@@ -63,15 +65,13 @@ public class MapFromLists extends AbstractMapFunction {
       throw new IllegalArgumentException("map.fromLists() second argument must be a list of values");
     }
 
-    final Map<String, Object> result = new LinkedHashMap<>();
-    final int size = Math.min(keys.size(), values.size());
+    if (keys.size() != values.size())
+      throw new InvalidArgumentException(
+          getName() + "(): keys and values must have the same size, got " + keys.size() + " and " + values.size());
 
-    for (int i = 0; i < size; i++) {
-      final Object key = keys.get(i);
-      if (key != null) {
-        result.put(key.toString(), values.get(i));
-      }
-    }
+    final Map<String, Object> result = new LinkedHashMap<>();
+    for (int i = 0; i < keys.size(); i++)
+      put(result, requireKey(keys.get(i)), values.get(i));
 
     return result;
   }
