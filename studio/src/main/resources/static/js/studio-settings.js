@@ -19,12 +19,7 @@
 
 function applyTheme(pref) {
   globalStorageSave('studio-theme', pref);
-
-  var resolved = pref;
-  if (pref === 'system')
-    resolved = window.matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light';
-
-  document.documentElement.setAttribute('data-theme', resolved);
+  renderStudioTheme(pref);
   updateThemeButtons(pref);
 }
 
@@ -42,13 +37,13 @@ function updateThemeButtons(pref) {
 
 // Initialize theme buttons on load
 document.addEventListener('DOMContentLoaded', function() {
-  var saved = localStorage.getItem('studio-theme') || 'light';
-  updateThemeButtons(saved);
+  updateThemeButtons(studioThemePreference());
 
   // Listen for system theme changes
   window.matchMedia('(prefers-color-scheme:dark)').addEventListener('change', function() {
-    var current = localStorage.getItem('studio-theme') || 'light';
-    if (current === 'system')
-      applyTheme('system');
+    if (studioThemePreference() === 'system') {
+      renderStudioTheme('system');
+      updateThemeButtons('system');
+    }
   });
 });

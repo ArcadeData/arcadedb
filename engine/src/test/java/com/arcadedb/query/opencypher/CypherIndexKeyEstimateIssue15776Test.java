@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -35,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Issue #15776 (#13267, #13272): a seek of a NOTUNIQUE index is estimated from the entries a key holds in the index, not as
  * a tenth of its type. A MATCH that reads a value of the row is planned by the optimizer (#15778): the step plan of the same
- * shape is kept by a {@code CALL} subquery in front ({@link #STEPS}), which the optimizer does not plan.
+ * shape is kept by a clause in front ({@link #STEPS}), after which the optimizer plans no MATCH.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -44,7 +45,7 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
   private static final int EPISODES = 40;
   private static final int EDGES    = 3_000;
   /** A clause in front that keeps the statement on the step plan. */
-  private static final String STEPS = "CALL { RETURN 1 AS one } ";
+  private static final String STEPS = LegacySteps.FIRST_CLAUSE;
 
   @Override
   protected void beginTest() {
@@ -305,6 +306,36 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
     assertThat(rowsPerKey("K[hashed]", 1)).isEqualTo(200);
     assertThat(rowsPerKey("K[five,distinct]", 1)).isEqualTo(5);
     assertThat(rowsPerKey("K[five,distinct]", 2)).isEqualTo(1);
+  }
+
+  /** #16411: a key too large for the sample was taken for a tenth of the type, here a fifth of what each of the two holds. */
+  @Test
+  void anIndexOfFewLargeKeysIsNotTakenForASelectiveOne() {
+    database.command("sql", "CREATE VERTEX TYPE N");
+    database.command("sql", "CREATE PROPERTY N.x INTEGER");
+    database.command("sql", "CREATE EDGE TYPE R");
+    database.command("sql", "CREATE PROPERTY R.k INTEGER");
+    database.command("sql", "CREATE INDEX ON N (x) NOTUNIQUE");
+    database.command("sql", "CREATE INDEX ON R (k) NOTUNIQUE");
+    database.transaction(() -> database.command("opencypher", "CREATE (b:N) WITH b UNWIND range(1, 560) AS i CREATE (a:N {x: 0}) "
+        + "WITH a, b UNWIND range(1, 10) AS j CREATE (a)-[:R {k: j % 2}]->(b)"));
+
+    assertThat(new StatisticsProvider((DatabaseInternal) database).estimateRowsPerKey("R[k]", 1, 5_600)).isBetween(2_500L, 3_100L);
+    // a type that inherits the index has its share of the entries
+    assertThat(new StatisticsProvider((DatabaseInternal) database).estimateRowsPerKey("R[k]", 1, 560)).isBetween(250L, 310L);
+
+    final String match = "MATCH (a:N)-[r:R]->(b:N) WHERE a.x < 0 AND r.k IN [0, 1] RETURN a.x AS v";
+    assertThat(explain(match, Map.of())).contains("NodeIndexRangeScan").doesNotContain("EdgeIndexSeek");
+    assertThat(column(match, Map.of(), "v")).isEmpty();
+    final String every = "MATCH (a:N)-[r:R]->(b:N) WHERE a.x < 1 AND r.k IN [0, 1] RETURN a.x AS v";
+    assertThat(column(every, Map.of(), "v")).hasSize(5_600);
+
+    // a relationship index that does find few is still the start
+    database.command("sql", "CREATE PROPERTY R.id INTEGER");
+    database.command("sql", "CREATE INDEX ON R (id) NOTUNIQUE");
+    database.transaction(() -> database.command("opencypher", "MATCH (a:N)-[r:R]->(b:N) WITH r, id(r) AS i ORDER BY i "
+        + "WITH collect(r) AS rels UNWIND range(0, size(rels) - 1) AS i WITH rels[i] AS r, i SET r.id = i"));
+    assertThat(explain("MATCH (a:N)-[r:R]->(b:N) WHERE a.x < 1 AND r.id IN [0, 1] RETURN a.x AS v", Map.of())).contains("EdgeIndexSeek");
   }
 
   private long rowsPerKey(final String indexName, final int columns) {

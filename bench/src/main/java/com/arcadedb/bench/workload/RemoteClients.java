@@ -30,7 +30,11 @@ import java.util.Map;
  * HTTP clients of the server under test, shared by the workloads.
  */
 public final class RemoteClients {
-  private static final int TIMEOUT_MS = 30 * 60 * 1000;
+  private static final int  TIMEOUT_MS            = 30 * 60 * 1000;
+  private static final long DROP_INDEX_TIMEOUT_MS = 10 * 60 * 1000L;
+  private static final long DROP_INDEX_PAUSE_MS   = 200L;
+  /** What the server says when it refuses a schema change before its first effect, as it does while a compaction holds an index. */
+  private static final String NOTHING_CHANGED = "Nothing was changed";
 
   private RemoteClients() {
   }
@@ -82,5 +86,43 @@ public final class RemoteClients {
         throw new IllegalStateException("the server answered no row to: " + query);
       return ((Number) rs.next().getProperty("n")).longValue();
     }
+  }
+
+  /**
+   * Drops an index, and waits for the compaction that may hold it: the server refuses the drop meanwhile, asking for a retry. Call it
+   * before the clock of a repetition starts.
+   */
+  public static void dropIndex(final RemoteDatabase db, final String index) {
+    retryWhileRefused(() -> db.command("sql", "DROP INDEX `" + index + "`").close(), DROP_INDEX_TIMEOUT_MS, DROP_INDEX_PAUSE_MS);
+  }
+
+  /**
+   * Runs the statement again for as long as the server refuses it without changing anything, up to {@code timeoutMs}. Any other
+   * failure, and the last refusal, reach the caller.
+   */
+  static void retryWhileRefused(final Runnable statement, final long timeoutMs, final long pauseMs) {
+    final long begin = System.nanoTime();
+    while (true)
+      try {
+        statement.run();
+        return;
+      } catch (final RuntimeException e) {
+        if (!changedNothing(e) || (System.nanoTime() - begin) / 1_000_000L >= timeoutMs)
+          throw e;
+        try {
+          Thread.sleep(pauseMs);
+        } catch (final InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+          throw e;
+        }
+      }
+  }
+
+  // The text and not the type: the server may report the refusal as a TransactionException that names it
+  private static boolean changedNothing(final Throwable e) {
+    for (Throwable t = e; t != null; t = t.getCause())
+      if (t.getMessage() != null && t.getMessage().contains(NOTHING_CHANGED))
+        return true;
+    return false;
   }
 }

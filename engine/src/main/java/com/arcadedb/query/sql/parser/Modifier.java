@@ -211,6 +211,9 @@ public class Modifier extends SimpleNode {
    * ({@code @in.@rid.name}, where a RID would be loaded outside the graph). Every other link answers something else.
    */
   private boolean answersEndpointAsVertex(final boolean endpointAsVertex, final boolean answerIsRead) {
+    // THE LAST LINK OF A CHAIN NOBODY READS FURTHER: ANSWERED FIRST, AS EVERY ROW ASKS (ISSUE #16135)
+    if (next == null && !answerIsRead)
+      return false;
     final boolean keepsEndpoint;
     if (suffix != null)
       keepsEndpoint = suffix.namesEdgeEndpoint() || endpointAsVertex && suffix.readsIdentity();

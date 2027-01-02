@@ -191,8 +191,12 @@ class ExpressionValueHeapLimitTest extends TestHelper {
   void sqlUpdateRefusesAnAppendLargerThanTheLimits() {
     database.command("sql", "CREATE DOCUMENT TYPE Holder");
     database.transaction(() -> database.newDocument("Holder").set("text", "a".repeat(1_000_000)).save());
+    // Only the expression is measured: the transaction that holds its value has to fit the budget too
+    final Object budget = GlobalConfiguration.QUERY_MAX_HEAP_RAM.getValue();
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(0L);
     for (int i = 0; i < 4; i++)
       database.transaction(() -> database.command("sql", "UPDATE Holder SET text += text"));
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(budget);
     assertRefused("sql", "UPDATE Holder SET text += text + text");
   }
 

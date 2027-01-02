@@ -30,6 +30,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.PageCorruptionException;
 import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
@@ -876,6 +877,50 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
   }
 
   /**
+   * The entries of every series in {@code range}, see {@link LSMTreeIndex#estimateRange}. The root of a series names the lowest key of
+   * each of its leaves, so only the leaves the two bounds fall in are read; each leaf between them counts as the fuller of the two.
+   */
+  long estimateRange(final ProbeRange range) throws IOException {
+    long total = 0L;
+    for (int pageNumber = Math.min(getCompactedPageNumberOfSeries(getHeaderPage()), getTotalPages()) - 1; pageNumber > 0; --pageNumber) {
+      final int leaves = getCompactedPageNumberOfSeries(getSeriesPage(pageNumber));
+      if (leaves == 0 || leaves > pageNumber)
+        // EMPTY OR INVALID SERIES MARKER: SKIP THE PAGE (same tolerance as newIterators)
+        continue;
+      pageNumber -= leaves;
+      total += estimateRangeInSeries(pageNumber, leaves, range);
+    }
+    return total;
+  }
+
+  private long estimateRangeInSeries(final int rootPageNumber, final int leaves, final ProbeRange range) throws IOException {
+    final Binary root = new Binary(getSeriesPage(rootPageNumber).slice());
+    // The leaf a bound falls in is the last one whose lowest key comes before it
+    final int first = range.lower() == null ? 0 :
+        Math.max(0, entriesBefore(rootPageNumber, leaves, root, range.lower(), !range.lowerInclusive()) - 1);
+    final int last = range.upper() == null ? leaves - 1 :
+        Math.max(0, entriesBefore(rootPageNumber, leaves, root, range.upper(), range.upperInclusive()) - 1);
+    if (last < first)
+      return 0L;
+
+    final BasePage firstLeaf = getSeriesPage(rootPageNumber + 1 + first);
+    if (first == last)
+      return estimateRangeInPage(firstLeaf, range);
+
+    final BasePage lastLeaf = getSeriesPage(rootPageNumber + 1 + last);
+    long entries = estimateRangeInPage(firstLeaf, range) + estimateRangeInPage(lastLeaf, range);
+    if (last - first > 1) {
+      final ProbeRange wholeLeaf = new ProbeRange(null, true, null, true);
+      entries += (last - first - 1) * Math.max(estimateRangeInPage(firstLeaf, wholeLeaf), estimateRangeInPage(lastLeaf, wholeLeaf));
+    }
+    return entries;
+  }
+
+  private BasePage getSeriesPage(final int pageNumber) throws IOException {
+    return database.getTransaction().getPage(new PageId(database, file.getFileId(), pageNumber), pageSize);
+  }
+
+  /**
    * The header page of the file, which says how many pages hold published series. It is the only page of the file that changes
    * once written: an incremental compaction round appends its series after the published ones and then rewrites the header to
    * name them, together with the swap that puts in the new, empty mutable file. A {@code REPEATABLE_READ} transaction must not
@@ -1292,6 +1337,59 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
       return;
     rollbackPageCountTo(pages);
     owedRollbackTo = -1;
+  }
+
+  /**
+   * The page count to go back to when the file holds pages past the ones its header publishes (issue #16394), -1 when it does not.
+   * Only asked between two rounds, when no such page belongs to a round still running.
+   * <p>
+   * A file attached with no series (an in-place rebuild of an index with no entries) publishes 0 pages and holds its header page, which
+   * stays. That header was written by the swap, so it has a version: one without is a page the storage returned as zeros, and what it
+   * published is unknown.
+   *
+   * @throws PageCorruptionException when the header page reads as never written: going on would write over series it may have published
+   */
+  int getPagesBeforeUnpublishedOnes() throws IOException {
+    final int pages = pageCount.get();
+    if (pages < 2)
+      return -1;
+    final BasePage header = database.getPageManager()
+        .getImmutablePage(new PageId(database, file.getFileId(), 0), pageSize, false, true);
+    if (header.getVersion() == 0)
+      LSMTreeIndexCompactor.requireWrittenPage(this, header);
+    final int publishedPages = Math.max(1, getCompactedPageNumberOfSeries(header));
+    return publishedPages < pages ? publishedPages : -1;
+  }
+
+  /**
+   * A page of a series is written by the round that appends the series and never again once published; the header page is rewritten by
+   * every round.
+   */
+  @Override
+  public boolean isNeverRewrittenOncePublished(final int pageNumber) {
+    return pageNumber > 0;
+  }
+
+  /**
+   * The published series whose root page was never written (issue #16394): every lookup that reaches one fails. Left by a version that
+   * published the pages of a compaction killed half way. The key order check finds nothing wrong in such a page, which has no entries.
+   */
+  List<String> checkSeriesRoots(final int maxProblems) {
+    final List<String> problems = new ArrayList<>();
+    final int pages = getCheckablePages();
+    for (int pageNumber = 1; pageNumber < pages && problems.size() < maxProblems; ++pageNumber)
+      try {
+        // the first data page of a series follows its root
+        if (getCompactedPageNumberOfSeries(getCheckedPage(pageNumber)) == 1 && isBlankPage(getCheckedPage(pageNumber - 1)))
+          problems.add("page " + (pageNumber - 1) + " of '" + getName() + "' is the root of a compacted series and was never written");
+      } catch (final Exception e) {
+        problems.add("page " + pageNumber + " of '" + getName() + "' cannot be read (" + e.getMessage() + ")");
+      }
+    return problems;
+  }
+
+  private BasePage getCheckedPage(final int pageNumber) throws IOException {
+    return database.getPageManager().getImmutablePage(new PageId(database, file.getFileId(), pageNumber), pageSize, false, true);
   }
 
   protected MutablePage setCompactedTotalPages() throws IOException {

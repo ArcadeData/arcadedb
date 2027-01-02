@@ -71,19 +71,50 @@ public class BinaryCondition extends BooleanExpression {
    */
   private transient volatile ConstantCallOperand leftOperand;
   private transient volatile ConstantCallOperand rightOperand;
+  /** The property each operand reads, asked when the other one is a text compared with a date (issue #16391). Built at first use. */
+  private transient volatile DateDayOperand      leftDay;
+  private transient volatile DateDayOperand      rightDay;
 
   public BinaryCondition() {
   }
 
   @Override
   public Boolean evaluate(final Identifiable currentRecord, final CommandContext context) {
-    return compare(context, leftOperand().execute(currentRecord, context), rightOperand().execute(currentRecord, context));
+    return compare(currentRecord, context, leftOperand().execute(currentRecord, context), rightOperand().execute(currentRecord, context));
   }
 
   @Override
   public Boolean evaluate(final Result currentRecord, final CommandContext context) {
     final Object leftVal = leftOperand().execute(currentRecord, context);
     final Object rightVal = rightOperand().execute(currentRecord, context);
+    return compare(currentRecord, context, leftVal, rightVal);
+  }
+
+  /**
+   * A text compared with a DATE property held as a {@code java.util.Date} or a {@code Calendar} is the day it names, on whichever
+   * side it stands (issue #16391): see {@link DateDayOperand}.
+   *
+   * @param currentRecord the row the condition is evaluated on, an {@link Identifiable} or a {@link Result}
+   */
+  private Boolean compare(final Object currentRecord, final CommandContext context, Object leftVal, Object rightVal) {
+    // only an equality, an inequality and an ordering: LIKE, CONTAINSKEY and the like read their operand as the text or the key it is
+    if (DateDayOperand.applies(leftVal, rightVal)) {
+      if (comparesValues()) {
+        final DateDayOperand current = leftDay;
+        final DateDayOperand day = DateDayOperand.of(current, left);
+        if (day != current)
+          leftDay = day;
+        rightVal = day.dayOf(currentRecord, rightVal, isRightLiteral() ? rightConversion(context) : null, context);
+      }
+    } else if (DateDayOperand.applies(rightVal, leftVal) && comparesValues()) {
+      // the memo is the one of the operand that is a literal, on whichever side it is written: compare(), below, converts a
+      // literal on the left through the same one
+      final DateDayOperand current = rightDay;
+      final DateDayOperand day = DateDayOperand.of(current, right);
+      if (day != current)
+        rightDay = day;
+      leftVal = day.dayOf(currentRecord, leftVal, isLeftLiteral() ? rightConversion(context) : null, context);
+    }
     return compare(context, leftVal, rightVal);
   }
 
@@ -103,6 +134,13 @@ public class BinaryCondition extends BooleanExpression {
     return operand;
   }
 
+  /** Whether the operator is an equality, an inequality or an ordering, which convert a text to the value it is compared with. */
+  private boolean comparesValues() {
+    final BinaryCompareOperator current = operator;
+    return current instanceof EqualsCompareOperator || current instanceof NeOperator || current instanceof NeqOperator
+        || current instanceof NullSafeEqualsCompareOperator || (current != null && current.isRangeOperator());
+  }
+
   /**
    * A comparison with a null operand is unknown (null), not false, so {@code NOT (k = 5)} and {@code k <> 5} leave out a record
    * with no {@code k}, as {@code k NOT IN [5]} does (issue #8979).
@@ -117,6 +155,10 @@ public class BinaryCondition extends BooleanExpression {
       return null;
     try {
       final DatabaseInternal database = context != null ? context.getDatabase() : null;
+      // two values of one class are compared as they are, whichever operand is the constant: nothing is converted, so the context, a
+      // lookup through its whole hierarchy on every record, is not asked which one is (issue #16135)
+      if (leftVal != null && rightVal != null && leftVal.getClass() == rightVal.getClass())
+        return operator.execute(database, leftVal, rightVal);
       // a value of the record against a constant (an operand that needs no record: a literal, a parameter, a sub-query or a call over
       // them) converts the constant to it, as the declared type of a property asks, whichever side the constant is written on; two
       // constants, or two values of the record, are compared by the values alone, so a = b and b = a agree (issue #14487)
@@ -334,6 +376,11 @@ public class BinaryCondition extends BooleanExpression {
     return (operator instanceof EqualsCompareOperator || operator instanceof NeOperator || operator instanceof NeqOperator
         || operator instanceof NullSafeEqualsCompareOperator) && left != null && right != null && left.isCheapOperand()
         && right.isCheapOperand();
+  }
+
+  @Override
+  public boolean keepsNoReferenceToTheRow() {
+    return left != null && right != null && left.isCheapOperand() && right.isCheapOperand();
   }
 
   /**

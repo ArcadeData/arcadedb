@@ -128,6 +128,15 @@ public class MongoCommandGrantsOnCollectionTest extends BaseMongoServerTest {
   }
 
   @Test
+  void aUserWhoseGroupMayNotChangeTheSchemaIsRefusedTheCreationOfACollection() {
+    try (final MongoClient client = loggedInClient(READER_USER)) {
+      for (final String type : List.of(OPEN, SECRET, "AbsentNotes"))
+        assertRefused(client, new Document("create", type));
+    }
+    assertThat(getServerDatabase(0, getDatabaseName()).getSchema().existsType("AbsentNotes")).isFalse();
+  }
+
+  @Test
   void theTypesTheGroupReadsAreAnswered() {
     try (final MongoClient client = loggedInClient(READER_USER)) {
       final MongoDatabase database = client.getDatabase(getDatabaseName());

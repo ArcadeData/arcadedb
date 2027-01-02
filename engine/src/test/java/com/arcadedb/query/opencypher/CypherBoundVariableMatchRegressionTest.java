@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
@@ -120,41 +121,36 @@ class CypherBoundVariableMatchRegressionTest {
     }
 
     // Regression: #14044
-    /**
-     * The gate is as narrow as the defect: only a fixed-length relationship variable named by two hops leaves the cost-based plan, the
-     * same statement with two different variables keeps it.
-     */
+    /** The second hop is matched by the relationship the row holds, not walked again (#15593). */
     @Test
-    void onlyTheReusedRelationshipVariableLeavesTheCostBasedPlan() {
-      assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S]->(y:A) RETURN r.w AS w")).doesNotContain(COST_BASED);
-      assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]-(y) MATCH (x)-[q:S]->(y:A) RETURN r.w AS w")).contains(COST_BASED);
+    void theReusedRelationshipVariableIsMatchedByTheRelationshipOfTheRow() {
+      assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S]->(y:A) RETURN r.w AS w")).contains(COST_BASED).contains("BoundRelationship");
+      assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]-(y) MATCH (x)-[q:S]->(y:A) RETURN r.w AS w")).contains(COST_BASED).doesNotContain("BoundRelationship");
       assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]->(y:A) MATCH (y)-[q:S]->(x) RETURN q.w AS w")).contains(COST_BASED);
     }
 
     // Regression: #14044
     /**
-     * The gate collects the hops of every pattern of every MATCH, so a variable repeated by the comma-separated patterns of one MATCH,
-     * or by a third clause, leaves the cost-based plan too. Across clauses each bound relationship is answered once, in the direction
-     * asked; within one clause the repeat puts the relationship in the row twice, which relationship uniqueness forbids, and the
-     * clause answers no row, as Neo4j does (issue #13867).
+     * Across clauses each bound relationship is answered once, in the direction asked; within one clause the repeat puts the relationship
+     * in the row twice, which relationship uniqueness forbids, and the clause answers no row, as Neo4j does (issue #13867).
      */
     @Test
     void aRepeatBetweenThePatternsOfOneMatchOrAcrossThreeClausesIsAnsweredOnce() {
       assertThat(weights("MATCH (x:B)-[r:S]-(y), (x)-[r:S]->(y:A) RETURN r.w AS w")).isEmpty();
       assertThat(weights("MATCH (x:B)-[r:S]-(y), (x)<-[r:S]-(y:A) RETURN r.w AS w")).isEmpty();
       assertThat(weights("MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S]->(y:A) MATCH (y)<-[r:S]-(x:B) RETURN r.w AS w")).containsExactly(1L);
-      assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]-(y), (x)-[r:S]->(y:A) RETURN r.w AS w")).doesNotContain(COST_BASED);
-      assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S]->(y:A) MATCH (y)<-[r:S]-(x:B) RETURN r.w AS w")).doesNotContain(COST_BASED);
+      assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]-(y), (x)-[r:S]->(y:A) RETURN r.w AS w")).contains(COST_BASED).contains("NoRows");
+      assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S]->(y:A) MATCH (y)<-[r:S]-(x:B) RETURN r.w AS w")).contains(COST_BASED);
     }
 
     // Regression: #14044
     /**
-     * The planner gate counts only fixed-length hops. The shapes it does not count never reach a plan: like Neo4j, the semantic
+     * Only fixed-length hops share a relationship. The other shapes never reach a plan: like Neo4j, the semantic
      * validation refuses a variable that is a single relationship in one hop and a list in another, and a variable repeated inside one
      * pattern.
      */
     @Test
-    void theShapesTheGateDoesNotCountAreRefusedBeforePlanning() {
+    void theOtherShapesAreRefusedBeforePlanning() {
       assertThatThrownBy(() -> weights("MATCH (x:B)-[r:S*1..1]->(y) MATCH (x)-[r:S]->(y:A) RETURN r AS w"))
           .isInstanceOf(CommandParsingException.class).hasMessageContaining("VariableTypeConflict");
       assertThatThrownBy(() -> weights("MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S*1..1]->(y:A) RETURN r AS w"))
@@ -867,9 +863,9 @@ class CypherBoundVariableMatchRegressionTest {
 
     // Regression: #13534
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void detachDeleteThroughALinkDeletesNothing(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the second MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the second MATCH
       database.transaction(
           () -> database.command("opencypher", clauseBefore + LINK_M + "MATCH (c)-[:knows]->(m) DETACH DELETE m").close());
       final List<Object> names = new ArrayList<>();

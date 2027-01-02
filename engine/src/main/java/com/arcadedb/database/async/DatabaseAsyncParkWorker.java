@@ -49,11 +49,23 @@ import java.util.logging.Level;
 public class DatabaseAsyncParkWorker extends DatabaseAsyncAbstractTask {
   /** Bounds how often the park re-reads the shutdown flag, so a closing executor is not held by a lost release. */
   private static final long          PARK_POLL_MILLIS = 500;
+  private final        CountDownLatch flushed;
   private final        CountDownLatch parked;
   private final        CountDownLatch release;
+  private final        AtomicBoolean  reportedFlushed  = new AtomicBoolean();
   private final        AtomicBoolean  reported         = new AtomicBoolean();
 
+  /** Parks one worker on its own, with no regard for the others. */
   public DatabaseAsyncParkWorker(final CountDownLatch parked, final CountDownLatch release) {
+    this(new CountDownLatch(1), parked, release);
+  }
+
+  /**
+   * @param flushed one count per worker parked together: each hands the incoming edges of its last batch over to the others, and none
+   *                counts as parked before it has wired those it got from all of them (#15856)
+   */
+  DatabaseAsyncParkWorker(final CountDownLatch flushed, final CountDownLatch parked, final CountDownLatch release) {
+    this.flushed = flushed;
     this.parked = parked;
     this.release = release;
   }
@@ -95,7 +107,20 @@ public class DatabaseAsyncParkWorker extends DatabaseAsyncAbstractTask {
       if (database.isTransactionActive())
         database.rollback();
     } finally {
-      signalParked();
+      try {
+        // #15856: BEFORE THE WORKER COUNTS AS PARKED, OR WHAT THIS COMMIT OWES THE OTHER WORKERS WOULD WAIT FOR THE RELEASE
+        async.handOffIncomingEdges();
+        async.flushBatchBeforeTask();
+        signalFlushed();
+        if (awaitFlushed(async))
+          async.wireIncomingEdgesHandedOver();
+      } catch (final InterruptedException e) {
+        // SHUTDOWN IN PROGRESS
+        Thread.currentThread().interrupt();
+      } finally {
+        signalFlushed();
+        signalParked();
+      }
     }
 
     try {
@@ -117,7 +142,21 @@ public class DatabaseAsyncParkWorker extends DatabaseAsyncAbstractTask {
    */
   @Override
   public void completed() {
+    signalFlushed();
     signalParked();
+  }
+
+  /** Answers {@code false} when the caller gave up, or the executor is closing, before every worker got here. */
+  private boolean awaitFlushed(final DatabaseAsyncExecutorImpl.AsyncThread async) throws InterruptedException {
+    while (!flushed.await(PARK_POLL_MILLIS, TimeUnit.MILLISECONDS))
+      if (release.getCount() == 0 || async.isShutdown())
+        return false;
+    return true;
+  }
+
+  private void signalFlushed() {
+    if (reportedFlushed.compareAndSet(false, true))
+      flushed.countDown();
   }
 
   private void signalParked() {
@@ -127,6 +166,11 @@ public class DatabaseAsyncParkWorker extends DatabaseAsyncAbstractTask {
 
   @Override
   public boolean requiresActiveTx() {
+    return false;
+  }
+
+  @Override
+  boolean runsAsSubmitter() {
     return false;
   }
 

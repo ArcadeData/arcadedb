@@ -46,6 +46,16 @@ public class MatchEdgeTraverser {
    * slots: it is built only when someone reads it, the {@code pathAlias:} of the item (issue #14294).
    */
   private final boolean        collectsPath;
+  /**
+   * Whether the rows of a {@code while:}/{@code maxDepth:} walk carry their {@code $depth}: as for {@link #collectsPath}, only when
+   * someone reads it, the {@code depthAlias:} of the item. It was the one thing that gave every row a metadata map (issue #13766).
+   */
+  private final boolean        collectsDepth;
+  /**
+   * Whether the item is walked by {@link DepthFirstPaths}, which expands every vertex it crosses. The planner never prefetches the
+   * target of such an item (issue #10216), so the walk has no candidates to ask for.
+   */
+  private final boolean        recursive;
 
   Iterator<ResultInternal> downstream;
 
@@ -54,25 +64,39 @@ public class MatchEdgeTraverser {
     this.edge = edge;
     this.item = edge.edge.item;
     this.collectsPath = declaresPathAlias(item);
+    this.collectsDepth = declaresDepthAlias(item);
+    this.recursive = isRecursive(item);
   }
 
   public MatchEdgeTraverser(final Result lastUpstreamRecord, final MatchPathItem item) {
-    this(lastUpstreamRecord, item, true);
+    this(lastUpstreamRecord, item, true, true);
   }
 
   /**
    * The walk of one sub-item of a multi-hop item, whose rows are read by {@link MatchMultiEdgeTraverser}: {@code collectsPath}
-   * says whether their {@code $matchPath} reaches the {@code pathAlias:} of the multi-hop item, which only its last sub-item can
-   * do.
+   * and {@code collectsDepth} say whether their {@code $matchPath} and {@code $depth} reach the {@code pathAlias:} and the
+   * {@code depthAlias:} of the multi-hop item, which only those of its last sub-item can do.
    */
-  MatchEdgeTraverser(final Result lastUpstreamRecord, final MatchPathItem item, final boolean collectsPath) {
+  MatchEdgeTraverser(final Result lastUpstreamRecord, final MatchPathItem item, final boolean collectsPath,
+      final boolean collectsDepth) {
     this.sourceRecord = lastUpstreamRecord;
     this.item = item;
     this.collectsPath = collectsPath;
+    this.collectsDepth = collectsDepth;
+    this.recursive = isRecursive(item);
   }
 
   static boolean declaresPathAlias(final MatchPathItem item) {
     return item != null && item.getFilter() != null && item.getFilter().getPathAlias() != null;
+  }
+
+  static boolean declaresDepthAlias(final MatchPathItem item) {
+    return item != null && item.getFilter() != null && item.getFilter().getDepthAlias() != null;
+  }
+
+  static boolean isRecursive(final MatchPathItem item) {
+    return item != null && item.getFilter() != null && (item.getFilter().getWhileCondition() != null
+        || item.getFilter().getMaxDepth() != null);
   }
 
   public boolean hasNext(final CommandContext context) {
@@ -175,10 +199,7 @@ public class MatchEdgeTraverser {
    * through the recursive {@link #executeTraversal} instead of taking the expand-into fast path.
    */
   private static boolean isSingleHopExpandable(final MatchPathItem item) {
-    if (item == null)
-      return false;
-    final var filter = item.getFilter();
-    return filter == null || (filter.getWhileCondition() == null && filter.getMaxDepth() == null);
+    return item != null && !isRecursive(item);
   }
 
   /**
@@ -449,11 +470,24 @@ public class MatchEdgeTraverser {
     }
 
     private void fetchNext() {
+      if (start == null && size == 0)
+        return;
+
+      // THE CONTEXT IS SAVED AND GIVEN BACK ONCE PER CALL, NOT ONCE PER VERTEX: BETWEEN TWO VISITS NOTHING BUT THE WALK RUNS,
+      // AND EVERY VISIT BINDS $depth AND $currentMatch BEFORE IT EVALUATES ANYTHING. THE SAVED VALUES ARE THE CONTEXT'S OWN
+      // BINDINGS: getVariable() OF A NAME THE CONTEXT DOES NOT BIND SEARCHES THE PARENT CONTEXTS AND THE DATABASE'S GLOBAL
+      // VARIABLES, AND THE RESTORE OF EACH ROW UNBINDS ALL THREE, SO THAT SEARCH RAN THREE TIMES FOR EVERY ROW (ISSUE #13766)
+      final Object previousDepth = ownVariable(context, "depth");
+      final Object previousMatch = ownVariable(context, "currentMatch");
+      final Object previousMatched = ownVariable(context, MatchBindMatchedStep.MATCHED_VARIABLE);
+      context.setVariable(MatchBindMatchedStep.MATCHED_VARIABLE, sourceRecord);
       try {
         while (nextPath == null) {
           if (start != null) {
             final Identifiable first = start;
             start = null;
+            // THE START IS THE FIRST FRAME
+            hold(1);
             nextPath = visit(first);
             continue;
           }
@@ -462,70 +496,67 @@ public class MatchEdgeTraverser {
             return;
 
           final Iterator<ResultInternal> pending = neighbours[size - 1];
-          if (pending != null && pending.hasNext()) {
-            final ResultInternal neighbour = pending.next();
-            hold(-1);
-            nextPath = visit(neighbour.toElement());
-          } else
+          if (pending != null && pending.hasNext())
+            // THE NEIGHBOUR LEAVES THE PENDING ONES TO BECOME A FRAME: THE STACK HOLDS AS MANY VERTICES AS BEFORE
+            nextPath = visit(pending.next().toElement());
+          else
             pop();
         }
       } catch (final RuntimeException | Error e) {
         // THE WALK IS ABANDONED: GIVE THE HEAP BACK NOW RATHER THAN WHEN THE PLAN IS COLLECTED
         release();
         throw e;
+      } finally {
+        // THE FILTERS ARE ARBITRARY SQL: RESTORE EVEN WHEN ONE THROWS, OR THE CONTEXT KEEPS THE WALK'S BINDINGS
+        context.setVariable("depth", previousDepth);
+        context.setVariable("currentMatch", previousMatch);
+        context.setVariable(MatchBindMatchedStep.MATCHED_VARIABLE, previousMatched);
       }
     }
 
     /**
      * Pushes {@code vertex} as the frame one level below the current top, expanding it when the depth bound and the
-     * {@code while:} condition allow, and returns its path when it passes the item's filters.
+     * {@code while:} condition allow, and returns its path when it passes the item's filters. {@link #fetchNext()} saves and
+     * restores the context around it.
      */
     private ResultInternal visit(final Identifiable vertex) {
       guard.check();
 
       final int depth = startDepth + size;
-      final Object previousDepth = context.getVariable("depth");
-      final Object previousMatch = context.getVariable("currentMatch");
-      final Object previousMatched = context.getVariable(MatchBindMatchedStep.MATCHED_VARIABLE);
       context.setVariable("depth", depth);
       context.setVariable("currentMatch", vertex);
-      context.setVariable(MatchBindMatchedStep.MATCHED_VARIABLE, sourceRecord);
-      try {
-        ResultInternal path = null;
-        if (matchesFilters(context, filter, vertex) && matchesClass(className, vertex) && matchesCluster(clusterId, vertex)
-            && matchesRid(context, targetRid, vertex)) {
-          path = new ResultInternal(vertex.getRecord());
+
+      ResultInternal path = null;
+      if (matchesFilters(context, filter, vertex) && matchesClass(className, vertex) && matchesCluster(clusterId, vertex)
+          && matchesRid(context, targetRid, vertex)) {
+        path = new ResultInternal(vertex.getRecord());
+        if (collectsDepth)
           path.setMetadata("$depth", depth);
-          if (collectsPath)
-            path.setMetadata("$matchPath", pathTo(vertex));
-          if (scoring != null)
-            MatchBindMatchedStep.keepScore(path, context, scoring);
-        }
-
-        Iterator<ResultInternal> pending = null;
-        if ((maxDepth == null || depth < maxDepth) && (whileCondition == null || whileCondition.matchesFilters(vertex, context))) {
-          final Iterable<ResultInternal> expanded = traversePatternEdge(vertex, context);
-          final Collection<ResultInternal> candidates;
-          if (expanded instanceof Collection<ResultInternal> collection)
-            candidates = collection;
-          else {
-            candidates = new ArrayList<>();
-            for (final ResultInternal candidate : expanded)
-              candidates.add(candidate);
-          }
-          if (!candidates.isEmpty()) {
-            hold(candidates.size());
-            pending = candidates.iterator();
-          }
-        }
-
-        push(vertex, pending);
-        return path;
-      } finally {
-        context.setVariable("depth", previousDepth);
-        context.setVariable("currentMatch", previousMatch);
-        context.setVariable(MatchBindMatchedStep.MATCHED_VARIABLE, previousMatched);
+        if (collectsPath)
+          path.setMetadata("$matchPath", pathTo(vertex));
+        if (scoring != null)
+          MatchBindMatchedStep.keepScore(path, context, scoring);
       }
+
+      Iterator<ResultInternal> pending = null;
+      if ((maxDepth == null || depth < maxDepth) && (whileCondition == null || whileCondition.matchesFilters(vertex, context))) {
+        final Iterable<ResultInternal> expanded = traversePatternEdge(vertex, context);
+        final Collection<ResultInternal> candidates;
+        if (expanded instanceof Collection<ResultInternal> collection)
+          candidates = collection;
+        else {
+          candidates = new ArrayList<>();
+          for (final ResultInternal candidate : expanded)
+            candidates.add(candidate);
+        }
+        if (!candidates.isEmpty()) {
+          hold(candidates.size());
+          pending = candidates.iterator();
+        }
+      }
+
+      push(vertex, pending);
+      return path;
     }
 
     /**
@@ -558,6 +589,7 @@ public class MatchEdgeTraverser {
       return path;
     }
 
+    /** The vertex is already counted in {@link #held}: as the start, or as a pending neighbour of the frame below. */
     private void push(final Identifiable vertex, final Iterator<ResultInternal> pending) {
       if (size == vertices.length) {
         vertices = Arrays.copyOf(vertices, size * 2);
@@ -566,7 +598,6 @@ public class MatchEdgeTraverser {
       vertices[size] = vertex;
       neighbours[size] = pending;
       ++size;
-      hold(1);
     }
 
     private void pop() {
@@ -597,6 +628,14 @@ public class MatchEdgeTraverser {
       if (heapLimit != null)
         heapLimit.release();
     }
+  }
+
+  /**
+   * What the context itself binds to {@code name}, the value {@link CommandContext#setVariable} gives back: unlike
+   * {@link CommandContext#getVariable}, it does not fall back to the parent contexts or the global variables.
+   */
+  private static Object ownVariable(final CommandContext context, final String name) {
+    return context instanceof BasicCommandContext basic ? basic.getOwnVariable(name) : context.getVariable(name);
   }
 
   protected WhereClause getTargetFilter(final MatchPathItem item) {
@@ -688,7 +727,9 @@ public class MatchEdgeTraverser {
   protected Iterable<ResultInternal> traversePatternEdge(final Identifiable startingPoint, final CommandContext iCommandContext) {
 
     Iterable possibleResults = null;
-    if (this.item.getFilter() != null) {
+    // A RECURSIVE WALK HAS NONE: THE LOOKUP MISSED AT EVERY VERTEX, AND A MISS SEARCHES THE PARENT CONTEXTS AND THE GLOBAL VARIABLES.
+    // WHAT IT COULD FIND THERE IS THE PREFETCH OF AN ENCLOSING STATEMENT'S ALIAS OF THE SAME NAME, WHICH CUT THE PATHS (ISSUE #13766)
+    if (!recursive && this.item.getFilter() != null) {
       final String alias = getEndpointAlias();
       final Object matchedNodes = iCommandContext.getVariable(MatchPrefetchStep.PREFETCHED_MATCH_ALIAS_PREFIX + alias);
       if (matchedNodes != null) {
@@ -700,7 +741,7 @@ public class MatchEdgeTraverser {
       }
     }
 
-    final Object prevCurrent = iCommandContext.getVariable("current");
+    final Object prevCurrent = ownVariable(iCommandContext, "current");
     iCommandContext.setVariable("current", startingPoint);
     Object qR;
     try {

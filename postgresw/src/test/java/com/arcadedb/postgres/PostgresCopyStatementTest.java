@@ -126,6 +126,14 @@ class PostgresCopyStatementTest {
     assertCopyException("COPY t (a, b TO STDOUT", PostgresCopyStatement.SQLSTATE_SYNTAX_ERROR, "column list");
   }
 
+  @Test
+  void theQueryFormReadsItsLiteralsWithTheSettingOfTheSession() {
+    final String escaped = "SELECT 'it\\'s)' AS v";
+    assertThat(PostgresCopyStatement.parse("COPY (" + escaped + ") TO STDOUT", "sql", false).getQuery()).isEqualTo(escaped);
+    final String conforming = "SELECT 'a\\' AS v";
+    assertThat(PostgresCopyStatement.parse("COPY (" + conforming + ") TO STDOUT", "sql", true).getQuery()).isEqualTo(conforming);
+  }
+
   /**
    * Found in the review of issue #7858: the query form reads to the closing {@code )} with
    * {@code matchingParenthesis}, which scanned a back-tick identifier with {@code indexOf} - so an ESCAPED

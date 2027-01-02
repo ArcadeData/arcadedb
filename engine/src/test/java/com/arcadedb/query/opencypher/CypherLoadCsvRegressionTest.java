@@ -23,6 +23,9 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import org.assertj.core.api.SoftAssertions;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -360,6 +363,33 @@ class CypherLoadCsvRegressionTest {
       assertThat(rows("WITH row WHERE file() IS NOT NULL AND linenumber() > 0 RETURN 1 AS r")).hasSize(3);
       assertThat(rows("WITH row WHERE NOT file() IS NULL RETURN 1 AS r")).hasSize(3);
       assertThat(rows("WITH row WHERE file() IS NULL RETURN 1 AS r")).isEmpty();
+    }
+
+    /** The condition reads no variable, and yet each row has its own answer. */
+    @Test
+    void lineNumberAnswersInTheConditionOfAMatch() {
+      database.getSchema().createVertexType("LineNode").createProperty("k", Type.INTEGER);
+      database.getSchema().createEdgeType("LineEdge").createProperty("k", Type.INTEGER);
+      database.getSchema().getType("LineNode").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "k");
+      database.getSchema().getType("LineEdge").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "k");
+      database.transaction(() -> database.command("opencypher",
+          "UNWIND [1, 2, 3, 4] AS k CREATE (:LineNode {k: k})-[:LineEdge {k: k}]->(:LineNode {k: k + 10})").close());
+
+      final SoftAssertions softly = new SoftAssertions();
+      softly.assertThat(rows("MATCH (n:LineNode {k: 1}) WHERE linenumber() = 2 RETURN linenumber() AS r")).containsExactly(2);
+      softly.assertThat(rows("MATCH (n:LineNode {k: 1}) WHERE linenumber() > 1 AND n.k > 0 RETURN linenumber() AS r")).containsExactly(2, 3);
+      softly.assertThat(rows("MATCH (n:LineNode {k: 1}) WHERE file() IS NULL RETURN linenumber() AS r")).isEmpty();
+      softly.assertThat(rows("WITH row MATCH (n:LineNode {k: 1}) WHERE linenumber() <> 2 RETURN linenumber() AS r")).containsExactly(1, 3);
+      softly.assertThat(rows("MATCH (n:LineNode {k: linenumber()}) RETURN n.k AS r")).containsExactly(1, 2, 3);
+      softly.assertThat(rows("MATCH (n:LineNode) WHERE n.k = linenumber() RETURN n.k AS r")).containsExactly(1, 2, 3);
+      softly.assertThat(rows("MATCH (n:LineNode) WHERE n.k IN [linenumber()] RETURN n.k AS r")).containsExactly(1, 2, 3);
+      softly.assertThat(rows("MATCH (n:LineNode) WHERE n.k > linenumber() AND n.k < 5 RETURN n.k AS r")).containsExactlyInAnyOrder(2, 3, 4, 3, 4, 4);
+      softly.assertThat(rows("MATCH ()-[e:LineEdge {k: linenumber()}]->() RETURN e.k AS r")).containsExactly(1, 2, 3);
+      softly.assertThat(rows("MATCH ()-[e:LineEdge]->() WHERE e.k = linenumber() RETURN e.k AS r")).containsExactly(1, 2, 3);
+      softly.assertThat(rows("OPTIONAL MATCH (n:LineNode {k: 1}) WHERE linenumber() = 2 RETURN n.k AS r")).containsExactly(null, 1, null);
+      // Read by a later clause, off the rows of a planned MATCH
+      softly.assertThat(rows("MATCH (n:LineNode {k: 1})-[:LineEdge]->(m) RETURN linenumber() AS r")).containsExactly(1, 2, 3);
+      softly.assertAll();
     }
 
     // Regression: #6402

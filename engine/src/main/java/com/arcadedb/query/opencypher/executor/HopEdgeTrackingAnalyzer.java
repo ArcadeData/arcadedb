@@ -37,7 +37,6 @@ import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
 import com.arcadedb.query.opencypher.ast.WhereClause;
-import com.arcadedb.query.opencypher.executor.steps.QuantifiedPathStep;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -156,7 +155,7 @@ final class HopEdgeTrackingAnalyzer {
     // those placeholders decide it indirectly, which is what QuantifiedPathPattern's class javadoc asks
     // of every loop over getRelationships(). This is load-bearing: a "no" would let
     // computeHopEdgeTrackingNeeds drop the sibling hop's relationship variable, and without it on the
-    // row QuantifiedPathStep#collectBoundRelationships cannot see that edge and the group would reuse
+    // row QuantifiedPathWalk cannot see that edge and the group would reuse
     // it, breaking relationship isomorphism.
     if (relI instanceof QuantifiedPathPattern || relJ instanceof QuantifiedPathPattern)
       return true;

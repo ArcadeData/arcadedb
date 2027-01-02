@@ -24,6 +24,7 @@ import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.SubMillisKeys;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.security.SecurityDatabaseUser;
 
@@ -124,6 +125,11 @@ public class ManualIndexBuilder extends IndexBuilder<Index> {
       throw conflictWithExistingManualIndex(existing, indexType, unique);
     }
 
+    if (schema.isLostManualIndex(indexName))
+      throw new SchemaException("Cannot create the manual index '" + indexName + "': an index with that name exists, but the first page "
+          + "of its file is lost. Remove it with DROP INDEX `" + indexName + "` first: it is not replaced implicitly because a manual "
+          + "index holds the only copy of its entries");
+
     return schema.recordFileChanges(() -> {
       final AtomicReference<IndexInternal> result = new AtomicReference<>();
       database.transaction(() -> {
@@ -131,6 +137,7 @@ public class ManualIndexBuilder extends IndexBuilder<Index> {
         filePath = database.getDatabasePath() + File.separator + indexName;
 
         final IndexInternal index = schema.indexFactory.createIndex(this);
+        SubMillisKeys.choose(index, null, database);
 
         result.set(index);
 
@@ -160,7 +167,7 @@ public class ManualIndexBuilder extends IndexBuilder<Index> {
       });
 
       return result.get();
-    });
+    }, () -> SchemaDocumentSize.INDEX_SIZE + 2L * SchemaValueSize.of(indexName));
   }
 
   /**

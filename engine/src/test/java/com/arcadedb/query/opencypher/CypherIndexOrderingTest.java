@@ -19,19 +19,34 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Binary;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.BasePage;
+import com.arcadedb.engine.ImmutablePage;
+import com.arcadedb.engine.PageId;
+import com.arcadedb.engine.PaginatedComponentFile;
+import com.arcadedb.engine.WALFile;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.optimizer.RangePredicate;
+import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -958,6 +973,458 @@ class CypherIndexOrderingTest {
           rs.next();
         return rs.getExecutionPlan().get().prettyPrint(0, 2);
       }
+    }
+  }
+
+  /**
+   * Issue #13524: {@code ORDER BY v.x DESC LIMIT n} over a whole label on a nullable key the index does not hold the nulls
+   * of read every vertex of the label to find those with no key, before the first row, also when no vertex lacked one:
+   * linear in the label where the ascending order reads n entries. A pass that read the whole label and found none is now
+   * remembered for as long as the database does not change, so the statement that follows goes straight to the index.
+   * Every write, and whatever else could make the answer another, has the pass run again.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Nested
+  class Issue13524CypherNullKeyPassIsNotRepeated extends TestHelper {
+    private static final int    VERTICES = 2_000;
+    private static final String DESC     = "MATCH (r:R) RETURN r.k AS k ORDER BY r.k DESC LIMIT 10";
+
+    @Override
+    protected void beginTest() {
+      database.command("sql", "CREATE VERTEX TYPE R");
+      database.command("sql", "CREATE PROPERTY R.k LONG");
+      database.command("sql", "CREATE INDEX ON R (k) UNIQUE");
+    }
+
+    @Test
+    void theLabelIsReadOnceWhenNoVertexLacksTheKey() {
+      final List<Long> values = load(VERTICES);
+      final List<Object> top = expected(values, 10);
+
+      // The first statement has to read the label to know that no vertex lacks the key
+      assertThat(recordsReadBy(DESC, top)).isGreaterThanOrEqualTo(VERTICES);
+      // The next ones read the rows they return
+      assertThat(recordsReadBy(DESC, top)).isLessThan(100);
+      assertThat(recordsReadBy(DESC, top)).isLessThan(100);
+      // Another statement over the same label and key, which has its own plan
+      assertThat(recordsReadBy("MATCH (r:R) RETURN r.k AS k ORDER BY r.k DESC LIMIT 20", expected(values, 20))).isLessThan(100);
+      assertThat(profile(DESC)).contains("index order, descending, after null keys");
+    }
+
+    @Test
+    void ascendingPastTheLastKeyReadsTheLabelOnce() {
+      final List<Long> values = load(VERTICES);
+      final List<Object> all = new ArrayList<>(values);
+      all.sort(null);
+      final String query = "MATCH (r:R) RETURN r.k AS k ORDER BY r.k LIMIT " + (VERTICES + 5);
+
+      // The index entries, then the label for the vertices with no key
+      assertThat(recordsReadBy(query, all)).isGreaterThanOrEqualTo(2L * VERTICES);
+      assertThat(recordsReadBy(query, all)).isLessThan(2L * VERTICES);
+    }
+
+    @Test
+    void aVertexCreatedWithoutTheKeyComesFirstAgain() {
+      final List<Long> values = load(VERTICES);
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+
+      database.transaction(() -> database.newVertex("R").set("seq", -1).save());
+      values.add(null);
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+      // A label that holds a vertex with no key is read by every statement
+      assertThat(recordsReadBy(DESC, expected(values, 10))).isGreaterThanOrEqualTo(VERTICES);
+    }
+
+    @Test
+    void aKeySetToNullOrRemovedComesFirstAgain() {
+      final List<Long> values = load(VERTICES);
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+
+      database.command("opencypher", "MATCH (r:R {k: 3}) SET r.k = null");
+      values.remove(Long.valueOf(3L));
+      values.add(null);
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+
+      database.command("opencypher", "MATCH (r:R {k: 6}) REMOVE r.k");
+      values.remove(Long.valueOf(6L));
+      values.add(null);
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+
+      // Once they have a key again, the label is read once more and then no longer
+      database.command("opencypher", "MATCH (r:R) WHERE r.k IS NULL SET r.k = r.seq + 1000000");
+      final List<Object> top;
+      try (final ResultSet rs = database.query("sql", "SELECT k FROM R ORDER BY k DESC LIMIT 10")) {
+        top = new ArrayList<>(rs.stream().map(row -> row.<Object>getProperty("k")).toList());
+      }
+      assertThat(top).doesNotContainNull();
+      assertThat(recordsReadBy(DESC, top)).isGreaterThanOrEqualTo(VERTICES);
+      assertThat(recordsReadBy(DESC, top)).isLessThan(100);
+    }
+
+    @Test
+    void theOpenTransactionSeesItsOwnVertexWithoutAKey() {
+      final List<Long> values = load(VERTICES);
+      // Remembered at the count the database is at
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+
+      database.transaction(() -> {
+        database.newVertex("R").set("seq", -1).save();
+        final List<Long> inTransaction = new ArrayList<>(values);
+        inTransaction.add(null);
+
+        // Another session, which cannot see the new vertex, finds none again and remembers it
+        inAnotherThread(() -> {
+          assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+          assertThat(recordsReadBy(DESC, expected(values, 10))).isLessThan(100);
+        });
+
+        // Not an answer for the transaction that holds the vertex
+        assertThat(column(DESC)).containsExactlyElementsOf(expected(inTransaction, 10));
+      });
+
+      // Nor for anybody once it is committed
+      values.add(null);
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+    }
+
+    @Test
+    void aTransactionThatGaveTheOnlyVertexWithoutAKeyOneDoesNotSpeakForTheOthers() {
+      final List<Long> values = load(VERTICES);
+      database.transaction(() -> database.newVertex("R").set("seq", -1).save());
+      final List<Long> committed = new ArrayList<>(values);
+      committed.add(null);
+
+      database.begin();
+      try {
+        database.command("opencypher", "MATCH (r:R) WHERE r.k IS NULL SET r.k = 9000000");
+        final List<Long> inTransaction = new ArrayList<>(values);
+        inTransaction.add(9_000_000L);
+        // Twice: what the first run found must not be remembered
+        assertThat(column(DESC)).containsExactlyElementsOf(expected(inTransaction, 10));
+        assertThat(column(DESC)).containsExactlyElementsOf(expected(inTransaction, 10));
+
+        inAnotherThread(() -> assertThat(column(DESC)).containsExactlyElementsOf(expected(committed, 10)));
+      } finally {
+        database.rollback();
+      }
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(committed, 10));
+    }
+
+    @Test
+    void aRepeatableReadTransactionNeitherRemembersNorTrustsWhatIsRemembered() {
+      final List<Long> values = load(VERTICES);
+      final List<Object> top = expected(values, 10);
+
+      database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+      try {
+        assertThat(recordsReadBy(DESC, top)).isGreaterThanOrEqualTo(VERTICES);
+        assertThat(recordsReadBy(DESC, top)).isGreaterThanOrEqualTo(VERTICES);
+      } finally {
+        database.rollback();
+      }
+
+      assertThat(recordsReadBy(DESC, top)).isGreaterThanOrEqualTo(VERTICES);
+      assertThat(recordsReadBy(DESC, top)).isLessThan(100);
+
+      database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+      try {
+        assertThat(recordsReadBy(DESC, top)).isGreaterThanOrEqualTo(VERTICES);
+      } finally {
+        database.rollback();
+      }
+    }
+
+    @Test
+    void aSubTypeLackingTheKeyIsFoundThroughItsParent() {
+      final List<Long> values = load(300);
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+
+      database.command("sql", "CREATE VERTEX TYPE RChild EXTENDS R");
+      database.transaction(() -> database.newVertex("RChild").set("seq", -1).save());
+      values.add(null);
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+
+      // The subtype alone holds a vertex with no key, whatever was found on the parent before it had any
+      assertThat(column("MATCH (r:RChild) RETURN r.k AS k ORDER BY r.k DESC LIMIT 3")).containsExactly((Object) null);
+    }
+
+    @Test
+    void aTypeThatBecomesASubTypeBringsItsVerticesWithoutAKey() {
+      final List<Long> values = load(300);
+      database.command("sql", "CREATE VERTEX TYPE Late");
+      database.transaction(() -> database.newVertex("Late").set("seq", -1).save());
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+
+      database.getSchema().getType("Late").addSuperType("R");
+      values.add(null);
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+    }
+
+    @Test
+    void whatIsRememberedIsNotKeptWithoutBound() {
+      final GraphStatisticsCache cache = ((DatabaseInternal) database).getGraphStatisticsCache();
+      final int before = cache.size();
+      for (int i = 0; i < 5_000; i++)
+        cache.putNoRecordWithoutKey("T" + i, "k", 1L, List.of(i));
+      assertThat(cache.size() - before).isLessThanOrEqualTo(GraphStatisticsCache.MAX_NO_RECORD_WITHOUT_KEY);
+      // Only for the state it was found in
+      cache.putNoRecordWithoutKey("T", "k", 7L, List.of(1, 2));
+      assertThat(cache.isNoRecordWithoutKey("T", "k", 7L, List.of(1, 2))).isTrue();
+      assertThat(cache.isNoRecordWithoutKey("T", "k", 8L, List.of(1, 2))).isFalse();
+      assertThat(cache.isNoRecordWithoutKey("T", "k", 7L, List.of(1, 2, 3))).isFalse();
+      assertThat(cache.isNoRecordWithoutKey("T", "other", 7L, List.of(1, 2))).isFalse();
+      cache.clear();
+      assertThat(cache.isNoRecordWithoutKey("T", "k", 7L, List.of(1, 2))).isFalse();
+    }
+
+    /**
+     * The commit of a replicated database runs the two phases itself and counts the write before the pages can be read. What
+     * another session remembered in between, when it could not see the vertex yet, must not outlive the publication.
+     */
+    @Test
+    void aCommitInTwoPhasesIsSeenOnceItsPagesArePublished() {
+      final List<Long> values = load(VERTICES);
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+
+      database.begin();
+      database.newVertex("R").set("seq", -1).save();
+      inAnotherThread(() -> {
+        assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+        assertThat(recordsReadBy(DESC, expected(values, 10))).isLessThan(100);
+      });
+
+      final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
+      final TransactionContext.TransactionPhase1 phase1 = transaction.commit1stPhase(true);
+      final long beforePublication = ((DatabaseInternal) database).getModificationCount();
+      transaction.commit2ndPhase(phase1);
+      assertThat(((DatabaseInternal) database).getModificationCount()).isGreaterThan(beforePublication);
+
+      values.add(null);
+      inAnotherThread(() -> assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10)));
+      assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+    }
+
+    /**
+     * A follower applies the pages of a commit made elsewhere, with no transaction and no record write of its own: what it
+     * remembered before must not be trusted after.
+     */
+    @Test
+    void aReplicatedApplyHasTheLabelReadAgain() {
+      final List<Long> values = load(VERTICES);
+      final List<Object> top = expected(values, 10);
+      assertThat(recordsReadBy(DESC, top)).isGreaterThanOrEqualTo(VERTICES);
+      assertThat(recordsReadBy(DESC, top)).isLessThan(100);
+
+      final DatabaseInternal db = (DatabaseInternal) database;
+      final long beforeApply = db.getModificationCount();
+      assertThat(db.getTransactionManager().applyChanges(entryRewritingTheFirstPageOf("R"), Collections.emptyMap(), false)).isTrue();
+      assertThat(db.getModificationCount()).isGreaterThan(beforeApply);
+
+      assertThat(recordsReadBy(DESC, top)).isGreaterThanOrEqualTo(VERTICES);
+      assertThat(recordsReadBy(DESC, top)).isLessThan(100);
+    }
+
+    /** Dropping what is remembered while nothing changed costs one read of the label, and it is remembered again. */
+    @Test
+    void whatIsRememberedCanBeDroppedAtAnyTime() {
+      final List<Long> values = load(VERTICES);
+      final List<Object> top = expected(values, 10);
+      assertThat(recordsReadBy(DESC, top)).isGreaterThanOrEqualTo(VERTICES);
+      assertThat(recordsReadBy(DESC, top)).isLessThan(100);
+
+      ((DatabaseInternal) database).getGraphStatisticsCache().clear();
+      assertThat(recordsReadBy(DESC, top)).isGreaterThanOrEqualTo(VERTICES);
+      assertThat(recordsReadBy(DESC, top)).isLessThan(100);
+    }
+
+    /** The entry of another node's commit: one page of the first bucket of the type, its first bytes as they are, one version on. */
+    private WALFile.WALTransaction entryRewritingTheFirstPageOf(final String typeName) {
+      final DatabaseInternal db = (DatabaseInternal) database;
+      final int fileId = db.getSchema().getType(typeName).getBuckets(false).getFirst().getFileId();
+      final int pageSize = ((PaginatedComponentFile) db.getFileManager().getFile(fileId)).getPageSize();
+      final ImmutablePage page;
+      try {
+        page = db.getPageManager().getImmutablePage(new PageId(db, fileId, 0), pageSize, false, true);
+      } catch (final IOException e) {
+        throw new UncheckedIOException(e);
+      }
+
+      final WALFile.WALPage walPage = new WALFile.WALPage();
+      walPage.fileId = fileId;
+      walPage.pageNumber = 0;
+      walPage.currentPageVersion = (int) page.getVersion() + 1;
+      walPage.changesFrom = BasePage.PAGE_HEADER_SIZE;
+      walPage.changesTo = BasePage.PAGE_HEADER_SIZE + 10;
+      walPage.currentPageSize = page.getContentSize();
+      final byte[] content = new byte[11];
+      System.arraycopy(page.getContent().array(), walPage.changesFrom, content, 0, content.length);
+      walPage.currentContent = new Binary(content);
+
+      final WALFile.WALTransaction entry = new WALFile.WALTransaction();
+      entry.txId = 1L;
+      entry.timestamp = System.currentTimeMillis();
+      entry.pages = new WALFile.WALPage[] { walPage };
+      return entry;
+    }
+
+    /** Creates {@code count} vertices with shuffled keys, every one with a key, and returns the keys. */
+    private List<Long> load(final int count) {
+      final List<Long> keys = new ArrayList<>();
+      for (long i = 0; i < count; i++)
+        keys.add(i * 3);
+      Collections.shuffle(keys, new Random(11));
+      database.transaction(() -> {
+        for (int i = 0; i < count; i++)
+          database.newVertex("R").set("seq", i).set("k", keys.get(i)).save();
+      });
+      return keys;
+    }
+
+    /** The first rows of the values sorted descending the way openCypher (and Neo4j) sorts them: null first. */
+    private static List<Object> expected(final List<Long> values, final int limit) {
+      final List<Long> sorted = new ArrayList<>(values);
+      sorted.sort(Comparator.nullsLast(Comparator.<Long>naturalOrder()).reversed());
+      return new ArrayList<>(sorted.subList(0, Math.min(limit, sorted.size())));
+    }
+
+    private List<Object> column(final String query) {
+      final List<Object> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
+        while (rs.hasNext())
+          values.add(rs.next().getProperty("k"));
+      }
+      return values;
+    }
+
+    /** The records the query read, after checking that it answers {@code expected}. */
+    private long recordsReadBy(final String query, final List<Object> expected) {
+      final long before = ((Number) database.getStats().get("readRecord")).longValue();
+      assertThat(column(query)).containsExactlyElementsOf(expected);
+      return ((Number) database.getStats().get("readRecord")).longValue() - before;
+    }
+
+    private String profile(final String query) {
+      try (final ResultSet rs = database.query("opencypher", "PROFILE " + query, Map.of())) {
+        while (rs.hasNext())
+          rs.next();
+        return rs.getExecutionPlan().get().prettyPrint(0, 2);
+      }
+    }
+
+    private void inAnotherThread(final Runnable body) {
+      final Throwable[] failure = new Throwable[1];
+      final Thread thread = new Thread(() -> {
+        try {
+          body.run();
+        } catch (final Throwable t) {
+          failure[0] = t;
+        }
+      });
+      thread.start();
+      try {
+        thread.join();
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException(e);
+      }
+      if (failure[0] instanceof Error error)
+        throw error;
+      if (failure[0] != null)
+        throw new IllegalStateException(failure[0]);
+    }
+  }
+
+  /**
+   * Issue #13524: what one user's read of the label found must not let another skip the check of what they may read. A
+   * user who may not read a subtype of the label is refused the statement, as before anything was remembered.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Nested
+  class Issue13524CypherNullKeyPassKeepsTheAccessCheck {
+    @Test
+    void aUserWhoMayNotReadASubTypeIsStillRefused() {
+      final String path = "target/databases/Issue13524RestrictedUser";
+      final DatabaseFactory factory = new DatabaseFactory(path).setSecurity(db -> {
+      });
+      if (factory.exists())
+        factory.open().drop();
+
+      final Database db = factory.create();
+      try {
+        db.command("sql", "CREATE VERTEX TYPE R");
+        db.command("sql", "CREATE PROPERTY R.k LONG");
+        db.command("sql", "CREATE INDEX ON R (k) UNIQUE");
+        db.command("sql", "CREATE VERTEX TYPE RChild EXTENDS R");
+        db.transaction(() -> {
+          for (long i = 0; i < 50; i++)
+            db.newVertex("R").set("k", i + 1).save();
+          // The lowest key: the rows of the statement are read from the buckets the user may read
+          db.newVertex("RChild").set("k", 0L).save();
+        });
+        final List<Integer> hidden = db.getSchema().getType("RChild").getBucketIds(false);
+        final String query = "MATCH (r:R) RETURN r.k AS k ORDER BY r.k DESC LIMIT 3";
+
+        final SecurityDatabaseUser restricted = userDeniedReadOn(hidden);
+        final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(db.getDatabasePath());
+        context.setCurrentUser(restricted);
+        assertThatThrownBy(() -> keys(db, query)).isInstanceOf(SecurityException.class);
+
+        // An unrestricted read finds no vertex without a key, twice
+        context.setCurrentUser(null);
+        assertThat(keys(db, query)).containsExactly(50L, 49L, 48L);
+        assertThat(keys(db, query)).containsExactly(50L, 49L, 48L);
+
+        context.setCurrentUser(restricted);
+        assertThatThrownBy(() -> keys(db, query)).isInstanceOf(SecurityException.class);
+      } finally {
+        DatabaseContext.INSTANCE.getContext(db.getDatabasePath()).setCurrentUser(null);
+        db.drop();
+        factory.close();
+      }
+    }
+
+    private List<Object> keys(final Database db, final String query) {
+      final List<Object> values = new ArrayList<>();
+      try (final ResultSet rs = db.query("opencypher", query, Map.of())) {
+        while (rs.hasNext())
+          values.add(rs.next().getProperty("k"));
+      }
+      return values;
+    }
+
+    /** A principal that may do everything but read the records of {@code hiddenBuckets}. */
+    private SecurityDatabaseUser userDeniedReadOn(final List<Integer> hiddenBuckets) {
+      return new SecurityDatabaseUser() {
+        @Override
+        public String getName() {
+          return "restricted";
+        }
+
+        @Override
+        public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
+          return true;
+        }
+
+        @Override
+        public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+          return access != ACCESS.READ_RECORD || !hiddenBuckets.contains(fileId);
+        }
+
+        @Override
+        public long getResultSetLimit() {
+          return -1L;
+        }
+
+        @Override
+        public long getReadTimeout() {
+          return -1L;
+        }
+      };
     }
   }
 

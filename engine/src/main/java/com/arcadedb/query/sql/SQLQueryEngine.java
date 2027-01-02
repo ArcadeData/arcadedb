@@ -380,6 +380,11 @@ public class SQLQueryEngine implements QueryEngine {
     final Set<OperationType> libraryWrites = libraryFunctionWrites(statement);
     return new AnalyzedQuery() {
       @Override
+      public boolean returnsAcknowledgementOnly() {
+        return statement.returnsAcknowledgementOnly();
+      }
+
+      @Override
       public boolean isIdempotent() {
         return statement.isIdempotent() && libraryWrites.isEmpty();
       }

@@ -118,7 +118,8 @@ class IdNestedLoopJoinTest extends TestHelper {
       rows.add(row);
     }
     final ListRows left = new ListRows(1, rows);
-    final IdNestedLoopJoin join = new IdNestedLoopJoin(left, "n", labels, false, new VariableExpression("id"), filter, 10, ids.size());
+    final IdNestedLoopJoin join = new IdNestedLoopJoin(left, "n", labels, false, new VariableExpression("id"), filter, 10, ids.size(),
+        null);
     final BasicCommandContext context = new BasicCommandContext();
     context.setDatabase(database);
     final List<String> out = new ArrayList<>();

@@ -49,7 +49,14 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
 
   @Override
   public ResultSet fetchNext(final int n) {
-    return lastStep.syncPull(context, n);
+    final StatementDeadlineScope.Scope outer = StatementDeadlineScope.enter(context);
+    final ResultSet rows;
+    try {
+      rows = lastStep.syncPull(context, n);
+    } finally {
+      StatementDeadlineScope.exit(outer);
+    }
+    return StatementDeadlineScope.bind(context, rows);
   }
 
   @Override
@@ -142,12 +149,15 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
 
   @Override
   public boolean isStillValid(final CommandContext context) {
-    if (typesWithoutOwnRecords == null)
-      return true;
-    final Database database = context.getDatabase();
-    for (final String typeName : typesWithoutOwnRecords)
-      // O(1) per bucket, and it counts the records of the current transaction too
-      if (!database.getSchema().existsType(typeName) || database.countType(typeName, false) > 0)
+    if (typesWithoutOwnRecords != null) {
+      final Database database = context.getDatabase();
+      for (final String typeName : typesWithoutOwnRecords)
+        // O(1) per bucket, and it counts the records of the current transaction too
+        if (!database.getSchema().existsType(typeName) || database.countType(typeName, false) > 0)
+          return false;
+    }
+    for (final ExecutionStepInternal step : steps)
+      if (!step.isStillValid(context))
         return false;
     return true;
   }
@@ -156,8 +166,15 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
   @Override
   public FacetResults getFacets() {
     for (final ExecutionStepInternal step : steps)
-      if (step instanceof FacetCollectStep collect)
-        return collect.facets();
+      if (step instanceof FacetCollectStep collect) {
+        // The drain reads records outside any pull of the plan
+        final StatementDeadlineScope.Scope outer = StatementDeadlineScope.enter(context);
+        try {
+          return collect.facets();
+        } finally {
+          StatementDeadlineScope.exit(outer);
+        }
+      }
     return null;
   }
 

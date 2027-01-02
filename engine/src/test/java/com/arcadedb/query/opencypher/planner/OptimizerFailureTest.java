@@ -33,6 +33,7 @@ import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
@@ -217,7 +218,7 @@ class OptimizerFailureTest extends TestHelper {
 
   @Test
   void anUnsupportedPatternReadsAsBefore() {
-    final String query = "OPTIONAL MATCH (p:Person) RETURN p";
+    final String query = "MATCH (a:Person)-[:KNOWS {w: 1}]->(:Person), (:Person)-[:KNOWS]->(:Person) RETURN a";
     final CypherExecutionPlan plan = new CypherExecutionPlanner((DatabaseInternal) database, parse(query), Map.of(), evaluator(),
         query).createExecutionPlan(database.getConfiguration());
     assertThat(plan.getOptimizerFailure()).isNull();
@@ -409,9 +410,7 @@ class OptimizerFailureTest extends TestHelper {
   /** A run its route keeps on the steps is never given to the optimizer, so the optimizer cannot fail on it. */
   @Test
   void aRunOfMatchClausesTheStepsKeepNeverReachesTheOptimizer() {
-    // a CALL before the run, whose bindings a segment does not model (a MATCH that looks a node up by a value of the row is planned
-    // by the optimizer since #15778)
-    final String query = "CALL { RETURN 'Alice' AS name } MATCH (p:Person {name: name}) RETURN p.name";
+    final String query = LegacySteps.FIRST_CLAUSE + "MATCH (p:Person {name: 'Alice'}) RETURN p.name";
     final CypherExecutionPlan plan = new CypherExecutionPlanner((DatabaseInternal) database, parse(query), Map.of(), evaluator(), query) {
       @Override
       protected PhysicalPlan optimizeSegment(final MatchSegment segment) {

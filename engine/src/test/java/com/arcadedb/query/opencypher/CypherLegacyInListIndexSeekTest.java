@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.QueryHeapBudgetTestSupport;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -38,7 +39,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * A {@code WHERE n.prop IN <list>} on an indexed property seeks the index on the legacy MATCH path too, which every query
- * with an OPTIONAL MATCH takes, instead of scanning the type and comparing each record with every element. Each query is
+ * with a path variable takes, instead of scanning the type and comparing each record with every element. Each query is
  * checked against the same predicate on {@code idCopy}, an unindexed copy of {@code id}, so the scan defines the answer.
  * <p>
  * The rows are compared as they come back, never sorted first (issue #10392): a comparison that sorts cannot see a difference of
@@ -48,7 +49,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * partition it, and one order under an ORDER BY.
  */
 class CypherLegacyInListIndexSeekTest extends TestHelper {
-  private static final String OPTIONAL_TAIL = " OPTIONAL MATCH (p)-[:KNOWS]->(q:Person) RETURN p.id AS id";
+  private static final String OPTIONAL_TAIL = " OPTIONAL MATCH /*steps*/ (p)-[:KNOWS]->(q:Person) RETURN p.id AS id";
 
   @Override
   protected void beginTest() {
@@ -319,10 +320,10 @@ class CypherLegacyInListIndexSeekTest extends TestHelper {
     // seek holds
     QueryHeapBudgetTestSupport.awaitNoReservationLeft();
     final long baseline = QueryHeapBudget.getReservedBytes();
-    final String query = "MATCH (b:Big) WHERE b.k IN $keys OPTIONAL MATCH (b)-[:KNOWS]->(q) RETURN b.k AS id";
+    final String query = "MATCH (b:Big) WHERE b.k IN $keys OPTIONAL MATCH /*steps*/ (b)-[:KNOWS]->(q) RETURN b.k AS id";
     assertThat(plan(query + " LIMIT 1", Map.of("keys", keys))).contains("[index: Big[k]]");
 
-    final ResultSet rs = database.query("opencypher", query, Map.of("keys", keys));
+    final ResultSet rs = LegacySteps.queryAsMarked(database, query, Map.of("keys", keys));
     try {
       for (int i = 0; i < 25_000; i++)
         rs.next();
@@ -356,7 +357,7 @@ class CypherLegacyInListIndexSeekTest extends TestHelper {
   /** The ids in the order the query returned them: sorting here would hide the very difference of order between plans (issue #10392). */
   private List<Integer> ids(final String cypher, final Map<String, Object> params) {
     final List<Integer> ids = new ArrayList<>();
-    try (final ResultSet rs = params != null ? database.query("opencypher", cypher, params) : database.query("opencypher", cypher)) {
+    try (final ResultSet rs = params != null ? LegacySteps.queryAsMarked(database, cypher, params) : LegacySteps.queryAsMarked(database, cypher)) {
       while (rs.hasNext())
         ids.add(rs.next().<Integer>getProperty("id"));
     }
@@ -365,8 +366,8 @@ class CypherLegacyInListIndexSeekTest extends TestHelper {
 
   private String plan(final String cypher, final Map<String, Object> params) {
     try (final ResultSet rs = params != null ?
-        database.query("opencypher", "PROFILE " + cypher, params) :
-        database.query("opencypher", "PROFILE " + cypher)) {
+        LegacySteps.queryAsMarked(database, "PROFILE " + cypher, params) :
+        LegacySteps.queryAsMarked(database, "PROFILE " + cypher)) {
       while (rs.hasNext())
         rs.next();
       return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);

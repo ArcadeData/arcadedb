@@ -39,6 +39,12 @@ public class ProjectionItem extends SimpleNode {
   public Expression       expression;
   public Boolean          aggregate;
   public NestedProjection nestedProjection;
+  /**
+   * Set by the planner alone, on an item it adds to read back a column an earlier projection of the same plan wrote: the value is the
+   * column of the row this item is named after, as it is. Evaluating the name instead resolves a {@code $} name to the context variable
+   * before the column of the row, so a LET key of a GROUP BY answered the last record's value for every group (#15990).
+   */
+  public boolean          readsRowColumn;
 
   // Cache for the default alias (no explicit `AS`), computed from `expression` on first use. `expression.getDefaultAlias()`
   // allocates and escapes a fresh Identifier on every call, so on a full-scan GROUP BY without an alias this is called once
@@ -163,6 +169,8 @@ public class ProjectionItem extends SimpleNode {
   }
 
   public Object execute(final Result currentRecord, final CommandContext context) {
+    if (readsRowColumn)
+      return currentRecord.getProperty(getProjectionAliasAsString());
     Object result;
     if (all) {
       result = currentRecord;
@@ -257,6 +265,7 @@ public class ProjectionItem extends SimpleNode {
     result.expression = expression == null ? null : expression.copy();
     result.nestedProjection = nestedProjection == null ? null : nestedProjection.copy();
     result.aggregate = aggregate;
+    result.readsRowColumn = readsRowColumn;
     return result;
   }
 
@@ -267,14 +276,14 @@ public class ProjectionItem extends SimpleNode {
     if (o == null || getClass() != o.getClass())
       return false;
     final ProjectionItem that = (ProjectionItem) o;
-    return exclude == that.exclude && all == that.all && Objects.equals(alias, that.alias) && Objects.equals(expression,
-        that.expression) && Objects.equals(
-        aggregate, that.aggregate) && Objects.equals(nestedProjection, that.nestedProjection);
+    return exclude == that.exclude && all == that.all && readsRowColumn == that.readsRowColumn && Objects.equals(alias, that.alias)
+        && Objects.equals(expression, that.expression) && Objects.equals(aggregate, that.aggregate) && Objects.equals(
+        nestedProjection, that.nestedProjection);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(exclude, all, alias, expression, aggregate, nestedProjection);
+    return Objects.hash(exclude, all, readsRowColumn, alias, expression, aggregate, nestedProjection);
   }
 
   public void extractSubQueries(final SubQueryCollector collector) {
@@ -304,6 +313,8 @@ public class ProjectionItem extends SimpleNode {
 
     json.put("exclude", exclude);
     json.put("all", all);
+    if (readsRowColumn)
+      json.put("readsRowColumn", true);
     if (alias != null) {
       json.put("alias", alias.toJSON());
     }

@@ -485,7 +485,7 @@ public class Neo4jAdminCsvImporter {
             if (++nodes % PROGRESS_EVERY == 0)
               LogManager.instance().log(this, Level.INFO, "neo4j-admin CSV import: %,d nodes imported", nodes);
 
-            if (++inTransaction[0] % commitEvery == 0) {
+            if (++inTransaction[0] % commitEvery == 0 || ImporterTransactions.isBatchLarge(ownTx[0])) {
               ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
               beginTransaction(txOpen, ownTx);
             }

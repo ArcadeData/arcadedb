@@ -97,7 +97,7 @@ public class ConcealingWebSocketChannelizer extends WebSocketChannelizer {
   /**
    * Publishes the connection of a request on the Netty thread for the length of its read (issue #9962): the evaluation is
    * submitted to the Gremlin pool from inside that read, where {@link GremlinPrincipalPropagatingExecutorService}
-   * captures it with the user.
+   * captures it with the user. Both are cleared at the end of the read.
    */
   @ChannelHandler.Sharable
   static class RequestClientPublisher extends ChannelInboundHandlerAdapter {

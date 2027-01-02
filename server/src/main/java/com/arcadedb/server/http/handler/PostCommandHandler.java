@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.async.AsyncResultsetCallback;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.ResultRowCapScope;
 import com.arcadedb.query.facet.FacetResults;
@@ -359,7 +360,11 @@ public class PostCommandHandler extends AbstractQueryHandler {
     // materializeResultSet before any cap could look at it. With the ceiling in the cap the engine stops one row past it (issue #5719).
     // Only the caller's own value needs clamping here: getDefaultRowLimit() is already bounded by the ceiling.
     final int maxResultRows = getMaxResultRows();
-    final int responseCap = requestLimit != null ? applyMaxResultRows(requestLimit, maxResultRows) : getDefaultRowLimit();
+    // A peer's forward in a body the peer built itself: the ceiling takes the place of the default (issue #15996), so a longer
+    // answer is cut there, while a LIMIT of the command above the ceiling is refused as for any caller
+    final boolean noDefaultLimit = exchange.getAttachment(FORWARDED_NO_DEFAULT_LIMIT) != null;
+    final int defaultLimit = !noDefaultLimit ? getDefaultRowLimit() : maxResultRows > 0 ? maxResultRows : -1;
+    final int responseCap = requestLimit != null ? applyMaxResultRows(requestLimit, maxResultRows) : defaultLimit;
     final boolean rowCapped = appliesRowCap(command, language, responseCap, database);
     // The text as it came, for the log and the running query (the script gets its closing semicolon below)
     final String originalCommand = command;
@@ -421,7 +426,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
         // caller), the configured default. Only the last one can drop rows the caller never asked to drop, and that is
         // exactly what 'truncated' reports below (issue #5711).
         final int planLimit = rowCapped ? 0 : getPlanLimit(qResult);
-        final int limit = resolveLimit(requestLimit, planLimit);
+        final int limit = resolveLimit(requestLimit, planLimit, defaultLimit);
         final SerializationOutcome outcome;
 
         if (streaming)
@@ -492,7 +497,9 @@ public class PostCommandHandler extends AbstractQueryHandler {
         }
 
         reportLimits(response, limit, outcome);
-        logIfTruncatedByDefault(database.getName(), originalCommand, limit, requestLimit, planLimit, outcome);
+        // the node that forwarded it tells its own log
+        if (!noDefaultLimit)
+          logIfTruncatedByDefault(database.getName(), originalCommand, limit, requestLimit, planLimit, outcome);
 
         if (detailedProfile)
           response.put("profile", profile.toJSON());
@@ -603,6 +610,11 @@ public class PostCommandHandler extends AbstractQueryHandler {
 
       @Override
       public void onError(final Exception exception) {
+        if (exception instanceof QueryTerminatedException) {
+          LogManager.instance().log(this, Level.INFO, "Async command in database \"%s\" stopped: %s", null, database.getName(),
+              exception.getMessage());
+          return;
+        }
         LogManager.instance().log(this, Level.SEVERE, "Async command in database \"%s\" failed.", null, database.getName());
         LogManager.instance().log(this, Level.SEVERE, "", exception);
       }

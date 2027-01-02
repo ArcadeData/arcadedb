@@ -23,6 +23,7 @@ import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
@@ -106,6 +107,7 @@ public class AllNodesScan extends AbstractPhysicalOperator {
 
         while (buffer.size() < n && vertices.hasNext()) {
           guard.check();
+          QueryHeapBudget.checkMemoryPressure(guard);
           final Result row = rows.map(vertices.next(), context);
           if (row != null)
             buffer.add(row);

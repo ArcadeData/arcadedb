@@ -180,6 +180,8 @@ public class PageManager extends LockContext {
   // callWithPublicationsHeld, all guarded by publicationGate: the holds granted (never above zero while a publication is in flight),
   // the callers waiting for one, the publications waiting for the holds, and those of them that waited past PUBLICATION_DEFER_NANOS
   private          int                                publicationHolds;
+  // One entry for each hold granted, the thread it was granted to
+  private final    List<Thread>                       publicationHolders = new ArrayList<>(4);
   private          int                                publicationHoldsWaiting;
   private          int                                publicationsWaiting;
   private          int                                publicationsOverdue;
@@ -291,6 +293,8 @@ public class PageManager extends LockContext {
   private static final ThreadLocal<byte[]> PRE_IMAGE_BUFFER = ThreadLocal.withInitial(() -> new byte[0]);
   // The bulk scan open on the thread (issue #11011), see beginBulkScan()
   private static final ThreadLocal<BulkScan> BULK_SCAN = new ThreadLocal<>();
+  // The buffers of the bucket scan reading a batch on the thread (issue #16310), see enterScan()
+  private static final ThreadLocal<ScanBuffers> SCAN_BUFFERS = new ThreadLocal<>();
 
   /**
    * Hard wall-clock budget for EVERYTHING the t0 barrier does with the JVM-wide page-manager lock held (#6125): the
@@ -313,6 +317,14 @@ public class PageManager extends LockContext {
 
   /** One eviction pass per window while the read cache is over its RAM cap. Read from the coarse clock, see {@link #checkForPageDisposal()}. */
   private static final long EVICTION_THROTTLE_MS = 100;
+  /**
+   * How far over its cap the read cache goes before the eviction stops waiting for its window (issue #16310): a twentieth. A pass frees
+   * at least what is over the cap, so its cost is spread over that many page loads at least, and a thread that finds one running waits for
+   * it, which is what keeps the pages of many readers from getting in faster than they go out.
+   */
+  private static final int  EVICTION_OVERSHOOT_DIVISOR = 20;
+  /** A bucket larger than this fraction of the read cache is scanned without evicting anything for it (issue #16310). */
+  private static final int  LARGE_SCAN_CACHE_DIVISOR = 4;
 
   /**
    * Fraction of the space still usable on the spill volume that the automatically sized shadow cap may claim
@@ -331,6 +343,12 @@ public class PageManager extends LockContext {
 
   /** The installed test-only page-write fault injector, {@code null} when there is none. See {@link PageWriteFaultInjector}. */
   private static volatile PageWriteFaultInjector pageWriteFaultInjector = null;
+
+  /**
+   * Test-only hook, {@code null} otherwise: receives the page a flush decided to write, right after it looked at the state of the
+   * database, so that a test can fence the database in between (issue #16328). JVM-wide: clear it in a {@code finally}.
+   */
+  static volatile Consumer<PageId> flushStateCheckedHookForTesting;
 
   /**
    * TEST-ONLY fault injection on the logical page-read funnel (#6282, item 4).
@@ -600,6 +618,8 @@ public class PageManager extends LockContext {
       throw new ConfigurationException(
           GlobalConfiguration.MAX_PAGE_RAM.getKey() + " configuration is invalid (" + (maxRAM / (1024 * 1024)) + " MB)");
 
+    MemoryPressure.checkMaxHeap();
+
     flushThread = new PageManagerFlushThread(this, configuration);
     flushThread.start();
   }
@@ -682,6 +702,35 @@ public class PageManager extends LockContext {
       return true;
     try {
       return thread.waitPagesPendingNowOfDatabaseAreFlushedUntil(database, System.currentTimeMillis() + maxWaitMillis);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
+  }
+
+  /**
+   * Whether a committed page of the database is missing from its file because its write failed (issue #15918). Such a page is not
+   * part of the backlog {@link #waitPagesPendingNowOfDatabaseAreFlushed} waits for, so a reader of the files that only wants to know
+   * whether they are complete asks this too (issue #15924). One emptiness check in the steady state.
+   */
+  public boolean hasFailedFlushOf(final Database database) {
+    final PageManagerFlushThread thread = flushThread;
+    return thread != null && thread.hasFailedFlushOf(database);
+  }
+
+  /**
+   * Gives the retry of the pages of the database whose write failed up to {@code maxWaitMillis} to put them in their files (issue
+   * #15924). Returns at once when there is none, and when the flush of the database is suspended, since nothing is retried then.
+   *
+   * @return {@code true} when no failed page is left, {@code false} when one still is at the bound or the calling thread was
+   *     interrupted (its interrupt flag is restored)
+   */
+  public boolean waitFailedFlushesOfDatabase(final Database database, final long maxWaitMillis) {
+    final PageManagerFlushThread thread = flushThread;
+    if (thread == null)
+      return true;
+    try {
+      return thread.waitFailedFlushesOfDatabaseUntil(database, System.currentTimeMillis() + Math.max(0L, maxWaitMillis));
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
       return false;
@@ -827,15 +876,7 @@ public class PageManager extends LockContext {
     // suspendLock(database) - the same lock every transition of its suspension state already uses - so it can
     // never straddle a resume this way: it joins only when the database is suspended AND no resume is in
     // flight for it, in the same instant it acquires.
-    lock();
-    final boolean joinedExisting;
-    try {
-      joinedExisting = thread.tryJoinActiveSuspension(database);
-    } finally {
-      unlock();
-    }
-
-    if (joinedExisting) {
+    if (joinActiveSuspension(thread, database)) {
       // Genuinely nested: this database was already frozen - and, by tryJoinActiveSuspension's own atomicity,
       // genuinely still held by another live suspender - so this window is what an overlapping caller is
       // entitled to (#5068 - "every caller... owns its whole window even when the windows overlap", e.g. a
@@ -860,7 +901,17 @@ public class PageManager extends LockContext {
     //
     // STEP 1: THE BULK DRAIN, DELIBERATELY OUTSIDE EVERY LOCK - the same first step openSnapshot's own barrier
     // takes, and for the same reason (it is the long part, and committers must not queue behind it).
-    if (!waitAllPagesOfDatabaseAreFlushed(database))
+    PageManagerFlushThread.DrainOutcome drained;
+    while ((drained = thread.waitBacklogOfDatabaseIsFlushed(database, true)) == PageManagerFlushThread.DrainOutcome.SUSPENDED)
+      // Another suspender came first while this thread was draining: its pages are deferred until it leaves, so waiting for them would
+      // only run into the timeout (issue #16014). Joined as in the fast path, or drained again if it left meanwhile.
+      // No spinning: the join is refused only once the suspension ended or is being resumed, and the drain then parks again
+      if (joinActiveSuspension(thread, database)) {
+        runAlreadySuspended(thread, database, callback);
+        return;
+      }
+
+    if (drained == PageManagerFlushThread.DrainOutcome.GAVE_UP)
       throw new IOException(
           "Cannot freeze the files of database '" + database.getName()
               + "': the flush queue did not drain within the timeout, so the on-disk image would not reflect "
@@ -949,6 +1000,16 @@ public class PageManager extends LockContext {
       CodeUtils.executeIgnoringExceptions(callback, "Error during suspend flush", true);
     } finally {
       thread.setSuspended(database, false);
+    }
+  }
+
+  /** {@link PageManagerFlushThread#tryJoinActiveSuspension} under the page-manager lock, as every acquisition of a suspension. */
+  private boolean joinActiveSuspension(final PageManagerFlushThread thread, final Database database) {
+    lock();
+    try {
+      return thread.tryJoinActiveSuspension(database);
+    } finally {
+      unlock();
     }
   }
 
@@ -1137,8 +1198,9 @@ public class PageManager extends LockContext {
       PageSnapshot published = null;
       try {
         // STEP 1: THE BULK DRAIN, DELIBERATELY OUTSIDE EVERY LOCK. IT IS THE LONG PART, AND MAKING COMMITTERS WAIT
-        // FOR IT WOULD BE THE STALL THIS DESIGN EXISTS TO REMOVE
-        if (!waitAllPagesOfDatabaseAreFlushed(database))
+        // FOR IT WOULD BE THE STALL THIS DESIGN EXISTS TO REMOVE. WHILE ANOTHER READER KEEPS THE FLUSH SUSPENDED IT WAITS FOR
+        // THAT READER, UP TO arcadedb.flushAllPagesTimeout: THE PAGES COMMITTED MEANWHILE REACH THE FILES ONLY WHEN IT LEAVES
+        if (thread.waitBacklogOfDatabaseIsFlushed(database, false) != PageManagerFlushThread.DrainOutcome.DRAINED)
           LogManager.instance().log(this, Level.WARNING,
               "Snapshot of database '%s': the flush queue did not drain within the timeout, the snapshot point may be behind the last committed transaction",
               null, database.getName());
@@ -1170,12 +1232,15 @@ public class PageManager extends LockContext {
             // THE SYNCHRONOUS PAGE WRITE AND THE FLUSH ENQUEUE, SO NOTHING CAN FEED THE PIPELINE WHILE WE HOLD IT
             // AND THIS CONVERGES BY CONSTRUCTION. IT COVERS EXACTLY THE COMMITS THAT LANDED SINCE STEP 1, WHICH IS
             // WHY THE RETRY LOOP OF #6075 IS GONE (#6125)
-            if (!thread.waitPendingPagesOfDatabaseUntil(database, deadline))
+            final boolean settled = thread.waitPendingPagesOfDatabaseUntil(database, deadline);
+            if (!settled)
               // NOT FATAL: A SNAPSHOT TAKEN OVER A STILL-QUEUED BATCH IS CONSISTENT, JUST POSSIBLY BEHIND - THE
               // BATCH BOUNDARY IS GUARANTEED BY THE SUSPENSION BELOW, NOT BY THIS DRAIN
               LogManager.instance().log(this, Level.WARNING,
-                  "Snapshot of database '%s': the flush pipeline did not settle within %d ms under the publication lock, the snapshot point may be behind the last committed transaction",
-                  null, database.getName(), SNAPSHOT_BARRIER_MAX_MILLIS);
+                  "Snapshot of database '%s': the flush pipeline did not settle under the publication lock (%s), the snapshot point may be behind the last committed transaction",
+                  null, database.getName(), thread.isSuspended(database) ?
+                      "another reader keeps the page flush suspended" :
+                      "waited " + SNAPSHOT_BARRIER_MAX_MILLIS + " ms");
 
             if (!thread.trySuspendUntil(database, deadline))
               // A CONCURRENT RESUME IS FLUSHING ITS DEFERRED BACKLOG (UP TO flushSuspendMaxDeferredRAM) AND WOULD
@@ -1224,7 +1289,7 @@ public class PageManager extends LockContext {
             // be physically deleted, because deferFileDrop only protects windows that are already published, and the
             // snapshot would then be holding a closed channel
             published = database.getFileManager().executeWithFileSetLocked(
-                () -> registerSnapshot(buildSnapshot(database, spillDirectory, spillVolumeUsableSpace)));
+                () -> registerSnapshot(buildSnapshot(database, spillDirectory, spillVolumeUsableSpace, settled)));
             return published;
           } finally {
             unlock();
@@ -1367,7 +1432,7 @@ public class PageManager extends LockContext {
    * @param spillVolumeUsableSpace  bytes still usable there at that moment, {@code <= 0} when it could not be read.
    */
   private PageSnapshot buildSnapshot(final DatabaseInternal database, final File spillDirectory,
-      final long spillVolumeUsableSpace) throws IOException {
+      final long spillVolumeUsableSpace, final boolean settled) throws IOException {
     final List<PageSnapshot.SnapshotFile> files = new ArrayList<>();
     for (final ComponentFile file : database.getFileManager().getFiles()) {
       // A null slot is a dropped file id, or the reserved slot of a file id that has been allocated but whose file does
@@ -1402,7 +1467,10 @@ public class PageManager extends LockContext {
         "snapshot-" + snapshotCounter.incrementAndGet() + "." + PageSnapshot.SHADOW_FILE_EXT);
     final long maxSize = snapshotMaxShadowSize(configuration, files, spillVolumeUsableSpace);
 
-    return new PageSnapshot(database, this, database.getTransactionManager().getLastTransactionId(), files,
+    // With committed pages still pending, the last id names a transaction the files miss: no id rather than a wrong one, or the follower
+    // that receives them would be taken for as recent as it (issue #16014)
+    final long lastTxId = settled ? database.getTransactionManager().getLastTransactionId() : -1L;
+    return new PageSnapshot(database, this, lastTxId, files,
         captureConfigurationFiles(database), new PageShadow(spillFile, maxRAM, maxSize));
   }
 
@@ -1961,6 +2029,55 @@ public class PageManager extends LockContext {
     return page != null ? page.getSharedImmutableView() : null;
   }
 
+  /**
+   * {@link #getSharedImmutablePage} for a reader that keeps nothing of the page, nor a view of it, past the read it is part of: the only
+   * readers a scan may take the array of a page back from (issue #16310). Any other reader of a page of the scan's ring keeps the page.
+   */
+  public ImmutablePage getSharedPageForTransientReads(final PageId pageId, final int pageSize) throws IOException {
+    final CachedPage page = getCachedPage(pageId, pageSize, false, true, true);
+    return page != null ? page.getSharedImmutableView() : null;
+  }
+
+  /**
+   * Makes the page reads of the calling thread go through the buffers of a scan until {@link #exitScan}, which must run in a finally.
+   *
+   * @return the buffers that were in use, to give to {@link #exitScan}
+   */
+  static ScanBuffers enterScan(final ScanBuffers buffers) {
+    final ScanBuffers previous = SCAN_BUFFERS.get();
+    SCAN_BUFFERS.set(buffers);
+    return previous;
+  }
+
+  static void exitScan(final ScanBuffers previous) {
+    if (previous == null)
+      SCAN_BUFFERS.remove();
+    else
+      SCAN_BUFFERS.set(previous);
+  }
+
+  /** The buffers of the scan reading a batch on the calling thread, when it is a scan of that file, or null. */
+  static ScanBuffers currentScanOf(final PageId pageId) {
+    final ScanBuffers buffers = SCAN_BUFFERS.get();
+    return buffers != null && buffers.isOf(pageId) ? buffers : null;
+  }
+
+  /** Whether a bucket of {@code bytes} is too large to be worth evicting other pages for when it is scanned (issue #16310). */
+  boolean isLargeScan(final long bytes) {
+    return bytes > maxRAM / LARGE_SCAN_CACHE_DIVISOR;
+  }
+
+  /** The cap of the read cache: the configured one, or a part of it while the process is short of memory (issue #16310). */
+  private long readCacheCap() {
+    if (MemoryPressure.lastLevel() == MemoryPressure.NONE)
+      return maxRAM;
+    return switch (MemoryPressure.getLevel()) {
+      case MemoryPressure.NONE -> maxRAM;
+      case MemoryPressure.HIGH -> maxRAM / 2;
+      default -> maxRAM / 4;
+    };
+  }
+
   public MutablePage getMutablePage(final PageId pageId, final int pageSize, final boolean isNew, final boolean createIfNotExists)
       throws IOException {
     return getMutablePage(pageId, pageSize, isNew, createIfNotExists, null);
@@ -2333,6 +2450,7 @@ public class PageManager extends LockContext {
   }
 
   public void overwritePage(final MutablePage page) throws IOException {
+    page.clearWrittenSynchronously();
     final int stripe = beginVersionPublication(page.pageId);
     try {
       readCache.remove(page.pageId);
@@ -2418,7 +2536,7 @@ public class PageManager extends LockContext {
       // read cache evicts it a reader and the next version probe get the older file image. Its WAL ack, and those of the older
       // copies, stay withheld, so the WAL still replays them
       if (!thread.tryRegisterFailedFlush(mostRecent))
-        thread.pageIndex.put(mostRecent);
+        thread.pageIndex.putBackFailed(mostRecent);
       throw e;
     }
 
@@ -2732,6 +2850,17 @@ public class PageManager extends LockContext {
   }
 
   /**
+   * Whether the calling thread is inside {@link #callWithPublicationsHeld}: a commit it makes there is refused before it takes any lock
+   * ({@code TransactionContext.commit1stPhase}).
+   */
+  public boolean isHoldingPublications() {
+    synchronized (publicationGate) {
+      // A handful at most: the reads in their last attempt at this moment
+      return publicationHolds > 0 && publicationHolders.contains(Thread.currentThread());
+    }
+  }
+
+  /**
    * Runs {@code callable} at a moment no publication is open and holds the next one off until it returns, so that everything it
    * reads from the read cache is one committed state. Readers that validate a short read against the newest committed images use it
    * when the publication sequence moved under them: on a replica the replicated apply publishes its entries back to back without
@@ -2767,6 +2896,7 @@ public class PageManager extends LockContext {
           }
         }
         ++publicationHolds;
+        publicationHolders.add(Thread.currentThread());
       } finally {
         if (--publicationHoldsWaiting == 0 && publicationsWaiting > 0)
           // a publication deferring to the waiting callers stops deferring once none is left
@@ -2777,6 +2907,7 @@ public class PageManager extends LockContext {
       return callable.call();
     } finally {
       synchronized (publicationGate) {
+        publicationHolders.remove(Thread.currentThread());
         if (--publicationHolds == 0 && publicationsWaiting > 0)
           publicationGate.notifyAll();
       }
@@ -2868,6 +2999,7 @@ public class PageManager extends LockContext {
       if (asyncFlush) {
         int i = 0;
         for (final MutablePage page : updatedPages) {
+          page.clearWrittenSynchronously();
           stripes[i] = beginVersionPublication(page.getPageId());
           started = i + 1;
           putPageInReadCache(new CachedPage(page, true));
@@ -2921,6 +3053,7 @@ public class PageManager extends LockContext {
     // disk and in the read cache: a write that fails leaves the pipeline exactly as it was, and no read can fall
     // back to the file's older image in between.
     final boolean pending = thread != null && thread.hasPendingCopy(page.pageId);
+    page.clearWrittenSynchronously();
     final boolean written = flushPage(page, pending ? thread : null);
     // ADD THE PAGE IN TO READ CACHE. FROM THIS POINT THE PAGE IS NEVER MODIFIED, SO IT CAN BE CACHED
     putPageInReadCache(new CachedPage(page, false));
@@ -2977,15 +3110,17 @@ public class PageManager extends LockContext {
   }
 
   /**
-   * Whether the recovery of a fenced database can bring the page back, so that the flush can drop it: a WAL record describes
-   * it (its WAL file is attached), or it waits for a group-commit WAL write that may never become durable (its ticket), which
-   * the WAL rule forbids writing it before. Neither holds for the page of a transaction with no WAL (txWAL=false, a bulk load),
-   * including the one whose failed publication fenced the database (#10768): nothing can replay it, so dropping it lost a
-   * record the caller was told it holds, or the work of transactions that had committed, depending on whether this thread
-   * reached the page before the fence or after it.
+   * Whether the recovery of a fenced database can bring the page back, so that the flush can drop it: a WAL record of its own
+   * transaction describes it, already in a WAL file (which is attached to the page) or still queued by the group commit. That does
+   * not hold for the page of a transaction with no WAL (txWAL=false, a bulk load), including the one whose failed publication
+   * fenced the database (#10768): nothing can replay it, so dropping it lost a record the caller was told it holds, or the work of
+   * transactions that had committed, depending on whether this thread reached the page before the fence or after it.
+   * <p>
+   * The WAL sync ticket does not answer this (issue #16328): a page with no WAL record carries the ticket of whatever group commit
+   * was pending when it was published. It is written once that WAL is durable, as on a database that is not fenced.
    */
   private static boolean isReplayedByRecovery(final MutablePage page) {
-    return page.getWALSyncTicket() > 0 || page.getWALFile() != null;
+    return page.isDescribedByWAL() || page.getWALFile() != null;
   }
 
   /**
@@ -3003,13 +3138,16 @@ public class PageManager extends LockContext {
   private boolean flushPage(final MutablePage page, final PageManagerFlushThread recordSyncWriteIn) throws IOException {
     final DatabaseInternal database = (DatabaseInternal) page.getPageId().getDatabase();
 
-    if (!database.isOpen() || (database.isFencedForRecovery() && isReplayedByRecovery(page))) {
+    final boolean open = database.isOpen();
+    if (!open || (database.isFencedForRecovery() && isReplayedByRecovery(page))) {
       // A fenced database (#5053) is a "close and reopen to run recovery" state: isOpen() is still true, but
       // every page still queued here that a WAL record describes will be replayed from the WAL on the mandatory
       // reopen anyway, so writing it now through this async pipeline is moot - handled exactly like the
       // closed/dropped case below. A page NO record describes is written instead (see isReplayedByRecovery).
       LogManager.instance()
-          .log(this, Level.SEVERE, "Cannot flush page %s because the database is closed or fenced for recovery", page);
+          .log(this, Level.SEVERE,
+              "Cannot flush page %s because the database is %s (described by the WAL=%s, WAL file=%s, WAL sync ticket=%d)", null, page,
+              open ? "fenced for recovery" : "closed", page.isDescribedByWAL(), page.getWALFile(), page.getWALSyncTicket());
       // The page will never be flushed and its content is irrelevant (the database is closed, being dropped,
       // or fenced): release its WAL ack so the close-time ack gate (#4928) is not tripped by a pending count
       // that can never be satisfied - flushPage() is never called again for this page once the database is
@@ -3023,8 +3161,14 @@ public class PageManager extends LockContext {
       return false;
     }
 
-    // getFileManager() refuses a fenced database, and the page of one that gets here is a page recovery could not replay
-    final FileManager fileManager = database.isFencedForRecovery() && database.getEmbedded() instanceof LocalDatabase localDatabase ?
+    final Consumer<PageId> stateCheckedHook = flushStateCheckedHookForTesting;
+    if (stateCheckedHook != null)
+      stateCheckedHook.accept(page.pageId);
+
+    // The state of the database was decided on above, once. getFileManager() would ask again and refuse a database fenced in the
+    // meantime: the page was then left to a recovery that cannot replay it when no WAL record describes it (issue #16328). A page
+    // the WAL describes is written too, as if the fence had landed a moment later. A concurrent close is handled below, by file
+    final FileManager fileManager = database.getEmbedded() instanceof LocalDatabase localDatabase ?
         localDatabase.getFileManagerWhileFenced() :
         database.getFileManager();
     final int fileId = page.pageId.getFileId();
@@ -3080,6 +3224,9 @@ public class PageManager extends LockContext {
           if (page.isSupersededOnDisk())
             return;
           if (recordSyncWriteIn == null) {
+            if (page.isWrittenSynchronously())
+              // This very image is in the file already, and its writer may have forced the file since (issue #16081)
+              return;
             // A synchronous write already put a newer image there (issue #13441): a copy the flush thread held between
             // poll and publication, out of reach of the detach. Skipped like a detached one, and released here, since
             // no writer has it in its list: the newer image is already on disk
@@ -3094,8 +3241,10 @@ public class PageManager extends LockContext {
           }
           final int written = file.write(page);
           totalPagesWrittenSize.addAndGet(written);
-          if (recordSyncWriteIn != null)
+          if (recordSyncWriteIn != null) {
             recordSyncWriteIn.recordSyncWrite(page);
+            page.markWrittenSynchronously();
+          }
         });
       } catch (final IllegalArgumentException | FileNotFoundException e) {
         // The two - and only two - ways PaginatedComponentFile.write() reports "the file went away under me",
@@ -3125,6 +3274,10 @@ public class PageManager extends LockContext {
         // A synchronous commit took this copy out of the pipeline (issue #13441), whether or not it was written above:
         // the newer image is on disk or about to be, and its writer releases this copy's WAL ack once it is
         return false;
+
+      if (recordSyncWriteIn == null && page.isWrittenSynchronously())
+        // On disk through the synchronous write (issue #16081), which updates the page count and releases the WAL ack itself
+        return true;
 
       try {
         final PaginatedComponent component = (PaginatedComponent) database.getSchema().getFileByIdIfExists(fileId);
@@ -3194,7 +3347,7 @@ public class PageManager extends LockContext {
   private CachedPage loadPage(final PageId pageId, final int size, final boolean createIfNotExists, final boolean cache)
       throws IOException {
     if (!cache)
-      return readPageImage(pageId, size, createIfNotExists, false);
+      return readPageImage(pageId, size, createIfNotExists, false, null);
 
     // An image that came from the queue or the file is offered to the read cache only if no publication of a version of this
     // page's stripe started after the first look (see publicationsStarted). Otherwise the image may already be superseded by a
@@ -3204,7 +3357,7 @@ public class PageManager extends LockContext {
       final int finishedBefore = publicationsFinished.get(stripe);
       final boolean quiet = publicationsStarted.get(stripe) == finishedBefore;
 
-      final CachedPage page = readPageImage(pageId, size, createIfNotExists, true);
+      final CachedPage page = readPageImage(pageId, size, createIfNotExists, true, null);
 
       final Consumer<PageId> hook = TEST_LOADED_IMAGE_HOOK;
       if (hook != null)
@@ -3248,7 +3401,7 @@ public class PageManager extends LockContext {
     for (int spins = 0; ; spins++) {
       final int finishedBefore = publicationsFinished.get(stripe);
       if (publicationsStarted.get(stripe) == finishedBefore) {
-        final CachedPage page = readPageImage(pageId, size, createIfNotExists, true);
+        final CachedPage page = readPageImage(pageId, size, createIfNotExists, true, null);
         // served only if no publication started during the read either: one that did (a replay detaching the newer queued copy
         // before the read looked at the queue) can have left the read nothing but the superseded file image, so look again
         if (page == null) {
@@ -3280,9 +3433,47 @@ public class PageManager extends LockContext {
     }
   }
 
-  /** The newest image of the page the flush queue or the file holds. Nothing is cached here. */
-  private CachedPage readPageImage(final PageId pageId, final int size, final boolean createIfNotExists, final boolean cache)
-      throws IOException {
+  /**
+   * Reads the page for the scan running on this thread, without offering it to the read cache, which is full (issue #16310). The image is
+   * served under the rule of {@link #loadPage}: only if no publication of the page's stripe was open, nor started, since the look at the
+   * flush queue and the file. That count is kept with the page, so the ring answers with it for as long as it holds.
+   *
+   * @return null when the page does not exist, or when no quiet look came in a few attempts: the ordinary load then decides
+   */
+  private ScanBuffers.ScanPage loadPageForScan(final PageId pageId, final int size, final boolean createIfNotExists,
+      final ScanBuffers scan) throws IOException {
+    final int stripe = publicationStripe(pageId);
+    for (int attempt = 1; attempt <= LOAD_ATTEMPTS; attempt++) {
+      final int finishedBefore = publicationsFinished.get(stripe);
+      if (publicationsStarted.get(stripe) == finishedBefore) {
+        final byte[] buffer = scan.takePageBuffer(size);
+        final CachedPage page = readPageImage(pageId, size, createIfNotExists, false, buffer);
+
+        final Consumer<PageId> hook = TEST_LOADED_IMAGE_HOOK;
+        if (hook != null)
+          hook.accept(pageId);
+
+        final boolean inBuffer = page != null && page.getByteBuffer().array() == buffer;
+        final boolean quiet = publicationsStarted.get(stripe) == finishedBefore;
+        if (!inBuffer || !quiet)
+          scan.returnPageBuffer(buffer);
+        if (page == null)
+          return null;
+        if (quiet)
+          return scan.put(page, finishedBefore, inBuffer);
+      }
+      Thread.yield();
+    }
+    return null;
+  }
+
+  /**
+   * The newest image of the page the flush queue or the file holds. Nothing is cached here.
+   *
+   * @param buffer where to read the page of the file, or null for a new array. A page of the queue, or a new one, is not in it
+   */
+  private CachedPage readPageImage(final PageId pageId, final int size, final boolean createIfNotExists, final boolean cache,
+      final byte[] buffer) throws IOException {
     final DatabaseInternal database = (DatabaseInternal) pageId.getDatabase();
 
     // ASSURE THE PAGE IS NOT IN THE FLUSHING QUEUE. A single read with no null check: the page belongs to an OPEN
@@ -3301,7 +3492,7 @@ public class PageManager extends LockContext {
 
       checkForPageDisposal();
 
-      page = new CachedPage(this, pageId, size);
+      page = buffer != null && !isNewPage ? new CachedPage(pageId, buffer) : new CachedPage(this, pageId, size);
 
       if (!isNewPage) {
         // ACQUIRE A LOCK ON THE I/O OPERATION TO AVOID PARTIAL READS/WRITES
@@ -3389,13 +3580,29 @@ public class PageManager extends LockContext {
 
   private void checkForPageDisposal() {
     // Runs on every page access, so no clock is read below the cap (#12971). Above it the coarse clock is enough for the 100 ms window
-    if (totalReadCacheRAM.get() < maxRAM)
+    final long totalRAM = totalReadCacheRAM.get();
+    final long cap = readCacheCap();
+    if (totalRAM < cap || !isEvictionDue(totalRAM, cap))
       return;
 
-    if (CoarseClock.currentTimeMillis() - lastCheckForRAM < EVICTION_THROTTLE_MS)
+    // #16310: a scan of a large bucket finds the cache full all the time, because it fills it and then reads past it. It needs no room
+    if (!isOverHardCap(totalRAM, cap) && isScanningPastTheCache())
       return;
 
     evictIfStillDue();
+  }
+
+  private static boolean isScanningPastTheCache() {
+    final ScanBuffers scan = SCAN_BUFFERS.get();
+    return scan != null && scan.isBypassingCache();
+  }
+
+  private static boolean isOverHardCap(final long totalRAM, final long cap) {
+    return totalRAM > cap + cap / EVICTION_OVERSHOOT_DIVISOR;
+  }
+
+  private boolean isEvictionDue(final long totalRAM, final long cap) {
+    return isOverHardCap(totalRAM, cap) || CoarseClock.currentTimeMillis() - lastCheckForRAM >= EVICTION_THROTTLE_MS;
   }
 
   /**
@@ -3407,10 +3614,12 @@ public class PageManager extends LockContext {
    */
   private synchronized void evictIfStillDue() {
     final long totalRAM = totalReadCacheRAM.get();
-    if (totalRAM < maxRAM || CoarseClock.currentTimeMillis() - lastCheckForRAM < EVICTION_THROTTLE_MS)
+    final long cap = readCacheCap();
+    if (totalRAM < cap || !isEvictionDue(totalRAM, cap))
       return;
 
-    evictOldestPages(totalRAM * freePageRAM / 100, totalRAM);
+    // NEVER LESS THAN WHAT IS OVER THE CAP (#16310)
+    evictOldestPages(Math.max(totalRAM * freePageRAM / 100, totalRAM - cap), totalRAM);
   }
 
   /** A cached page with the eviction keys it had when an eviction run read them. */
@@ -3614,6 +3823,12 @@ public class PageManager extends LockContext {
    */
   private CachedPage getCachedPage(final PageId pageId, final int pageSize, final boolean isNew, final boolean createIfNotExists)
       throws IOException {
+    return getCachedPage(pageId, pageSize, isNew, createIfNotExists, false);
+  }
+
+  /** @param transientRead whether the caller keeps nothing of the page past the read it is part of, see {@link #getSharedPageForTransientReads} */
+  private CachedPage getCachedPage(final PageId pageId, final int pageSize, final boolean isNew, final boolean createIfNotExists,
+      final boolean transientRead) throws IOException {
     // #6282, item 4: the ONE place a logical page read can be made to fail on demand. See PageReadFaultInjector for
     // why it is here and not at the physical read, and for what it costs when nothing is installed (a null field).
     final PageReadFaultInjector faultInjector = pageReadFaultInjector;
@@ -3624,6 +3839,13 @@ public class PageManager extends LockContext {
 
     CachedPage page = readCache.get(pageId);
     if (page == null) {
+      final ScanBuffers scan = SCAN_BUFFERS.get();
+      if (scan != null && scan.isBypassingCache(pageId)) {
+        final CachedPage scanned = getPageOfScan(pageId, pageSize, createIfNotExists, transientRead, scan);
+        if (scanned != null)
+          return scanned;
+      }
+
       // #4958: count the miss BEFORE returning the freshly loaded page. The counter used to be bumped
       // only on the page-not-found fall-through below, so cacheMiss stayed at ~0 forever and the
       // hit/miss ratio in the stats was meaningless.
@@ -3650,5 +3872,29 @@ public class PageManager extends LockContext {
           "Page id '" + pageId + "' does not exist (threadId=" + Thread.currentThread().threadId() + ")");
 
     return page;
+  }
+
+  /**
+   * The page a scan of a large bucket asks for and the read cache does not have: from the ring of the scan, or read into it when the
+   * cache has no room (issue #16310). While the cache has room its pages go there, as those of any other reader.
+   *
+   * @return null when the ordinary load has to answer
+   */
+  private CachedPage getPageOfScan(final PageId pageId, final int pageSize, final boolean createIfNotExists,
+      final boolean transientRead, final ScanBuffers scan) throws IOException {
+    ScanBuffers.ScanPage page = scan.get(pageId);
+    if (page != null && publicationsStarted.get(publicationStripe(pageId)) == page.publications)
+      cacheHits.increment();
+    else {
+      if (totalReadCacheRAM.get() + pageSize < readCacheCap())
+        return null;
+      page = loadPageForScan(pageId, pageSize, createIfNotExists, scan);
+      if (page == null)
+        return null;
+      cacheMiss.increment();
+    }
+    if (!transientRead)
+      page.keep();
+    return page.page;
   }
 }

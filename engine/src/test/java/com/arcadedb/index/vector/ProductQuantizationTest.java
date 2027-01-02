@@ -1818,9 +1818,7 @@ class ProductQuantizationTest {
       assertThat(lsm.metrics.getGraphBuildQuantizedResident())
           .as("the whole corpus is kept as quantized rows")
           .isEqualTo(NUM_VECTORS);
-      assertThat(lsm.metrics.getVectorFetchFromQuantized() - fetchesBefore)
-          .as("a build that holds the corpus in memory has no reason to read a vector from the index pages")
-          .isZero();
+      assertOnlyUnreachableNodesWereReadFromThePages(lsm, fetchesBefore);
 
       assertThat(selfRecall(lsm, vectors)).as("self-recall of the graph built from the quantized rows")
           .isGreaterThanOrEqualTo((int) (NUM_VECTORS * 0.9));
@@ -1896,7 +1894,7 @@ class ProductQuantizationTest {
       lsm.buildGraphFromScratchReleasingResidentGraph(null);
 
       assertThat(lsm.metrics.getGraphBuildQuantizedResident()).isEqualTo(NUM_VECTORS);
-      assertThat(lsm.metrics.getVectorFetchFromQuantized() - fetchesBefore).isZero();
+      assertOnlyUnreachableNodesWereReadFromThePages(lsm, fetchesBefore);
 
       database.transaction(() -> {
         final float[] query = new float[DIMENSIONS];
@@ -2020,6 +2018,16 @@ class ProductQuantizationTest {
         }
       });
       return vectors;
+    }
+
+    /**
+     * The insertion of a corpus held in memory reads no page. What is read afterwards is the vector of each node the parallel build left
+     * unreachable, about one build in a thousand here, which goes to the delta buffer (issue #16241).
+     */
+    private static void assertOnlyUnreachableNodesWereReadFromThePages(final LSMVectorIndex lsm, final long fetchesBefore) {
+      assertThat(lsm.metrics.getVectorFetchFromQuantized() - fetchesBefore)
+          .as("a build that holds the corpus in memory reads from the index pages the vectors of its unreachable nodes only")
+          .isEqualTo(lsm.getStats().get("unreachableGraphNodes"));
     }
 
     private LSMVectorIndex indexOf(final String typeName) {

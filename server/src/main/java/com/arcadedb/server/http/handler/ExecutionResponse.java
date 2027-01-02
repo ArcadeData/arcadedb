@@ -27,7 +27,6 @@ import io.undertow.util.Headers;
 import io.undertow.util.HttpString;
 import io.undertow.util.StatusCodes;
 
-import java.nio.ByteBuffer;
 import java.util.logging.Level;
 
 public class ExecutionResponse {
@@ -161,7 +160,13 @@ public class ExecutionResponse {
     return this;
   }
 
-  public void send(final HttpServerExchange exchange) {
+  /**
+   * Sends this response and ends the exchange.
+   *
+   * @param writeTimeoutMs the budget one blocking write of the body may make no progress for, see
+   *                       {@link WriteBoundedOutputStream#send(HttpServerExchange, String, int)}
+   */
+  public void send(final HttpServerExchange exchange, final int writeTimeoutMs) {
     if (alreadySent)
       return;
     if (exchange.isResponseStarted()) {
@@ -180,9 +185,9 @@ public class ExecutionResponse {
       exchange.endExchange();
     else if (binary != null) {
       exchange.getResponseHeaders().put(Headers.CONTENT_LENGTH, binary.length);
-      exchange.getResponseSender().send(ByteBuffer.wrap(binary));
+      WriteBoundedOutputStream.send(exchange, binary, writeTimeoutMs);
     } else
-      exchange.getResponseSender().send(response);
+      WriteBoundedOutputStream.send(exchange, response, writeTimeoutMs);
   }
 
   /**

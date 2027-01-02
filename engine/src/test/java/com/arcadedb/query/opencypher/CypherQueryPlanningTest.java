@@ -36,6 +36,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.executor.DistinctSemiJoin;
 import com.arcadedb.query.opencypher.parser.FunctionValidator;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -1119,9 +1120,9 @@ class CypherQueryPlanningTest {
     private static final String BASE = "MATCH (h:Host) WITH h MATCH (h)-[:HAS]-(p:Port) RETURN DISTINCT h.name AS v";
 
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void writeQueriesAreNotAffected(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.transaction(() -> {
         final String write = clauseBefore
             + "MATCH (h:Host) WITH h MATCH (h)-[:HAS]-(p:Port) SET h.seen = true RETURN DISTINCT h.name AS v";

@@ -28,6 +28,7 @@ import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.DateUtils;
 
 import java.time.temporal.Temporal;
+import java.util.Calendar;
 import java.util.Collection;
 import java.util.Date;
 import java.util.List;
@@ -161,6 +162,16 @@ public final class OperandComparison {
       final boolean againstConstant) {
     if (left == null || right == null)
       return INCOMPARABLE;
+
+    // A java.util.Calendar against a value of another class is its instant, as "=" and the index key read it: its runtime class
+    // GregorianCalendar is no conversion target, so a text was never converted to it and was ordered against the Calendar as it
+    // was, where the index answered by the instant the text names (issue #16391)
+    if (left.getClass() != right.getClass()) {
+      if (left instanceof Calendar calendar)
+        left = calendar.getTime();
+      if (right instanceof Calendar calendar)
+        right = calendar.getTime();
+    }
 
     if (!left.getClass().equals(right.getClass())) {
       if (left instanceof Number number && right instanceof Number number1) {

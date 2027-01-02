@@ -24,6 +24,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.graph.StripedEdgeList;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -680,7 +681,14 @@ class CypherWriteVisibilityTest {
     @Test
     @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void legacyPipelineRaisesEveryKeyOnce() {
-      // A CALL BEFORE THE MATCH TAKES THE ORDINARY PIPELINE, WHICH READS NO INDEX RANGE
+      // THE STEPS READ NO INDEX RANGE
+      database.command("opencypher", LegacySteps.FIRST_CLAUSE + "MATCH (n:A) WHERE n.k > 0 SET n.k = n.k + 1000").close();
+      assertRaisedOnce(1000);
+    }
+
+    @Test
+    @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void matchBehindACallRaisesEveryKeyOnce() {
       database.command("opencypher", "CALL { RETURN 1 AS x } MATCH (n:A) WHERE n.k > 0 SET n.k = n.k + 1000 * x").close();
       assertRaisedOnce(1000);
     }
@@ -900,9 +908,9 @@ class CypherWriteVisibilityTest {
               .close());
     }
 
-    // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH of most of them
+    // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH of most of them
     @ParameterizedTest
-    @CsvSource({ "1, ''", "8, ''", "1, 'CALL { RETURN 1 AS one } '", "8, 'CALL { RETURN 1 AS one } '" })
+    @CsvSource({ "1, ''", "8, ''", "1, '" + LegacySteps.FIRST_CLAUSE + "'", "8, '" + LegacySteps.FIRST_CLAUSE + "'" })
     void aSetOfALaterColumnWritesEachNodeOnce(final int buckets, final String clauseBefore) {
       createNodes(buckets, Integer.class);
       final String[] statements = {
@@ -933,7 +941,7 @@ class CypherWriteVisibilityTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void aRemoveOfALaterColumnMeetsEachNodeOnce(final String clauseBefore) {
       createNodes(1, Integer.class);
       database.begin();
@@ -947,7 +955,7 @@ class CypherWriteVisibilityTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void aDecimalPrefixSoughtWithADoubleIsReadFirst(final String clauseBefore) {
       createNodes(1, BigDecimal.class);
       final String statement = clauseBefore + "WITH 1.0 AS k MATCH (n:C {k1: k}) SET n.k2 = " + RAISE;
@@ -956,7 +964,7 @@ class CypherWriteVisibilityTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "WITH 1 AS k MATCH (n:C {k1: 1})", "CALL { RETURN 1 AS one } MATCH (n:C {k1: 1})", "MATCH (n:C {k1: 1})",
+    @ValueSource(strings = { "WITH 1 AS k MATCH (n:C {k1: 1})", LegacySteps.FIRST_CLAUSE + "MATCH (n:C {k1: 1})", "MATCH (n:C {k1: 1})",
         "MATCH (x:G), (n:C) WHERE n.k1 = x.k1" })
     void aWriteThroughAnotherVariableHidesNoNodeFromTheWalk(final String match) {
       createNodes(1, Integer.class);
@@ -969,7 +977,7 @@ class CypherWriteVisibilityTest {
 
     /** The barrier in front of a CREATE or a MERGE of the label matched keeps the nodes out of the walk, however the prefix is read. */
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void aCreateOrMergeInThePrefixWaitsForTheWalkToEnd(final String clauseBefore) {
       createNodes(1, Integer.class);
       for (final String write : List.of("CREATE (:C {k1: 1, k2: n.k2 + 1000})", "MERGE (:C {k1: 1, k2: n.k2 + 1000})"))
@@ -1315,9 +1323,9 @@ class CypherWriteVisibilityTest {
     private static final int    ROWS  = 150;
 
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void duplicateLookupsMatchBeforeAnOpaqueWriteOfAnotherMapRewritesTheKey(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "CREATE (:P {id: 1})");
       final List<Object> rows = new ArrayList<>();
       for (int i = 0; i < ROWS; i++)
@@ -1328,9 +1336,9 @@ class CypherWriteVisibilityTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void duplicateLookupsMatchBeforeAWholeMapReplacementRewritesTheKey(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "CREATE (:P {id: 1})");
       final List<Object> rows = new ArrayList<>();
       for (int i = 0; i < ROWS; i++)
@@ -1341,9 +1349,9 @@ class CypherWriteVisibilityTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void theUpsertShapeStillAnswersEveryRow(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "CREATE (:P {id: 1})");
       final List<Object> rows = new ArrayList<>();
       for (int i = 0; i < ROWS; i++)
@@ -1442,12 +1450,12 @@ class CypherWriteVisibilityTest {
       assertThat(checkDatabaseErrors()).isZero();
     }
 
-    /** The CALL in front keeps the statement on the steps, whose own walk of the edge list then meets the deleted segments. */
+    /** The clause in front keeps the statement on the steps, whose own walk of the edge list then meets the deleted segments. */
     @Test
     void deletingTheOldestEdgesOnTheStepsDeletesThemAll() {
       buildHub(3000);
 
-      assertThat(deleteRange("CALL { RETURN 1 AS one } " + DELETE, 0, 999)).isEqualTo(1000);
+      assertThat(deleteRange(LegacySteps.FIRST_CLAUSE + DELETE, 0, 999)).isEqualTo(1000);
       assertThat(hubDegree()).isEqualTo(2000);
       assertThat(hubDegreeTo("E999")).isZero();
       assertThat(hubDegreeTo("E1000")).isEqualTo(1);

@@ -87,6 +87,11 @@ class SupportPeerQueryTest {
   }
 
   private static SupportPeerQuery.Cluster cluster(final List<ClusterPeer> list, final String token, final boolean ssl) {
+    return cluster(list, token, ssl, null);
+  }
+
+  private static SupportPeerQuery.Cluster cluster(final List<ClusterPeer> list, final String token, final boolean ssl,
+      final String forwardRefusal) {
     return new SupportPeerQuery.Cluster() {
       @Override
       public List<ClusterPeer> peers() {
@@ -112,6 +117,11 @@ class SupportPeerQueryTest {
       public HttpClient plainClient() {
         return HttpClient.newHttpClient();
       }
+
+      @Override
+      public String forwardRefusal() {
+        return forwardRefusal;
+      }
     };
   }
 
@@ -125,6 +135,18 @@ class SupportPeerQueryTest {
       if (node.equals(nodes.getJSONObject(i).getString("node")))
         return nodes.getJSONObject(i);
     throw new AssertionError("no row for " + node + " in " + result);
+  }
+
+  @Test
+  void aServerOutsideTheClusterAsksNoPeer() throws Exception {
+    final String address = start(b -> ok("b"));
+    final SupportPeerQuery query = new SupportPeerQuery(cluster(List.of(peer("b", address)), TOKEN, false, "it left the cluster"));
+
+    final JSONObject row = byNode(query.run("root", "orders", "sql", "SELECT count(*) AS c FROM V", "all"), "b");
+
+    assertThat(row.getString("status")).isEqualTo("failed");
+    assertThat(row.getString("error")).contains("it left the cluster");
+    assertThat(seen).isEmpty();
   }
 
   @Test

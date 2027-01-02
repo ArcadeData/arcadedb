@@ -21,8 +21,12 @@ package com.arcadedb.database.async;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.ProtocolContext;
+import com.arcadedb.database.QueryTracer;
 import com.arcadedb.database.UserCodeNesting;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
 
@@ -43,6 +47,18 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
   public final SecurityDatabaseUser   requestUser;
   // How deep inside functions and triggers the command was submitted, continued on the thread that runs it
   private final int                   nesting = UserCodeNesting.current();
+  // The wire protocol and the tracing context of the thread that submitted the command (the HTTP worker of a POST /command with
+  // awaitResponse=false, for one), captured with the principal above. Both live in thread-locals the worker does not have: without
+  // them the command was timed under protocol "internal" instead of the one it came in on, and its span started a trace of its own
+  // instead of continuing the request's (and was sampled on its own, whatever the request's trace had decided)
+  private final String                requestProtocol;
+  private final QueryTracer.Handoff   requestTracing;
+  // The entry the command is listed and terminated by, when the statement that submitted it had one: that one ends with the
+  // request, which does not wait for the command. Null for an embedded caller. Written before the task reaches a queue, read by
+  // the thread that polled it: the hand-off orders the two
+  private       RunningQuery          runningQuery;
+  // Whether the command was terminated while it was queued, so it never ran. Only the thread that runs the task touches it
+  private       boolean               skipped;
 
   public DatabaseAsyncCommand(final ContextConfiguration configuration, final boolean idempotent, final String language,
       final String command, final Object[] parameters,
@@ -79,6 +95,8 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
     this.parametersMap = parametersMap;
     this.userCallback = userCallback;
     this.requestUser = requestUser;
+    this.requestProtocol = ProtocolContext.get();
+    this.requestTracing = QueryTracer.Holder.capture();
   }
 
   /**
@@ -102,6 +120,19 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
    */
   @Override
   public void execute(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
+    try {
+      checkNotTerminated();
+    } catch (final QueryTerminatedException e) {
+      if (async == null)
+        // ON THE POOL: reported by the runner, like any other failure
+        throw e;
+      // Terminated while it was queued. Nothing of it ran, so there is nothing to take back: the open batch holds only the
+      // writes of the commands before it, which stay
+      skipped = true;
+      notifyError(e);
+      return;
+    }
+
     // Bind the submitting principal onto this thread's DatabaseContext so the engine permission gates
     // (LocalDatabase.checkPermissionsOnDatabase/checkPermissionsOnFile, and the polyglot scripting gate) enforce
     // exactly as on the synchronous transports. Restore the previous binding afterwards, since the thread and its
@@ -112,9 +143,18 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
       dbContext.setCurrentUser(requestUser);
     final int previousNesting = UserCodeNesting.resume(nesting);
 
+    // The protocol and the trace of the request that submitted the command are bound the same way, and put back afterwards: the
+    // worker thread runs the commands of every protocol
+    final String previousProtocol = ProtocolContext.get();
+    ProtocolContext.set(requestProtocol);
+    final QueryTracer.Scope tracingScope = QueryTracer.Holder.attach(requestTracing);
+
     // A query takes no configuration: Database has no query(..., ContextConfiguration, ...) twin of command(), so
     // passing it here bound the configuration as the first query parameter (issue #9941).
-    try (final ResultSet resultset = idempotent ?
+    // The entry is bound around the statement only: what the worker does next, its batch commit included, is not this command's.
+    // A replay of a command that completed finds its entry closed, and a closed entry is nobody's current one
+    try (final RunningQuery.Binding ignored = runningQuery != null ? runningQuery.bind() : null;
+        final ResultSet resultset = idempotent ?
         parametersMap != null ?
             database.query(language, command, parametersMap) :
             database.query(language, command, parameters) :
@@ -162,10 +202,41 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
 
       notifyError(e);
     } finally {
-      UserCodeNesting.exit(previousNesting);
-      if (dbContext != null)
-        dbContext.setCurrentUser(previousUser);
+      // The nesting, the principal and the protocol first, and the tracing scope last and on its own: nothing that fails while the
+      // optional tracing context is detached may leave the submitter's principal or protocol on a thread the next task reuses
+      // (GHSA-5j4x-3jfw-8xv3)
+      try {
+        UserCodeNesting.exit(previousNesting);
+        if (dbContext != null)
+          dbContext.setCurrentUser(previousUser);
+        ProtocolContext.set(previousProtocol);
+      } finally {
+        tracingScope.close();
+      }
     }
+  }
+
+  /** Called by the executor on the submitting thread, before the command reaches a queue. */
+  void setRunningQuery(final RunningQuery runningQuery) {
+    this.runningQuery = runningQuery;
+  }
+
+  /** Fails if the command was asked to stop. */
+  void checkNotTerminated() {
+    if (runningQuery != null)
+      runningQuery.checkNotTerminated("the asynchronous command");
+  }
+
+  /** Whether the command was terminated before it started: it wrote nothing, so there is nothing to replay. */
+  boolean isSkipped() {
+    return skipped;
+  }
+
+  /** The command ran, or was dropped without running: either way it is over, and it leaves the list of the running statements. */
+  @Override
+  public void completed() {
+    if (runningQuery != null)
+      runningQuery.close();
   }
 
   /**

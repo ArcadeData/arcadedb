@@ -130,6 +130,12 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
     onAfterLoad();
   }
 
+  /** Whether {@code headerPage}, the first of a mutable index file, was never written: a header declares at least one key column. */
+  public static boolean isBlankHeaderPage(final BasePage headerPage) {
+    return headerPage.readByte(INT_SERIALIZED_SIZE + INT_SERIALIZED_SIZE + BYTE_SERIALIZED_SIZE + INT_SERIALIZED_SIZE
+        + INT_SERIALIZED_SIZE) <= 0;
+  }
+
   @Override
   public void close() {
     if (subIndex != null)
@@ -336,6 +342,15 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
       final Object[] toKeys, final boolean endKeysInclusive) throws IOException {
     return mainIndex.getLock()
         .executeInReadLock(() -> new LSMTreeIndexCursor(this, ascending, fromKeys, beginKeysInclusive, toKeys, endKeysInclusive));
+  }
+
+  /** The entries of the mutable pages in {@code range}, see {@link LSMTreeIndex#estimateRange}. */
+  long estimateRange(final ProbeRange range) throws IOException {
+    long total = 0L;
+    for (int pageNumber = getTotalPages() - 1; pageNumber > -1; --pageNumber)
+      total += estimateRangeInPage(database.getTransaction()
+          .getPageForAbsoluteReads(new PageId(database, file.getFileId(), pageNumber), pageSize), range);
+    return total;
   }
 
   public LSMTreeIndexUnderlyingPageCursor newPageIterator(final int pageId, final int currentEntryInPage,

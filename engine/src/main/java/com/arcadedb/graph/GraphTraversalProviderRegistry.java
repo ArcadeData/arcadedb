@@ -21,6 +21,7 @@ package com.arcadedb.graph;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.log.LogManager;
@@ -285,7 +286,7 @@ public class GraphTraversalProviderRegistry {
     // Nothing is recorded as passed over here: a plan built in this state is cached only for executions in the same state (see
     // isAnyProviderWithheld()), which get no provider either. A caller that shares such plans with clean executions must record the
     // covering providers too (issue #9587)
-    if (hasUncommittedChanges(database))
+    if (isUnseenByViews(database))
       return null;
 
     final CopyOnWriteArrayList<GraphTraversalProvider> list;
@@ -397,7 +398,7 @@ public class GraphTraversalProviderRegistry {
    */
   public static boolean awaitRestoring(final Database database, final String[] edgeTypes, final long timeoutMs,
       final Runnable abortCheck) {
-    if (timeoutMs <= 0 || !hasAnyProviders || hasUncommittedChanges(database))
+    if (timeoutMs <= 0 || !hasAnyProviders || isUnseenByViews(database))
       return false;
 
     List<GraphTraversalProvider> restoring = null;
@@ -506,7 +507,7 @@ public class GraphTraversalProviderRegistry {
    * the callers that ask per vertex; {@link #isAnyProviderWithheld} tells whether this database has a provider to withhold.
    */
   public static boolean isWithheld(final Database database) {
-    return hasAnyProviders && hasUncommittedChanges(database);
+    return hasAnyProviders && isUnseenByViews(database);
   }
 
   /**
@@ -546,7 +547,10 @@ public class GraphTraversalProviderRegistry {
     return false;
   }
 
-  private static boolean hasUncommittedChanges(final Database database) {
+  private static boolean isUnseenByViews(final Database database) {
+    if (DatabaseLinks.hasLinks(database))
+      // A VIEW HOLDS THE VERTICES OF ITS OWN DATABASE, SO IT DROPS THE EDGES INTO A LINKED ONE (ISSUE #15819)
+      return true;
     if (!(database instanceof DatabaseInternal internal))
       return false;
     final TransactionContext transaction = internal.getTransactionIfExists();

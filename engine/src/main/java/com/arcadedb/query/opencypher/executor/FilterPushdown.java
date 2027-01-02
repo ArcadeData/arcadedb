@@ -51,7 +51,7 @@ import java.util.Set;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-final class FilterPushdown {
+public final class FilterPushdown {
   private final Map<String, Object> parameters;
 
   FilterPushdown(final Map<String, Object> parameters) {
@@ -111,7 +111,7 @@ final class FilterPushdown {
    * @param statement            the statement: when it writes nothing, a conjunct that reads the graph answers the same on both
    *                             evaluations and restricts the search too (issue #14827)
    */
-  static BooleanExpression extractShortestPathPredicate(final WhereClause whereClause, final String pathVariable,
+  public static BooleanExpression extractShortestPathPredicate(final WhereClause whereClause, final String pathVariable,
       final String relationshipVariable, final Set<String> boundVariables, final Set<String> matchVariables,
       final MatchClause matchClause, final CypherStatement statement) {
     final boolean hasPath = pathVariable != null && !pathVariable.isEmpty();

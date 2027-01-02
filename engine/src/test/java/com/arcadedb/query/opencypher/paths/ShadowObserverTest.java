@@ -86,9 +86,9 @@ class ShadowObserverTest extends TestHelper {
 
   @Test
   void countsRoutes() {
-    query("OPTIONAL MATCH (n) RETURN n");
+    query("MATCH (n:A)-[:R {w: 1}]->(m:B), (o:A)-[:R]->(:B) RETURN n");
     query("MATCH (a:A)-[:R]->(b:B) RETURN a");
-    assertThat(shadow.count("ROUTE:OPTIONAL_MATCH")).isEqualTo(1);
+    assertThat(shadow.count("ROUTE:DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE")).isEqualTo(1);
     assertThat(shadow.count("OPTIMIZER")).isEqualTo(1);
   }
 
@@ -96,10 +96,10 @@ class ShadowObserverTest extends TestHelper {
   void aRouteIsCountedOncePerStatementWhateverItsExecutions() {
     // The optimizer's plans are cached and the legacy route's are not: per execution, the census would rank the legacy routes high
     for (int i = 0; i < 3; i++) {
-      query("OPTIONAL MATCH (n) RETURN n");
+      query("MATCH (a:A)-[:R WHERE true]->(b:B), (c:A)-[:R]->(:B) RETURN a, c");
       query("MATCH (a:A)-[:R]->(b:B) RETURN a");
     }
-    assertThat(shadow.count("ROUTE:OPTIONAL_MATCH")).isEqualTo(1);
+    assertThat(shadow.count("ROUTE:DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE")).isEqualTo(1);
     assertThat(shadow.count("OPTIMIZER")).isEqualTo(1);
   }
 
@@ -645,8 +645,28 @@ class ShadowObserverTest extends TestHelper {
   void shadowRunsDoNotRecurse() {
     query("MATCH (a:A) WHERE COUNT { MATCH (a)-->(b) WITH b WHERE b.id >= 0 RETURN b } > 0 RETURN a");
     assertThat(shadow.count("AGREE")).isEqualTo(1);
-    // The caller's own execution only: the two executions of the comparison are not counted again
-    assertThat(shadow.count("GATELESS:EXISTS_COUNT_COLLECT_BODY")).isEqualTo(1);
+    // The caller's own execution only, whose body is planned by its runs of MATCH clauses: the two executions of the comparison are not
+    // counted again
+    assertThat(shadow.count("SEGMENT:OPTIMIZER")).isEqualTo(1);
+    assertThat(shadow.count("GATELESS:EXISTS_COUNT_COLLECT_BODY")).isZero();
+  }
+
+  /** A statement whose own MATCH stays on the steps while its body is planned is compared for the body (#15593). */
+  @Test
+  void aStatementWithOnlyItsBodyPlannedIsCompared() {
+    query("MATCH (a:A)-[:R]->(:B), (:A)-[:R WHERE true]->(:B) RETURN a.id, COLLECT { MATCH (a)-[:R]->(b) RETURN b.id } AS l");
+    assertThat(shadow.count("ROUTE:DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE")).isEqualTo(1);
+    assertThat(shadow.count("BODIES:AGREE")).isEqualTo(1);
+  }
+
+  /** So is one that writes, with the graph it leaves, and one with no body the optimizer plans is not counted as compared (#15593). */
+  @Test
+  void aStatementThatWritesWithOnlyItsBodyPlannedIsCompared() {
+    query("UNWIND [1, 2] AS k CALL (k) { MATCH (a:A {id: k}) SET a.x = k }");
+    assertThat(shadow.count("WRITE_BODIES:AGREE")).isEqualTo(1);
+    query("UNWIND [1, 2] AS k CALL (k) { MATCH (a:A {id: k})-[:R {w: 1}]->(:B), (:A)-[:R]->(:B) SET a.x = k }");
+    assertThat(shadow.count("WRITE_BODIES:AGREE")).isEqualTo(1);
+    assertThat(shadow.count("WRITE_BODIES:NOT_OPTIMIZED")).isZero();
   }
 
   @Test

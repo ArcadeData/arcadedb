@@ -20,7 +20,9 @@ package com.arcadedb.query.opencypher.parser;
 
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.Direction;
+import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathMode;
@@ -62,11 +64,11 @@ final class ParenthesizedPathLowering {
    * <p>Two lowerings exist, and the shape of the inner pattern picks between them:
    * <ul>
    *   <li><b>Phase A</b> (issue #3365) - a single-relationship inner pattern with anonymous endpoints
-   *       and no inner {@code WHERE} is rewritten to a plain variable-length relationship, which the
+   *       and no inner {@code WHERE}, whose own filter reads no other name, is rewritten to a plain variable-length relationship, which the
    *       existing traversal machinery executes. A one-edge group is functionally identical to
    *       {@code -[:R*]->}, so this loses nothing and keeps the faster path.</li>
    *   <li><b>Phase B</b> (issue #4531) - everything else becomes a {@link QuantifiedPathPattern}
-   *       occupying one hop of the outer chain, executed by {@code QuantifiedPathStep}: multi-hop
+   *       occupying one hop of the outer chain, executed by {@code QuantifiedPathWalk}: multi-hop
    *       inner patterns, inner {@code WHERE} predicates evaluated per repetition, and inner
    *       variables that surface outside the group as {@code LIST<NODE>} / {@code LIST<RELATIONSHIP>}
    *       group variables.</li>
@@ -271,7 +273,8 @@ final class ParenthesizedPathLowering {
    *       the inner labels are never spliced into the chain at all;</li>
    *   <li>an inline <b>{@code WHERE}</b> - same reasoning as a property map.</li>
    * </ul>
-   * What is left for Phase A is the genuinely unconstrained spelling, {@code (()-[:R]->())+}, for which
+   * So does a filter of the relationship that reads another name, {@code (()-[:R {w: b.x}]->())+(b)}.
+   * What is left for Phase A is the spelling with bare endpoints, {@code (()-[:R]->())+}, for which
    * the two forms are interchangeable.
    */
   private static boolean canLowerToVariableLengthRelationship(final PathPattern inner, final BooleanExpression innerWhere) {
@@ -281,6 +284,9 @@ final class ParenthesizedPathLowering {
     // quantifier's and drop the inner repetition, so it goes to Phase B, which refuses both shapes (issue #9940)
     final RelationshipPattern relationship = inner.getRelationship(0);
     if (relationship instanceof QuantifiedPathPattern || relationship.isVariableLength())
+      return false;
+    // A variable-length relationship tests its filter before the end it leads to is on the row (#15593)
+    if (readsAnotherName(relationship))
       return false;
     for (int i = 0; i < inner.getNodeCount(); i++) {
       final NodePattern node = inner.getNode(i);
@@ -292,6 +298,23 @@ final class ParenthesizedPathLowering {
         return false;
     }
     return true;
+  }
+
+  private static boolean readsAnotherName(final RelationshipPattern relationship) {
+    if (relationship.hasWhereExpression()
+        && !readsOnly(relationship.getVariable(), CypherReferencedVariables.freeOf(relationship.getWhereExpression())))
+      return true;
+    for (final Object value : relationship.getProperties().values())
+      if (value instanceof Expression expression && !readsOnly(relationship.getVariable(), CypherReferencedVariables.freeOf(expression)))
+        return true;
+    return false;
+  }
+
+  private static boolean readsOnly(final String variable, final CypherReferencedVariables reads) {
+    for (final String name : reads.getNames())
+      if (!name.equals(variable))
+        return false;
+    return reads.isComplete();
   }
 
   /**

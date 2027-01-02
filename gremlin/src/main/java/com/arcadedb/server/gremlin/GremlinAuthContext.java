@@ -64,8 +64,9 @@ public final class GremlinAuthContext {
   }
 
   /**
-   * Runs {@code read} with {@code client} published, and clears it afterwards whatever the read does: the Netty thread
-   * goes on to serve other channels, which must not inherit it.
+   * Runs {@code read} with {@code client} published, and clears it afterwards whatever the read does, together with the
+   * principal the authorizer published for the same request: the evaluation has been submitted by then, and the Netty thread
+   * goes on to serve other channels, which must not inherit either.
    */
   static void publishing(final RunningQuery.Client client, final Read read) throws Exception {
     setClient(client);
@@ -73,6 +74,7 @@ public final class GremlinAuthContext {
       read.run();
     } finally {
       setClient(null);
+      clear();
     }
   }
 

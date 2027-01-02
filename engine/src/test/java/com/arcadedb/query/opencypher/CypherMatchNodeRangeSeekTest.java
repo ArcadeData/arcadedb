@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
 
@@ -148,7 +149,7 @@ class CypherMatchNodeRangeSeekTest {
     for (final String statement : new String[] {
         "WITH $lo AS lo MATCH (n:P) WHERE n.id > lo RETURN n.id AS id",
         "UNWIND [1, 2, 3] AS x MATCH (n:P) WHERE n.id <= x RETURN n.id AS id",
-        "MATCH (a:P {id: 5}) OPTIONAL MATCH (n:P) WHERE n.id > $lo RETURN n.id AS id",
+        "MATCH (a:P {id: 5}) OPTIONAL MATCH /*steps*/ (n:P) WHERE n.id > $lo RETURN n.id AS id",
         "WITH $lo AS lo MATCH (n:P) WHERE n.id >= lo AND n.id < lo + 3 RETURN n.id AS id",
         "WITH $lo AS lo MATCH (n:P) WHERE lo < n.id RETURN n.id AS id" })
       assertThat(profile(statement, parameters)).as(statement).contains("MATCH NODE (n:P) [index: P[id], range");
@@ -158,6 +159,8 @@ class CypherMatchNodeRangeSeekTest {
     // a bound every input row shares is read once by the optimizer's range scan, then joined onto the rows (#15778)
     assertThat(profile("UNWIND [1, 2, 3] AS x MATCH (n:P) WHERE n.id > $lo RETURN n.id AS id", parameters))
         .contains("NodeIndexRangeScan(n:P) [index=P[id], id > $lo");
+    assertThat(profile("MATCH (a:P {id: 5}) OPTIONAL MATCH (n:P) WHERE n.id > $lo RETURN n.id AS id", parameters))
+        .contains("OPTIMIZED OPTIONAL MATCH").contains("NodeIndexRangeScan(n:P) [index=P[id], id > $lo");
     assertThat(profile("WITH 1 AS one MATCH (n:P) WHERE n.city STARTS WITH $p RETURN n.id AS id", parameters))
         .contains("NodeIndexRangeScan(n:P) [index=P[city]");
 
@@ -463,8 +466,8 @@ class CypherMatchNodeRangeSeekTest {
   }
 
   /**
-   * A DATE key holds a day and a DATETIME key a millisecond: a temporal bound finer than that (a time of day against a DATE, a
-   * fraction of a millisecond against a DATETIME) is truncated when it is turned into a key, and the range then starts or ends one
+   * A DATE key holds a day and a DATETIME key a millisecond (the other precisions a second, a microsecond, a nanosecond): a temporal
+   * bound finer than that (a time of day against a DATE, a fraction of a millisecond against a DATETIME) is truncated when it is turned into a key, and the range then starts or ends one
    * key off: {@code n.p < 00:00:00.0005} sought as {@code < 00:00:00.000} misses the vertex that holds 00:00:00.000.
    */
   @Test
@@ -473,6 +476,12 @@ class CypherMatchNodeRangeSeekTest {
     final Map<String, List<Object>> stored = new LinkedHashMap<>();
     stored.put("DATE", List.of(LocalDate.of(2019, 12, 31), LocalDate.of(2020, 1, 1), LocalDate.of(2020, 1, 2)));
     stored.put("DATETIME", List.of(midnight.minusNanos(1_000_000), midnight, midnight.plusNanos(1_000_000), midnight.plusHours(12),
+        midnight.plusDays(1)));
+    stored.put("DATETIME_SECOND", List.of(midnight.minusSeconds(1), midnight, midnight.plusSeconds(1), midnight.plusHours(12),
+        midnight.plusDays(1)));
+    stored.put("DATETIME_MICROS", List.of(midnight.minusNanos(1_000), midnight, midnight.plusNanos(1_000), midnight.plusHours(12),
+        midnight.plusDays(1)));
+    stored.put("DATETIME_NANOS", List.of(midnight.minusNanos(1), midnight, midnight.plusNanos(1), midnight.plusHours(12),
         midnight.plusDays(1)));
     for (final Map.Entry<String, List<Object>> entry : stored.entrySet())
       for (final String prefix : new String[] { "I_", "N_" }) {
@@ -514,6 +523,9 @@ class CypherMatchNodeRangeSeekTest {
     final String finer = "WITH $x AS x MATCH (n:I_DATETIME) WHERE n.p < x RETURN n.id AS id";
     assertThat(profile(finer, Map.of("x", midnight.plusNanos(500_000)))).contains("[index: I_DATETIME[p], range");
     assertThat(run(finer, Map.of("x", midnight.plusNanos(500_000)))).isEqualTo("rows [0, 1]");
+    for (final String property : List.of("DATETIME_SECOND", "DATETIME_MICROS", "DATETIME_NANOS"))
+      assertThat(profile(finer.replace("I_DATETIME", "I_" + property), Map.of("x", midnight))).contains(
+          "[index: I_" + property + "[p], range");
   }
 
   @Test
@@ -549,10 +561,10 @@ class CypherMatchNodeRangeSeekTest {
     assertThat(run("MATCH (n:P) WHERE n.city = 'newer' RETURN n.id AS id", Map.of()))
         .isEqualTo(run("MATCH (n:N) WHERE n.city = 'newer' RETURN n.id AS id", Map.of()));
 
-    // the same with a constant range on the steps, where a CALL in front keeps it: the optimizer plans the first of the two above
+    // the same with a constant range on the steps, where the clause in front keeps it: the optimizer plans the first of the two above
     for (final String type : new String[] { "P", "N" })
       database.transaction(() -> database.command("opencypher",
-          "CALL { RETURN 1 AS one } UNWIND [1, 2, 3] AS x MATCH (n:" + type + ") WHERE n.id > 3003 AND n.id < 3006 CREATE (:" + type
+          LegacySteps.FIRST_CLAUSE + "UNWIND [1, 2, 3] AS x MATCH (n:" + type + ") WHERE n.id > 3003 AND n.id < 3006 CREATE (:" + type
               + " {id: n.id + 1000 * x, city: 'newest'})").close());
     assertThat(run("MATCH (n:P) WHERE n.city = 'newest' RETURN n.id AS id", Map.of()))
         .isEqualTo(run("MATCH (n:N) WHERE n.city = 'newest' RETURN n.id AS id", Map.of()))
@@ -681,7 +693,7 @@ class CypherMatchNodeRangeSeekTest {
   }
 
   private String profile(final String statement, final Map<String, Object> parameters) {
-    try (final ResultSet rs = database.query("opencypher", "PROFILE " + statement, parameters)) {
+    try (final ResultSet rs = LegacySteps.queryAsMarked(database, "PROFILE " + statement, parameters)) {
       rs.stream().count();
       return rs.getExecutionPlan().get().prettyPrint(0, 2);
     }
@@ -693,7 +705,7 @@ class CypherMatchNodeRangeSeekTest {
 
   /** The ids the statement answers, sorted, or the class of the exception at the bottom of what it threw. */
   private String run(final String statement, final Map<String, Object> parameters, final boolean catchErrors) {
-    try (final ResultSet rs = database.query("opencypher", statement, parameters)) {
+    try (final ResultSet rs = LegacySteps.queryAsMarked(database, statement, parameters)) {
       final List<String> ids = new ArrayList<>();
       while (rs.hasNext())
         ids.add(String.valueOf(rs.next().<Object>getProperty("id")));

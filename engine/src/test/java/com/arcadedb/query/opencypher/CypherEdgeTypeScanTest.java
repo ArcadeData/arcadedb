@@ -293,6 +293,36 @@ class CypherEdgeTypeScanTest {
       assertThat(rows(rare, Map.of())).containsExactly("a=2000, b=0");
     }
 
+    // Regression: #16409
+    @Test
+    void aPredicateTheScanCannotDecideDoesNotDiscountIt() {
+      database.command("sql", "CREATE VERTEX TYPE N");
+      database.command("sql", "CREATE PROPERTY N.x INTEGER");
+      database.command("sql", "CREATE EDGE TYPE R");
+      database.command("sql", "CREATE INDEX ON N (x) NOTUNIQUE");
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (hub:N) WITH hub UNWIND range(1, 32) AS i CREATE (a:N {x: 0}) "
+            + "WITH a, hub UNWIND range(1, 18) AS j CREATE (a)-[:R {k: 0}]->(hub)");
+        database.command("opencypher", "CREATE (a:N {x: 1})-[:R]->(b:N)<-[:R {k: 1}]-(:N)");
+      });
+
+      final String query = "MATCH (a:N)-[:R]->(:N)<-[r:R]-(:N) WHERE a.x > 0 AND r.k = a.x RETURN DISTINCT a.x AS v";
+      assertThat(explain(query, Map.of())).contains("NodeIndexRangeScan").doesNotContain("EdgeTypeScan");
+      assertThat(rows(query, Map.of())).containsExactly("v=1");
+
+      // the scan has a row per relationship: 32 * 18 + 2, whatever a condition that reads no relationship says
+      for (final String where : List.of("r.k = a.x", "r.k = a.x AND $p = 1")) {
+        final String scanned = "MATCH (a)-[r:R]->(b) WHERE " + where + " RETURN a.x AS v";
+        assertThat(explain(scanned, Map.of("p", 1))).as(where).containsPattern("EdgeTypeScan .*rows=578]");
+        assertThat(rows(scanned, Map.of("p", 1))).as(where).hasSize(576);
+      }
+      // the walk of every vertex reads every relationship as well, in no better an order
+      assertThat(explain("MATCH (a:P)-[e:K]->(b:P) WHERE e.w = a.grp RETURN a.id AS a", Map.of())).contains("EdgeTypeScan");
+      // a condition on the relationship alone is decided by the scan
+      assertThat(explain("MATCH (a)-[r:R]->(b) WHERE r.k = a.x AND r.k = 1 RETURN a.x AS v", Map.of()))
+          .containsPattern("EdgeTypeScan .*rows=57]");
+    }
+
     // Regression: #11874
     @Test
     void aStatementThatWritesKeepsTheWalk() {

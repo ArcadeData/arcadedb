@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.procedures.path;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.query.opencypher.procedures.ProcedureSchemaTypes;
 import com.arcadedb.schema.DocumentType;
@@ -171,7 +172,7 @@ final class LabelFilter {
     if (depth == 0 && (!filterStartNode || !beginSequenceAtStart))
       return endNodesOnly ? Verdict.EXCLUDE_AND_CONTINUE : Verdict.INCLUDE_AND_CONTINUE;
 
-    final DocumentType type = database.getSchema().getTypeByBucketId(vertexId.getBucketId());
+    final DocumentType type = DatabaseLinks.typeOf(database, vertexId);
     if (type == null)
       // A RID naming a bucket no type owns: an edge left pointing into a bucket that was dropped. There is no node to
       // report there, and the walk cannot go past it

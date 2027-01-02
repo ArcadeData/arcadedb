@@ -36,12 +36,14 @@ import com.arcadedb.graph.VirtualVertex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.SetClause;
+import com.arcadedb.query.opencypher.executor.CommittedContent;
 import com.arcadedb.query.opencypher.executor.CreatedReadonlyRecords;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.HeldCollectionRefresher;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
+import com.arcadedb.query.opencypher.executor.MatchedContent;
 import com.arcadedb.query.opencypher.executor.RowAliases;
 import com.arcadedb.query.opencypher.executor.SelectionPredicates;
 import com.arcadedb.query.opencypher.executor.WrittenCopy;
@@ -105,6 +107,8 @@ public final class SetClauseApplier {
   // The nodes and relationships the statement created whose type has a READONLY property, resolved at the start of each apply(): null
   // when it created none (issue #14551)
   private       CreatedReadonlyRecords  createdRecords;
+  // What the records the statement writes held before, resolved at the start of each apply() (issue #16158)
+  private       MatchedContent          matchedContent;
   // The records the current clause has written and not saved yet, in the order it first wrote them (issue #12824): each is
   // saved once, after every item of the clause has been applied, so an UPDATE trigger fires once and sees the final state.
   // Reused across rows, and not thread-safe for the same reason as reloadedRids
@@ -175,6 +179,7 @@ public final class SetClauseApplier {
     heldCollections = HeldCollectionRefresher.of(context);
     heldCollections.refresh(result);
     createdRecords = CreatedReadonlyRecords.existing(context);
+    matchedContent = selection.beforeWrites(result, context);
 
     final List<SetClause.SetItem> items = setClause.getItems();
     if (reloadedRids != null)
@@ -606,8 +611,9 @@ public final class SetClauseApplier {
     // what they read leaves a record the statement no longer selects: writing it would build on that commit, and two concurrent
     // "MATCH (r {k: $k}) WHERE r.claimed IS NULL SET r.claimed = $me" both claimed the record. The transaction's own copy is what
     // this transaction wrote, not a concurrent commit: the statement's own writes never unselect a row it already matched. Unless
-    // it assigned no property yet and was built on a concurrent commit (#15831)
-    if (!ownCopy || staleRead && !mutable.arePropertiesAssigned())
+    // it assigned no property yet and was built on a concurrent commit (#15831). Nor is what an earlier batch of the statement
+    // committed (#16084)
+    if (!ownCopy && !CommittedContent.holds(rid, mutable.getBuffer(), context) || staleRead && !mutable.arePropertiesAssigned())
       selection.requireStillSelected(rid, result, context);
     if (reloadedRids == null)
       reloadedRids = new HashSet<>();
@@ -666,7 +672,8 @@ public final class SetClauseApplier {
       if (doc instanceof ImmutableDocument read)
         read.markCopyBuiltOnNewerRead(mutable);
       requireOwnCopyStillSelected(mutable, row, selection, context);
-    } else if (mutable.isBasedOnStaleRead() || holdsOtherContent(doc, readImage))
+    } else if ((mutable.isBasedOnStaleRead() || holdsOtherContent(doc, readImage)) && !CommittedContent.holds(rid, mutable.getBuffer(),
+        context))
       selection.requireStillSelected(rid, row, context);
     return mutable;
   }
@@ -816,6 +823,7 @@ public final class SetClauseApplier {
     if (mutableDoc != doc && variableToUpdate != null)
       ((ResultInternal) result).setProperty(variableToUpdate, mutableDoc);
 
+    matchedContent.beforeWrite(mutableDoc, selection);
     final boolean propertyExisted;
     if (value == null) {
       // Removing an absent property is a no-op for Neo4j-compatible statistics: only count it when the property
@@ -859,6 +867,7 @@ public final class SetClauseApplier {
     if (mutableDoc != doc)
       ((ResultInternal) result).setProperty(item.getVariable(), mutableDoc);
 
+    matchedContent.beforeWrite(mutableDoc, selection);
     // Remove all existing properties. Only a reserved metadata name (@rid, @type, ...) is not one: any other @-prefixed name is an
     // ordinary property, written and read back like the rest (MutableDocument.isReservedName), so it goes with the others
     final Set<String> existingProps = new HashSet<>(mutableDoc.getPropertyNames());
@@ -904,6 +913,7 @@ public final class SetClauseApplier {
     if (mutableDoc != doc)
       ((ResultInternal) result).setProperty(item.getVariable(), mutableDoc);
 
+    matchedContent.beforeWrite(mutableDoc, selection);
     // Merge: non-null values set the property, a null value removes it. Removing a property that does not exist is a
     // no-op and is not counted (Neo4j reports properties-set only for changes).
     int propertiesSet = 0;
@@ -1197,7 +1207,12 @@ public final class SetClauseApplier {
     // every later one follow it. The move copies what the clause wrote to the vertex so far (issue #12824).
     // The new type may require a property that an item after this one supplies: asked once the clause has applied every item (#14509).
     // A node or relationship the statement created keeps being one it is still creating when the move gives it a new record (#14551)
-    movedVertices.add(labelReplacements.replace(prepareForLabelMove(vertex), newTypeName, true));
+    final Vertex toMove = prepareForLabelMove(vertex);
+    matchedContent.beforeWrite(toMove, selection);
+    labelReplacements.trackIn(matchedContent);
+    final MutableVertex moved = labelReplacements.replace(toMove, newTypeName, true);
+    matchedContent.moved(originalRid, moved.getIdentity());
+    movedVertices.add(moved);
     if (newLabelsCount > 0)
       context.getStatistics().addLabelsAdded(newLabelsCount);
 

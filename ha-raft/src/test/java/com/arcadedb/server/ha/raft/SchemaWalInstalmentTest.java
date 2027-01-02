@@ -129,6 +129,40 @@ class SchemaWalInstalmentTest {
     assertThat(decoded.getLast().schemaJson()).isEqualTo(schemaJson);
   }
 
+  /** A WAL entry that fits an entry, but not beside a large schema document, leaves the document an entry of its own, the last one. */
+  @Test
+  void aSchemaDocumentThatCannotShareAnEntryWithTheWalPublishesInOneOfItsOwn() {
+    final long cap = 32 * 1024L;
+    final String schemaJson = "{\"k\":\"" + "x".repeat(24 * 1024) + "\"}";
+
+    final List<byte[]> wal = incompressibleWal(3, 16 * 1024);
+    final List<Map<Integer, Integer>> deltas = List.of(Map.of(1, 10), Map.of(), Map.of(2, 20));
+    final Map<Integer, String> filesToAdd = Map.of(77, "Person_0_1234567890_77.v1.bucket");
+    final Map<Integer, String> filesToRemove = Map.of(7, "Person_0_7.v1.bucket");
+
+    final List<ByteString> chunks = RaftTransactionBroker.splitSchemaEntry("graph", schemaJson, filesToAdd, filesToRemove, wal, deltas,
+        Collections.emptyList(), cap, 72 * 1024);
+
+    final List<byte[]> reassembled = new ArrayList<>();
+    final List<Map<Integer, Integer>> reassembledDeltas = new ArrayList<>();
+    for (int i = 0; i < chunks.size(); i++) {
+      assertThat(chunks.get(i).size()).isLessThanOrEqualTo((int) cap);
+      final RaftLogEntryCodec.DecodedEntry entry = RaftLogEntryCodec.decode(chunks.get(i));
+      final boolean last = i == chunks.size() - 1;
+      assertThat(entry.moreChunksFollow()).isEqualTo(!last);
+      assertThat(entry.schemaJson()).isEqualTo(last ? schemaJson : "");
+      assertThat(entry.filesToAdd()).isEqualTo(i == 0 ? filesToAdd : Map.of());
+      assertThat(entry.filesToRemove()).isEqualTo(last ? filesToRemove : Map.of());
+      reassembled.addAll(entry.walEntries());
+      reassembledDeltas.addAll(entry.bucketDeltas());
+    }
+    assertThat(reassembled).hasSameSizeAs(wal);
+    for (int i = 0; i < wal.size(); i++)
+      assertThat(reassembled.get(i)).isEqualTo(wal.get(i));
+    assertThat(reassembledDeltas).isEqualTo(deltas);
+    assertThat(RaftLogEntryCodec.decode(chunks.getLast()).walEntries()).isEmpty();
+  }
+
   /** Incompressible payloads: a compressible pattern would make every chunk fit and prove nothing. */
   private static List<byte[]> incompressibleWal(final int count, final int size) {
     final List<byte[]> wal = new ArrayList<>(count);

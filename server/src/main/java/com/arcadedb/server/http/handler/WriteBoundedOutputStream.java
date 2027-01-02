@@ -21,18 +21,24 @@ package com.arcadedb.server.http.handler;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.server.http.HttpServer;
+import io.undertow.io.IoCallback;
+import io.undertow.io.Sender;
 import io.undertow.server.ConduitWrapper;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.server.ServerConnection;
 import io.undertow.server.protocol.http2.Http2ServerConnection;
 import io.undertow.util.ConduitFactory;
+import io.undertow.util.Headers;
 import org.xnio.IoUtils;
 import org.xnio.XnioIoThread;
 import org.xnio.conduits.StreamSinkConduit;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Objects;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -65,6 +71,9 @@ import java.util.logging.Level;
  * reads very slowly can be cut. And the timer exists only while a write is in progress, so a long pause
  * BETWEEN two writes - a commit between two batch progress lines, a slow query producing its next row, a tool call
  * between two chat events - never trips it.
+ * <p>
+ * A response that was buffered first is written under the same watchdog when its exchange is in blocking mode, see
+ * {@link #send(HttpServerExchange, String, int)}. It is a buffer already, so it is not copied into one of these.
  * <p>
  * Watchdog-injected, so the bound can be tested without a socket whose buffer sizes the test does not control;
  * {@link #of} builds the production one.
@@ -126,8 +135,107 @@ public final class WriteBoundedOutputStream extends OutputStream {
    */
   public static OutputStream of(final HttpServerExchange exchange, final int timeoutMs, final Supplier<String> what) {
     if (!exchange.isBlocking())
-      exchange.startBlocking();
+      RequestBodyBlockingExchange.start(exchange);
     return new WriteBoundedOutputStream(exchange.getOutputStream(), connectionWatchdog(exchange, timeoutMs, what));
+  }
+
+  /**
+   * Sends {@code body} as the whole of a response that was buffered first and ends the exchange, as
+   * {@code exchange.getResponseSender().send(body)} does, with every blocking write bounded.
+   * <p>
+   * On an exchange in blocking mode - every request whose body was read - that sender writes on the worker thread and
+   * returns only when everything is written, so there the body is handed to the response under the watchdog of a
+   * streamed response. An exchange that is not in blocking mode keeps its sender, which writes asynchronously and
+   * holds no thread.
+   *
+   * @param timeoutMs the budget of {@link GlobalConfiguration#SERVER_HTTP_STREAMING_WRITE_TIMEOUT}; not positive
+   *                  leaves the writes unbounded
+   */
+  public static void send(final HttpServerExchange exchange, final String body, final int timeoutMs) {
+    if (exchange.isBlocking())
+      sendBlocking(exchange, body.getBytes(StandardCharsets.UTF_8), timeoutMs, IoCallback.END_EXCHANGE);
+    else
+      exchange.getResponseSender().send(body);
+  }
+
+  /** As {@link #send(HttpServerExchange, String, int)}, for a binary body. */
+  public static void send(final HttpServerExchange exchange, final byte[] body, final int timeoutMs) {
+    if (exchange.isBlocking())
+      sendBlocking(exchange, body, timeoutMs, IoCallback.END_EXCHANGE);
+    else
+      exchange.getResponseSender().send(ByteBuffer.wrap(body));
+  }
+
+  /**
+   * As {@link #send(HttpServerExchange, byte[], int)}, for a caller that has something to do once the response is
+   * written.
+   *
+   * @param callback what runs once the whole response is written, or once writing it failed, in place of ending the
+   *                 exchange
+   */
+  public static void send(final HttpServerExchange exchange, final byte[] body, final int timeoutMs,
+      final IoCallback callback) {
+    if (exchange.isBlocking())
+      sendBlocking(exchange, body, timeoutMs, callback);
+    else
+      exchange.getResponseSender().send(ByteBuffer.wrap(body), callback);
+  }
+
+  private static void sendBlocking(final HttpServerExchange exchange, final byte[] body, final int timeoutMs,
+      final IoCallback callback) {
+    // Before the length is set, as the sender does it: the response stream then completes on close, in one write
+    final Sender sender = exchange.getResponseSender();
+    if (!exchange.isResponseStarted() && exchange.getResponseContentLength() == -1
+        && !exchange.getResponseHeaders().contains(Headers.TRANSFER_ENCODING))
+      exchange.setResponseContentLength(body.length);
+
+    WriteWatchdog watchdog = WriteWatchdog.NONE;
+    try {
+      watchdog = connectionWatchdog(exchange, timeoutMs, () -> "a buffered response of " + body.length + " bytes");
+      writeAndClose(exchange.getOutputStream(), body, watchdog);
+    } catch (final IOException e) {
+      if (watchdog.hasAbandonedResponse() && callback == IoCallback.END_EXCHANGE)
+        // HTTP/2: only the stream of this response was ended, the connection keeps serving its other streams
+        exchange.endExchange();
+      else
+        callback.onException(exchange, sender, e);
+      return;
+    } catch (final RejectedExecutionException e) {
+      // The server is shutting down and its I/O thread takes no timer: the sender never threw, so neither does this
+      callback.onException(exchange, sender, new IOException(e));
+      return;
+    }
+    callback.onComplete(exchange, sender);
+  }
+
+  /**
+   * Writes the whole of {@code body} to {@code out} and closes it, with every call armed: in chunks of at most
+   * {@value #MAX_BOUNDED_CHUNK} bytes, and the close, which flushes what the response still holds, under the timer of
+   * the last one, so a body that fits one chunk costs one timer. After a failure the stream is closed as well, so
+   * nothing is flushed to it later without a bound.
+   */
+  static void writeAndClose(final OutputStream out, final byte[] body, final WriteWatchdog watchdog) throws IOException {
+    int pos = 0;
+    do {
+      final int chunk = Math.min(body.length - pos, MAX_BOUNDED_CHUNK);
+      final Runnable disarm = watchdog.arm();
+      try {
+        out.write(body, pos, chunk);
+        pos += chunk;
+        if (pos == body.length)
+          out.close();
+        checkNotAbandoned(watchdog);
+      } catch (final IOException e) {
+        try {
+          out.close();
+        } catch (final IOException closeFailure) {
+          e.addSuppressed(closeFailure);
+        }
+        throw e;
+      } finally {
+        disarm.run();
+      }
+    } while (pos < body.length);
   }
 
   /**
@@ -284,7 +392,7 @@ public final class WriteBoundedOutputStream extends OutputStream {
     try {
       writePending();
       out.flush();
-      checkNotAbandoned();
+      checkNotAbandoned(watchdog);
     } finally {
       disarm.run();
     }
@@ -310,7 +418,7 @@ public final class WriteBoundedOutputStream extends OutputStream {
         throw e;
       }
       out.close();
-      checkNotAbandoned();
+      checkNotAbandoned(watchdog);
     } finally {
       disarm.run();
     }
@@ -341,7 +449,7 @@ public final class WriteBoundedOutputStream extends OutputStream {
       final Runnable disarm = watchdog.arm();
       try {
         out.write(b, pos, chunk);
-        checkNotAbandoned();
+        checkNotAbandoned(watchdog);
       } finally {
         disarm.run();
       }
@@ -349,7 +457,7 @@ public final class WriteBoundedOutputStream extends OutputStream {
     }
   }
 
-  private void checkNotAbandoned() throws IOException {
+  private static void checkNotAbandoned(final WriteWatchdog watchdog) throws IOException {
     if (watchdog.hasAbandonedResponse())
       throw new IOException("The response was given up on: the client is not reading it");
   }

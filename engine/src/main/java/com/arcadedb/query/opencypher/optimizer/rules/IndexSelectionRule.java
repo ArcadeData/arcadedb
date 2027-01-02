@@ -193,29 +193,22 @@ public class IndexSelectionRule implements OptimizationRule {
 
     if (anchor.useIndex()) {
       if (anchor.isRangeScan()) {
-        return new NodeIndexRangeScan(
-            anchor.getVariable(),
-            labelToUse,
-            anchor.getPropertyName(),
-            anchor.getRangePredicates(),
-            anchor.getIndex().getIndexName(),
-            anchor.getIndex().getPropertyNames(),
-            anchor.getEstimatedCost(),
-            anchor.getEstimatedCardinality()
-        );
+        final NodeIndexRangeScan scan = createRangeScan(anchor, labelToUse);
+        for (final AnchorSelection alternative : anchor.getAlternatives())
+          if (alternative.isRangeScan())
+            scan.addAlternative(createRangeScan(alternative, labelToUse));
+          else
+            scan.setEqualityAlternative(createSeek(alternative, labelToUse));
+        return scan;
       } else {
-        final Object propertyValue = anchor.getPropertyValue();
-        return new NodeIndexSeek(
-            anchor.getVariable(),
-            labelToUse,
-            anchor.getPropertyName(),
-            propertyValue,
-            anchor.getIndex().getIndexName(),
-            anchor.getIndex().getPropertyNames(),
-            anchor.getKeyValues(),
-            anchor.getEstimatedCost(),
-            anchor.getEstimatedCardinality()
-        );
+        final NodeIndexSeek seek = createSeek(anchor, labelToUse);
+        if (!anchor.getAlternatives().isEmpty()) {
+          final List<NodeIndexRangeScan> ranges = new ArrayList<>(anchor.getAlternatives().size());
+          for (final AnchorSelection alternative : anchor.getAlternatives())
+            ranges.add(createRangeScan(alternative, labelToUse));
+          seek.setRangeAlternatives(ranges);
+        }
+        return seek;
       }
     } else {
       final NodeByLabelScan scan = new NodeByLabelScan(
@@ -228,6 +221,16 @@ public class IndexSelectionRule implements OptimizationRule {
       scan.setPatternProperties(anchor.getNode().getProperties());
       return scan;
     }
+  }
+
+  private static NodeIndexSeek createSeek(final AnchorSelection seek, final String label) {
+    return new NodeIndexSeek(seek.getVariable(), label, seek.getPropertyName(), seek.getPropertyValue(), seek.getIndex().getIndexName(),
+        seek.getIndex().getPropertyNames(), seek.getKeyValues(), seek.getEstimatedCost(), seek.getEstimatedCardinality());
+  }
+
+  private static NodeIndexRangeScan createRangeScan(final AnchorSelection range, final String label) {
+    return new NodeIndexRangeScan(range.getVariable(), label, range.getPropertyName(), range.getRangePredicates(),
+        range.getIndex().getIndexName(), range.getIndex().getPropertyNames(), range.getEstimatedCost(), range.getEstimatedCardinality());
   }
 
   /**

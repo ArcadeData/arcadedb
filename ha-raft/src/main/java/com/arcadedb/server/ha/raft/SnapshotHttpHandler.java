@@ -45,6 +45,7 @@ import com.arcadedb.server.DatabaseIdleCloser.KeepOpen;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
+import com.arcadedb.server.http.handler.RequestBodyBlockingExchange;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
@@ -430,7 +431,7 @@ public class SnapshotHttpHandler implements HttpHandler {
         // the index must never run ahead of what the captured copy carries.
         if (appliedIndex != Long.MIN_VALUE)
           exchange.getResponseHeaders().put(new HttpString(SnapshotManager.APPLIED_INDEX_HEADER), String.valueOf(appliedIndex));
-        exchange.startBlocking();
+        RequestBodyBlockingExchange.start(exchange);
 
         // CLOSED TWICE ON THE WINDOW PATH, DELIBERATELY: serveSnapshotZip releases the pause the moment the last
         // sealed byte is read, and this is the safety net for every other way out - a throw, a client disconnect,
@@ -841,7 +842,8 @@ public class SnapshotHttpHandler implements HttpHandler {
   private boolean isValidClusterToken(final String providedToken) {
     final String expectedToken = HAServerPlugin.effectiveClusterToken(httpServer.getServer());
     return expectedToken != null && !expectedToken.isBlank() && providedToken != null && MessageDigest.isEqual(
-        expectedToken.getBytes(DatabaseFactory.getDefaultCharset()), providedToken.getBytes(DatabaseFactory.getDefaultCharset()));
+        expectedToken.getBytes(DatabaseFactory.getDefaultCharset()), providedToken.getBytes(DatabaseFactory.getDefaultCharset()))
+        && HAServerPlugin.isClusterTokenInForce(httpServer.getServer());
   }
 
   private ServerSecurityUser authenticate(final HttpServerExchange exchange) {

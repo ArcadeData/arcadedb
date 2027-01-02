@@ -60,6 +60,7 @@ import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 public class TransactionManager {
@@ -130,9 +131,18 @@ public class TransactionManager {
   private final AtomicLong                   vertexPageAppliesStarted = new AtomicLong();
   // Sequence of the bucket indexes bound to their type, and the number each of them took (#10588): what a transaction that began
   // before an index existed asks at its commit to know which indexes it owes entries to. Moved too by the registration of the
-  // listeners of a materialized view (#15582), which ask the same question of the transactions open across it
+  // listeners of a materialized view (#15582) and by a change of the partitioning of a type (#16118), which ask the same question of the
+  // transactions open across them
   private final AtomicLong                   indexRegistrationSequence = new AtomicLong();
   private final Map<String, Long>            indexRegisteredAt   = new ConcurrentHashMap<>();
+  // While a schema load publishes indexes it binds for the first time, see indexesBeingRegistered() (#16289)
+  private volatile boolean                   registeringIndexes;
+  // The number the last change of the partitioning of a type took from the sequence above (#16118)
+  private volatile long                      lastPartitioningChange;
+  // #14770: the sequence of the last constraint declared on a property, see constraintDeclared()
+  private volatile long                      lastConstraintDeclaration;
+  // The last of them that came with a reload of the schema
+  private volatile long                      lastReloadedDeclaration;
   private final AtomicLong                   logFileCounter      = new AtomicLong();
   private final LockManager<Integer, Object> fileIdsLockManager  = new LockManager<>();
   private final AtomicLong                   statsPagesWritten   = new AtomicLong();
@@ -256,6 +266,11 @@ public class TransactionManager {
   private final Map<Long, MutablePage>      recoveryPendingRepairs = new HashMap<>();
   /** The bytes {@link #recoveryPendingRepairs} holds. Touched by the replay thread only. */
   private long                              recoveryPendingRepairBytes;
+  /**
+   * Whether the running crash recovery wrote a page of the schema dictionary, which is then read again from its pages once, when
+   * the replay is over: nothing the replay does resolves a name. Touched by the replay thread only.
+   */
+  private boolean                           recoveryDictionaryChanged;
   /** The pages the last crash recovery wrote to the data files (#12225). Touched by the replay thread only, read by tests. */
   private long                              recoveryPageWrites;
   /**
@@ -471,6 +486,16 @@ public class TransactionManager {
   }
 
   /**
+   * {@link #getIndexRegistrationSequence()} for a transaction that begins. One that begins while a schema load publishes new indexes
+   * counts as older than them (issue #16289): it can write before they are published and read after.
+   */
+  public long getIndexRegistrationSequenceAtBegin() {
+    // The sequence first: read after the announcement moved it, the flag is still up or the end of the publication moves it again
+    final long sequence = indexRegistrationSequence.get();
+    return registeringIndexes ? sequence - 1 : sequence;
+  }
+
+  /**
    * Called once a bucket index is bound to its type and so staged by every write that follows, under the schema's write lock. AFTER
    * the binding and not before: a transaction that began between the two would otherwise hold the new sequence, save its record
    * without the index there to queue an entry, and never learn at its commit that it owes one.
@@ -481,6 +506,49 @@ public class TransactionManager {
    */
   public void indexRegistered(final String indexName) {
     indexRegisteredAt.put(indexName, indexRegistrationSequence.incrementAndGet());
+  }
+
+  /**
+   * Called by a schema load right BEFORE it publishes bucket indexes it binds to their type for the first time: the way a replica gets
+   * the indexes its leader creates (issue #16289). {@link #indexRegistered} is enough on the node that runs the {@code CREATE INDEX}
+   * because the database write lock keeps the readers out until it is done. A load publishes under the readers and the writers, so until
+   * {@link #indexesRegistered} every transaction that wrote to the bucket of one of these indexes counts as having written before it.
+   */
+  public void indexesBeingRegistered(final Collection<String> indexNames) {
+    registeringIndexes = true;
+    for (final String indexName : indexNames)
+      indexRegisteredAt.put(indexName, Long.MAX_VALUE);
+    indexRegistrationSequence.incrementAndGet();
+  }
+
+  /**
+   * Called once the indexes given to {@link #indexesBeingRegistered} are published, or are not going to be.
+   *
+   * @param published tells whether an index of that name is there now
+   */
+  public void indexesRegistered(final Collection<String> indexNames, final Predicate<String> published) {
+    for (final String indexName : indexNames)
+      if (published.test(indexName))
+        indexRegistered(indexName);
+      else
+        indexUnregistered(indexName);
+    registeringIndexes = false;
+  }
+
+  /**
+   * Called when a schema load finds an index under another name than the previous load did: the new name has the registration too, and
+   * the old one keeps it for the readers of the previous schema, until {@link #retainIndexRegistrations}.
+   */
+  public void indexRenamedByLoad(final String oldName, final String newName) {
+    final Long sequence = indexRegisteredAt.get(oldName);
+    if (sequence != null)
+      indexRegisteredAt.put(newName, sequence);
+  }
+
+  /** Called when a schema load replaced the schema: forgets the registrations of the indexes that are gone. */
+  public void retainIndexRegistrations(final Predicate<String> exists) {
+    if (!indexRegisteredAt.isEmpty())
+      indexRegisteredAt.keySet().removeIf(exists.negate());
   }
 
   /**
@@ -497,6 +565,56 @@ public class TransactionManager {
     return indexRegistrationSequence.incrementAndGet();
   }
 
+  /**
+   * Called when a type starts to map its records to its buckets in another way, under the schema's write lock (issue #16118). A
+   * transaction that created a record before this call placed it by the previous mapping, and checks at its commit that the record is
+   * where the new one looks for it (see {@code TransactionContext#refuseRecordsMisplacedByAPartitioningChange}). Shares the sequence
+   * of the index registrations for the reason {@link #materializedViewListenersRegistered} gives.
+   *
+   * @return the sequence the change took
+   */
+  public long partitioningChanged() {
+    final long sequence = indexRegistrationSequence.incrementAndGet();
+    lastPartitioningChange = sequence;
+    return sequence;
+  }
+
+  /** The sequence of the last {@link #partitioningChanged()} of any type, 0 when there was none since the database was opened. */
+  public long getLastPartitioningChange() {
+    return lastPartitioningChange;
+  }
+
+  /**
+   * Called when a property is declared, or a constraint of one is, under the schema's write lock (issue #14770). The statement checked the
+   * committed records, and a transaction that wrote records before this call checks its own at its commit (see
+   * {@code TransactionContext#refuseRecordsViolatingADeclaration}). Shares the sequence of the index registrations for the reason
+   * {@link #materializedViewListenersRegistered} gives.
+   *
+   * @return the sequence the declaration took
+   */
+  public long constraintDeclared() {
+    final long sequence = indexRegistrationSequence.incrementAndGet();
+    lastConstraintDeclaration = sequence;
+    return sequence;
+  }
+
+  /** As {@link #constraintDeclared()}, for what a reload of the schema declared: it replaces the types, instead of changing them. */
+  public long constraintDeclaredByReload() {
+    final long sequence = constraintDeclared();
+    lastReloadedDeclaration = sequence;
+    return sequence;
+  }
+
+  /** The sequence of the last {@link #constraintDeclaredByReload()}, 0 when there was none since the database was opened. */
+  public long getLastReloadedDeclaration() {
+    return lastReloadedDeclaration;
+  }
+
+  /** The sequence of the last {@link #constraintDeclared()} of any property, 0 when there was none since the database was opened. */
+  public long getLastConstraintDeclaration() {
+    return lastConstraintDeclaration;
+  }
+
   /** Called when an index is renamed (a type rename, a vector index compaction): the registration goes with it. */
   public void indexRenamed(final String oldName, final String newName) {
     if (oldName == null || newName == null || oldName.equals(newName))
@@ -510,6 +628,12 @@ public class TransactionManager {
   /** Called when an index is dropped, so the registrations do not outlive the indexes they describe. */
   public void indexUnregistered(final String indexName) {
     indexRegisteredAt.remove(indexName);
+  }
+
+  /** The sequence the bucket index took when it was bound to its type, -1 when it was not since the database was opened. */
+  public long getIndexRegisteredAt(final String indexName) {
+    final Long sequence = indexRegisteredAt.get(indexName);
+    return sequence != null ? sequence : -1L;
   }
 
   /** The indexes bound to their type after {@code sequence} was taken, and still there, with the sequence each took. */
@@ -1401,6 +1525,7 @@ public class TransactionManager {
         recoveryChainGaps.clear();
         recoveryPendingRepairs.clear();
         recoveryPendingRepairBytes = 0;
+        recoveryDictionaryChanged = false;
         recoveryChainProbes = 0;
         recoveryPageWrites = 0;
 
@@ -1496,6 +1621,9 @@ public class TransactionManager {
         // #12225: A REPLAY THAT STOPPED BEFORE THE ENTRY ENDING A REPAIRED CHAIN STILL WRITES THE REPAIRS, BEFORE THE FSYNC BELOW
         // AND BEFORE ITS WAL IS DROPPED OR MOVED ASIDE, EXACTLY AS WHEN EACH REPAIR WROTE THE PAGE ITSELF
         writePendingRecoveryRepairs();
+
+        if (!reloadRecoveredDictionary())
+          walGapDetected = true;
 
         reportRecoveryReopens(recoveryFiles);
 
@@ -1767,6 +1895,34 @@ public class TransactionManager {
   }
 
   /**
+   * Reads the schema dictionary again from the pages the replay wrote, once for the whole replay, whether it applied every
+   * transaction or stopped before the end. After {@link #writePendingRecoveryRepairs}, which writes the last of those pages.
+   *
+   * @return false when the pages do not decode, the same verdict as an entry the replay could not apply (issue #11280)
+   */
+  private boolean reloadRecoveredDictionary() {
+    if (!recoveryDictionaryChanged)
+      return true;
+    try {
+      reloadDictionary();
+      return true;
+    } catch (final SerializationException | IllegalArgumentException | IndexOutOfBoundsException e) {
+      LogManager.instance().log(this, Level.SEVERE,
+          "Recovery aborted for database '%s': the pages of the schema dictionary cannot be read after the replay of the WAL. WAL files have been preserved with the '.corrupt' extension for manual inspection: a standalone node can only recover them by hand or from a backup, an HA node re-installs the database from its leader.",
+          e, database);
+      return false;
+    }
+  }
+
+  private void reloadDictionary() {
+    try {
+      database.getSchema().getDictionary().reload();
+    } catch (final IOException e) {
+      throw new SchemaException("Unable to update dictionary after transaction commit", e);
+    }
+  }
+
+  /**
    * Throws what {@link MutablePage#writeByteArray(int, byte[])} would throw for the first segment of an entry that does not fit
    * the page, before any of them is written (#12225).
    */
@@ -1776,7 +1932,7 @@ public class TransactionManager {
       final WALFile.WALPage segment = tx.pages[k];
       if (segment.changesFrom < 0)
         throw new IllegalArgumentException("Invalid position " + segment.changesFrom);
-      final long end = (long) segment.changesFrom + segment.currentContent.getContent().length;
+      final long end = (long) segment.changesFrom + segment.currentContent.size();
       if (end > physicalPageSize)
         throw new IllegalArgumentException("Cannot write outside the page space (" + end + ">" + physicalPageSize + ")");
     }
@@ -2269,6 +2425,22 @@ public class TransactionManager {
     }
   }
 
+  /** Whether the only segment of a page covers its whole content region, so applying it leaves no byte of what the page held. */
+  private static boolean isFullPageImage(final WALFile.WALPage txPage, final int segments, final PaginatedComponentFile file) {
+    return segments == 1 && txPage.changesFrom == BasePage.PAGE_HEADER_SIZE
+        && txPage.changesTo - txPage.changesFrom + 1 == file.getPageSize() - BasePage.PAGE_HEADER_SIZE;
+  }
+
+  /**
+   * Issue #16394: a leader killed in the middle of an index compaction keeps the pages it wrote past the published ones. Back as a
+   * replica it receives the pages the next leader wrote in the same place, and its own can have the higher version: skipped as older,
+   * the replicated image was lost and the leftover was published in its place.
+   */
+  private boolean isNeverRewrittenOncePublished(final WALFile.WALPage txPage) {
+    return database.getSchema().getFileByIdIfExists(txPage.fileId) instanceof PaginatedComponent component
+        && component.isNeverRewrittenOncePublished(txPage.pageNumber);
+  }
+
   /**
    * @param reached receives every page the loop reaches, null when nothing is marked: applied, re-applied at an equal version, and
    *                skipped as strictly older too (the mark goes before the skip, spec 6.2: a replay of an entry a crash interrupted
@@ -2364,7 +2536,10 @@ public class TransactionManager {
             .log(this, Level.FINE, "-- checking page %s versionInLog=%d versionInDB=%d", null, pageId, txPage.currentPageVersion,
                 page.getVersion());
 
-        if (txPage.currentPageVersion < page.getVersion()) {
+        final boolean replacesLeftover = txPage.currentPageVersion < page.getVersion() && tx.forceApply
+            && isFullPageImage(txPage, lastSegment - firstSegment, file) && isNeverRewrittenOncePublished(txPage);
+
+        if (txPage.currentPageVersion < page.getVersion() && !replacesLeftover) {
           // Always skip OLDER pages instead of aborting the entire transaction. During Raft state machine
           // replay or crash recovery, a partial apply may have written some pages but not others. Skipping
           // only the superseded pages (instead of throwing ConcurrentModificationException and aborting the
@@ -2402,19 +2577,15 @@ public class TransactionManager {
               // PAGE. A FRESH COPY NEEDS NO CHECK: A SEGMENT THAT THROWS DROPS IT, AS BEFORE #12225
               checkSegmentsFitThePage(tx, firstSegment, lastSegment, pendingRepair.getPhysicalSize());
             final MutablePage repaired = pendingRepair != null ? pendingRepair : page.modify();
-            for (int k = firstSegment; k < lastSegment; ++k) {
-              final WALFile.WALPage segment = tx.pages[k];
-              segment.currentContent.rewind();
-              repaired.writeByteArray(segment.changesFrom - BasePage.PAGE_HEADER_SIZE, segment.currentContent.getContent());
-            }
+            for (int k = firstSegment; k < lastSegment; ++k)
+              tx.pages[k].writeTo(repaired);
             repaired.setContentSize(page.getContentSize());
             repaired.updateMetadata();
 
-            if (file.getFileId() == dictionaryId) {
-              // THE DICTIONARY IS RELOADED FROM ITS PAGES RIGHT AFTER THIS ENTRY, SO ITS REPAIR REACHES THE FILE NOW
-              writeRecoveredPage(file, repaired);
+            if (file.getFileId() == dictionaryId)
               involveDictionary = true;
-            } else if (pendingRepair == null) {
+
+            if (pendingRepair == null) {
               // #12225: KEPT FOR THE NEXT ENTRY OF THE PAGE, WHICH WRITES IT. WRITING IT HERE TOO COST ONE PHYSICAL PAGE WRITE PER
               // OLDER ENTRY: 160,000 FOR A TIMESERIES SHARD PAGE AFTER AS MANY ONE-ROW COMMITS
               if (recoveryPendingRepairBytes + repaired.getPhysicalSize() > recoveryPendingRepairsMaxBytes)
@@ -2434,8 +2605,7 @@ public class TransactionManager {
           // #4510 reasoning below). It is how a writer that committed a page WITHOUT the WAL, and could not wait for that
           // page to reach the disk, makes it durable: LSMVectorIndex.build() writes such pages again through the WAL as
           // full images (issue #11238). Any other entry over a gap still stops the replay.
-          final boolean fullPageImage = lastSegment - firstSegment == 1 && txPage.changesFrom == BasePage.PAGE_HEADER_SIZE
-              && txPage.changesTo - txPage.changesFrom + 1 == file.getPageSize() - BasePage.PAGE_HEADER_SIZE;
+          final boolean fullPageImage = isFullPageImage(txPage, lastSegment - firstSegment, file);
           if (!tx.forceApply && !fullPageImage) {
             LogManager.instance().log(this, Level.WARNING,
                 "Cannot apply changes to the database because modified page %s version in WAL (%d) does not match with existent version (%d) fileId=%d",
@@ -2489,11 +2659,8 @@ public class TransactionManager {
           modifiedPage = pendingRepair.copy();
         } else
           modifiedPage = page.modify();
-        for (int k = firstSegment; k < lastSegment; ++k) {
-          final WALFile.WALPage segment = tx.pages[k];
-          segment.currentContent.rewind();
-          modifiedPage.writeByteArray(segment.changesFrom - BasePage.PAGE_HEADER_SIZE, segment.currentContent.getContent());
-        }
+        for (int k = firstSegment; k < lastSegment; ++k)
+          tx.pages[k].writeTo(modifiedPage);
         modifiedPage.version = txPage.currentPageVersion;
         modifiedPage.setContentSize(txPage.currentPageSize);
         modifiedPage.updateMetadata();
@@ -2516,8 +2683,12 @@ public class TransactionManager {
           // Then publish the applied image to the read cache rather than evicting the page. A reader that loaded the
           // page from disk just before the write caches its image only after releasing the I/O lock: with the page
           // evicted, the version-monotonic put (#4925) had nothing newer to keep and that older image won, so the next
-          // entry on the page failed with a false WAL version gap. A copy, because the vector index below still reads
-          // modifiedPage.
+          // entry on the page failed with a false WAL version gap. The image is final from here on (the listeners below only read
+          // it, and the next entry on the page starts from a copy), so the cache shares its array, as a commit does (#8492).
+          modifiedPage.markPublished();
+          if (replacesLeftover)
+            // the cache keeps the newer of two versions, and the leftover has the newer one
+            applyPageManager.removePageFromCache(modifiedPage.getPageId());
           applyPageManager.putPageInReadCache(new CachedPage(modifiedPage, true));
         } finally {
           applyPageManager.endVersionPublication(applyStripe);
@@ -2593,11 +2764,11 @@ public class TransactionManager {
         applied.listener.entryApplied(applied.pages, recovery);
 
     if (involveDictionary) {
-      try {
-        database.getSchema().getDictionary().reload();
-      } catch (final IOException e) {
-        throw new SchemaException("Unable to update dictionary after transaction commit", e);
-      }
+      if (recovery)
+        // ONCE, WHEN THE REPLAY IS OVER: see reloadRecoveredDictionary()
+        recoveryDictionaryChanged = true;
+      else
+        reloadDictionary();
     }
 
     // A REPLICATED OR RECOVERED TRANSACTION CHANGES THE FILES WITHOUT GOING THROUGH ANY RECORD PATH (#8400)

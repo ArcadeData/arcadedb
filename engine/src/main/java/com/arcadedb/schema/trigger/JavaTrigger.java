@@ -38,6 +38,9 @@ import com.arcadedb.database.Record;
  *   <li>Be available on the classpath at runtime</li>
  * </ul>
  * <p>
+ * It runs with the permissions of the user who created the trigger on the database, its types and its records, whoever fires it, and
+ * never as the administrator of the server.
+ * <p>
  * Example implementation:
  * <pre>
  * public class MyValidationTrigger implements JavaTrigger {

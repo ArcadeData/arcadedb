@@ -337,12 +337,16 @@ public class PartitionedBucketSelectionStrategy extends RoundRobinBucketSelectio
    *       lost on the way back. Two records for the same instant written from different zones are one index key in
    *       two buckets. The zone-free implementations ({@code java.util.Date}, {@code Instant}, {@code LocalDate},
    *       {@code LocalDateTime}) round-trip unchanged and stay prunable.</li>
+   *   <li>{@code DATE} held as anything but a {@link LocalDate} - only the day reaches disk and is the index key, while a
+   *       {@link Date} keeps the time of day it was written with, and so does a {@link LocalDateTime} read from epoch
+   *       milliseconds: two instants of one day are one key in two buckets (issue #16356).</li>
    * </ul>
    */
   private static boolean hashAgreesWithIndexKeyIdentity(final Database database, final Type propertyType) {
     return switch (propertyType) {
       case BOOLEAN, BYTE, SHORT, INTEGER, LONG, FLOAT, DOUBLE, STRING, LINK -> true;
-      case DATE, DATETIME, DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS -> isZoneFree(readBackClass(database, propertyType));
+      case DATE -> readBackClass(database, propertyType) == LocalDate.class;
+      case DATETIME, DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS -> isZoneFree(readBackClass(database, propertyType));
       default -> false;
     };
   }

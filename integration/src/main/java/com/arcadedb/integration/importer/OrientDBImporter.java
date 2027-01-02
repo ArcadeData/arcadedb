@@ -40,6 +40,8 @@ import com.arcadedb.index.CompressedRID2RIDIndex;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.query.StatementLengthLimit;
+import com.arcadedb.query.sql.executor.HeapEstimator;
 import com.arcadedb.query.sql.parser.BaseExpression;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalEdgeType;
@@ -511,9 +513,13 @@ public class OrientDBImporter {
 
     try {
       while (reader.peek() == BEGIN_OBJECT) {
-        for (int i = 0; i < batchSize && reader.peek() == BEGIN_OBJECT; i++) {
+        // Fewer records than the batch size when they are large: the batch is one transaction
+        final long maxBytes = ImporterTransactions.maxCollectedBytes();
+        long bytes = 0L;
+        for (int i = 0; i < batchSize && bytes < maxBytes && reader.peek() == BEGIN_OBJECT; i++) {
           final Map<String, Object> attributes = parseRecord(reader, false);
           batch.add(attributes);
+          bytes += HeapEstimator.estimate(attributes);
           context.parsed.incrementAndGet();
 
           if (reader.peek() == NULL)
@@ -714,7 +720,8 @@ public class OrientDBImporter {
 
           context.updatedDocuments.incrementAndGet();
 
-          if (pushedTransaction && context.updatedDocuments.get() > 0 && context.updatedDocuments.get() % batchSize == 0) {
+          if (pushedTransaction && context.updatedDocuments.get() > 0 && (context.updatedDocuments.get() % batchSize == 0
+              || ImporterTransactions.isBatchLarge(ownTx[0]))) {
             // Restored on failure: DatabaseContext#popIfNotLastTransaction() does not pop the outermost
             // transaction, so a commit() that fails here can leave it still active rather than popped, and the
             // finally block below needs txOpen true again to roll it back instead of leaking it (issue #8116)
@@ -1885,12 +1892,16 @@ public class OrientDBImporter {
    * @return true if the value had to be quoted as a string literal to be accepted
    */
   static boolean setImportedDefaultValue(final Property property, final Object defaultValue) {
+    // A default of the imported database is not refused for its length
+    final long outerLength = StatementLengthLimit.allow(Long.MAX_VALUE);
     try {
       property.setDefaultValue(defaultValue);
       return false;
     } catch (final SchemaException e) {
       property.setDefaultValue("\"" + BaseExpression.encode(defaultValue.toString()) + "\"");
       return true;
+    } finally {
+      StatementLengthLimit.restore(outerLength);
     }
   }
 

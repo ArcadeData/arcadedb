@@ -21,6 +21,7 @@ package com.arcadedb.integration.importer;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.security.LocalSourceAccess;
+import com.arcadedb.utility.UrlRedaction;
 import com.univocity.parsers.common.TextParsingException;
 
 import java.io.IOException;
@@ -228,7 +229,7 @@ public class Importer extends AbstractImporter {
    */
   private String importFailureMessage(final Exception e) {
     final String where = loadingUrl != null ? loadingUrl : source != null ? source.toString() : settings.url;
-    return "Error on parsing source '" + where + "': " + causeChain(e);
+    return "Error on parsing source '" + UrlRedaction.redact(where) + "': " + UrlRedaction.redact(causeChain(e));
   }
 
   /**
@@ -338,12 +339,14 @@ public class Importer extends AbstractImporter {
     // REFUSED HERE AND NOT ONLY IN THE FORMAT THAT USED TO ANSWER IT, SO THAT NO ANALYZER CAN TURN A FAILURE INTO A QUIET
     // "NOTHING TO DO" AGAIN: THE IMPORT ANSWERED OK WITH NOTHING READ (ISSUE #11309)
     if (sourceSchema == null)
-      throw new ImportException("Unable to determine the schema of the source '" + url + "'");
+      throw new ImportException("Unable to determine the schema of the source '" + UrlRedaction.redact(url) + "'");
 
     if (entityType == AnalyzedEntity.EntityType.DOCUMENT || entityType == AnalyzedEntity.EntityType.DATABASE)
       checkDocumentsCarryTheTypeIdProperty(sourceSchema.getSchema());
     if (entityType == AnalyzedEntity.EntityType.DOCUMENT)
       createDeferredTypeIdProperty();
+
+    sourceSchema.getContentImporter().checkSchema(sourceSchema.getSchema(), entityType, database, context);
 
     updateDatabaseSchema(sourceSchema.getSchema());
 
@@ -372,7 +375,8 @@ public class Importer extends AbstractImporter {
       // IS NOT REFUSED, BUT IT IS SAID: THE FORMAT THE SOURCE WAS READ AS IS WHAT TELLS AN EMPTY SOURCE FROM A MISREAD ONE
       // (ISSUE #11311)
       if (context.getCreatedTotal() == createdBefore)
-        context.addWarning("No record was created from the source '" + url + "', read as " + format.getFormat());
+        context.addWarning(
+            "No record was created from the source '" + UrlRedaction.redact(url) + "', read as " + format.getFormat());
     }
   }
 

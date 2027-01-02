@@ -165,6 +165,45 @@ class MatchWhilePathAllocationTest extends TestHelper {
   }
 
   /**
+   * The depth of a row is kept only for a {@code depthAlias:} (issue #13766): every form of an item that declares one still reports
+   * it, a multi-hop item the depth of its last sub-item's walk, or of its own when it has one.
+   */
+  @Test
+  void aDepthAliasReportsTheDepthOfTheWalkItNames() {
+    createChain("Short", 6);
+
+    final String start = "MATCH {type: Short, as: a, where: (k = 0)}";
+    // ON ITS OWN, AND BESIDE A pathAlias
+    assertThat(depths(start + ".out('ShortNext'){as: b, while: ($depth < 3), depthAlias: d}")).containsExactly("0,0", "1,1", "2,2",
+        "3,3");
+    assertThat(depths(start + ".out('ShortNext'){as: b, maxDepth: 2, pathAlias: p, depthAlias: d}")).containsExactly("0,0", "1,1",
+        "2,2");
+    // THE LAST SUB-ITEM OF A MULTI-HOP ITEM
+    assertThat(depths(start + ".(out('ShortNext').out('ShortNext'){while: ($depth < 2)}){as: b, depthAlias: d}"))
+        .containsExactly("1,0", "2,1", "3,2");
+    // A WHILE SUB-ITEM THAT IS NOT THE LAST ONE NEVER REACHED THE depthAlias
+    assertThat(depths(start + ".(out('ShortNext'){while: ($depth < 1)}.out('ShortNext')){as: b, depthAlias: d}"))
+        .containsExactly("1,null", "2,null");
+    // THE WALK OF THE MULTI-HOP ITEM ITSELF
+    assertThat(depths(start + ".(out('ShortNext').out('ShortNext'){while: ($depth < 1)}){as: b, maxDepth: 1, depthAlias: d}"))
+        .containsExactly("0,0", "1,1", "2,1");
+    // AN OPTIONAL NODE
+    assertThat(depths(start + ".out('ShortNext'){as: b, optional: true, maxDepth: 2, depthAlias: d}")).containsExactly("0,0", "1,1",
+        "2,2");
+  }
+
+  private List<String> depths(final String match) {
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", match + " RETURN b.k AS k, d")) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        rows.add(row.<Integer>getProperty("k") + "," + row.getProperty("d"));
+      }
+    }
+    return rows;
+  }
+
+  /**
    * Runs {@code walk} (chain type, chain length -> rows) over a chain and over one of twice its length, each expected to return
    * its length minus {@code missingRows}, and compares the bytes the two allocate.
    */

@@ -317,8 +317,8 @@ class Issue15890SchemaPublicationOutcomeTest {
     }
 
     @Override
-    void submitEntry(final byte[] entry) {
-      sent.add(RaftLogEntryCodec.decode(ByteString.copyFrom(entry)));
+    void submitEntry(final ByteString entry) {
+      sent.add(RaftLogEntryCodec.decode(entry));
       final RuntimeException failure = failureOf.apply(sent.size() - 1);
       if (failure != null)
         throw failure;
