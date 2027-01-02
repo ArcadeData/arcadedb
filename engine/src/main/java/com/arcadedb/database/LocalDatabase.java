@@ -2382,7 +2382,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       final int implicitLevel = beginImplicitTransaction();
       try {
         checkRecordIsStillTheOneRead(record);
-        // written now: nothing would flush a deferred write before the AFTER UPDATE listeners run
+        if (fireEvents && record instanceof Document document)
+          ((LocalDocumentType) document.getType()).captureBeforeUpdate(record);
+        // written now, as an update with no transaction open always was: nothing would flush a deferred write before the AFTER UPDATE
+        // listeners run. updateRecordNoLock() finds this transaction active and opens none of its own
         final boolean updated = applyUpdateInTransaction(record, true, discardRecordAfter, fireEvents);
         success = true;
         return updated;

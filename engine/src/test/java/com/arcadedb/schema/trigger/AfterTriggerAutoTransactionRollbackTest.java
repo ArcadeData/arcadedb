@@ -376,7 +376,7 @@ class AfterTriggerAutoTransactionRollbackTest extends TestHelper {
    * is not the state the view has to take out of its groups.
    */
   @Test
-  void groupedViewFollowsARecordItsUpdateListenerChangesAgain() {
+  void groupedViewFollowsARecordItsListenerChangesAgain() {
     final RID saved = createDocument();
     final RID[] deleted = new RID[1];
     database.transaction(() -> {
@@ -400,6 +400,33 @@ class AfterTriggerAutoTransactionRollbackTest extends TestHelper {
         record.delete();
     }, () -> deleted[0].asDocument().modify().set("n", 2).save());
     assertGroups("2=1", "3=1");
+
+    final AfterRecordCreateListener onCreate = record -> {
+      if (((Document) record).getTypeName().equals("Doc"))
+        ((MutableDocument) record).set("n", 2).save();
+    };
+    database.getEvents().registerListener(onCreate);
+    try {
+      database.newDocument("Doc").set("n", 3).save();
+    } finally {
+      database.getEvents().unregisterListener(onCreate);
+    }
+    assertGroups("2=2", "3=1");
+  }
+
+  /** The state before the update is taken in its implicit transaction: the view applies a delta and does not read its source again. */
+  @Test
+  void updateReachesAGroupedViewAsADelta() {
+    final RID rid = createDocument();
+    database.transaction(() -> database.newDocument("Doc").set("n", 2).save());
+    database.command("sql", "CREATE MATERIALIZED VIEW Grouped AS SELECT n, count(*) AS c FROM Doc GROUP BY n REFRESH INCREMENTAL");
+    database.setAutoTransaction(true);
+
+    final long scansBefore = scans();
+    for (int n = 2; n < 6; n++)
+      rid.asDocument().modify().set("n", n).save();
+    assertThat(scans()).as("scans of the source").isEqualTo(scansBefore);
+    assertGroups("2=1", "5=1");
   }
 
   /** The transaction is the caller's, so the caller decides what becomes of the write its failed call made. */
@@ -432,6 +459,10 @@ class AfterTriggerAutoTransactionRollbackTest extends TestHelper {
 
   private void assertValue(final RID rid, final int expected) {
     database.transaction(() -> assertThat(rid.asDocument(true).getInteger("n")).isEqualTo(expected));
+  }
+
+  private long scans() {
+    return ((Number) database.getStats().get("scanType")).longValue();
   }
 
   private void assertGroups(final String... expected) {

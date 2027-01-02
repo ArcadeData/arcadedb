@@ -436,6 +436,13 @@ public class LocalDocumentType implements DocumentType {
     return true;
   }
 
+  /** See {@link RecordEventsRegistry#captureBeforeUpdate(Record)}. */
+  public void captureBeforeUpdate(final Record record) {
+    if (hasWriteListenersInLineage())
+      for (final RecordEventsRegistry registry : getTriggerLineage())
+        registry.captureBeforeUpdate(record);
+  }
+
   public void fireAfterUpdate(final Record record) {
     checkOwnsBucketOf(record);
     events.onAfterUpdate(record);
