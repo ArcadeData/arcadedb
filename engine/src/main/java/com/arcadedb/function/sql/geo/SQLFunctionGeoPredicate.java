@@ -208,6 +208,9 @@ public abstract class SQLFunctionGeoPredicate extends SQLFunctionAbstract implem
     if (geoTypeIndex == null)
       return List.of();
 
+    // the candidates are the records whose stored shape is near the region: refused when a read rule may hide the property
+    SecurityHelper.checkIndexKeysReadable((DatabaseInternal) context.getDatabase(), geoTypeIndex);
+
     // Parse the search shape from the second expression value
     final Shape searchShape = resolveSearchShape(oExpressions, context);
     if (searchShape == null)
@@ -221,7 +224,8 @@ public abstract class SQLFunctionGeoPredicate extends SQLFunctionAbstract implem
     // null element (it is not an LSMTreeGeoIndex), so tolerate one here too rather than turning a schema anomaly into
     // an NPE on the query path. It also wraps instead of copying an array that is already freshly allocated.
     final List<Index> bucketIndexes = Arrays.<Index>asList(geoTypeIndex.getIndexesOnBuckets());
-    return () -> new GeoCandidateIterator(bucketIndexes, searchShape, pushdown.ridFilter());
+    return () -> new GeoCandidateIterator(bucketIndexes, searchShape, pushdown.ridFilter(),
+        SecurityHelper.hasFineGrainedReadRules(context.getDatabase()) ? (DatabaseInternal) context.getDatabase() : null);
   }
 
   /**
@@ -242,15 +246,24 @@ public abstract class SQLFunctionGeoPredicate extends SQLFunctionAbstract implem
     /** Lookahead, named for what it holds rather than for next(): fetchNext() fills it, next() drains it. */
     private       Identifiable  pending;
     private       boolean       closed;
+    /** Set when the user has read rules: a candidate whose record it may not read is not one. */
+    private final DatabaseInternal readFilter;
 
     GeoCandidateIterator(final List<Index> bucketIndexes, final Shape searchShape) {
       this(bucketIndexes, searchShape, null);
     }
 
     GeoCandidateIterator(final List<Index> bucketIndexes, final Shape searchShape, final RIDFilter ridFilter) {
+      this(bucketIndexes, searchShape, ridFilter, null);
+    }
+
+    /** @param readFilter the database whose user has read rules, so that the candidates it may not read are skipped, or null */
+    GeoCandidateIterator(final List<Index> bucketIndexes, final Shape searchShape, final RIDFilter ridFilter,
+        final DatabaseInternal readFilter) {
       this.bucketIndexes = bucketIndexes;
       this.searchShape = searchShape;
       this.ridFilter = ridFilter;
+      this.readFilter = readFilter;
     }
 
     @Override
@@ -281,7 +294,8 @@ public abstract class SQLFunctionGeoPredicate extends SQLFunctionAbstract implem
         if (cursor != null) {
           while (cursor.hasNext()) {
             final Identifiable candidate = cursor.next();
-            if (ridFilter == null || ridFilter.accepts(candidate.getIdentity())) {
+            if ((ridFilter == null || ridFilter.accepts(candidate.getIdentity())) && (readFilter == null
+                || SecurityHelper.isRecordReadable(readFilter, candidate.getIdentity()))) {
               pending = candidate;
               return;
             }

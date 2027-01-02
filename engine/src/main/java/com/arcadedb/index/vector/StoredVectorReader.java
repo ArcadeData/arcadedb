@@ -33,6 +33,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.BinaryTypes;
 
 import java.io.IOException;
@@ -276,7 +277,8 @@ final class StoredVectorReader {
 
   private boolean hasReadListeners(final DocumentType type) {
     final RecordEvents events = database.getEvents();
-    if (!(events instanceof RecordEventsRegistry registry) || registry.hasBeforeReadListeners() || registry.hasAfterReadListeners())
+    if (!(events instanceof RecordEventsRegistry registry) || registry.hasBeforeReadListeners() || registry.hasAfterReadListeners()
+        || SecurityHelper.hasFineGrainedReadRules(database))
       return true;
     return type != null && (!(type instanceof LocalDocumentType localType) || localType.hasBeforeReadListeners()
         || localType.hasAfterReadListeners());

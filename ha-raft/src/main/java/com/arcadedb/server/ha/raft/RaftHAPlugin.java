@@ -380,6 +380,9 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
 
     SecurityEntryCapabilityGate.requireEveryPeerCanDecode(server, raftHAServer, RaftLogEntryType.SECURITY_GROUPS_ENTRY,
         "group document");
+    // a seed (no fingerprint) gives the whole document to a peer that holds none of it, so every privilege in it is new to that peer
+    SecurityEntryCapabilityGate.requireEveryPeerCanEnforcePrivileges(raftHAServer, groupsJson,
+        expectedFingerprint != null ? groupsInForce() : null, "group document");
     // No fingerprint is the seed of a joining peer: it submits the document in force, so it is compared with nothing
     SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(server, raftHAServer,
         expectedFingerprint != null ? securityDocumentInForce(true) : null, groupsJson, "group document");
@@ -432,6 +435,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
 
     SecurityEntryCapabilityGate.requireEveryPeerCanDecode(server, raftHAServer,
         RaftLogEntryType.SECURITY_API_TOKENS_ENTRY, "API-token document");
+    SecurityEntryCapabilityGate.requireEveryPeerCanEnforcePrivileges(raftHAServer, apiTokensJson,
+        expectedFingerprint != null ? apiTokensInForce() : null, "API-token document");
     SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(server, raftHAServer,
         expectedFingerprint != null ? securityDocumentInForce(false) : null, apiTokensJson, "API-token document");
 
@@ -445,6 +450,18 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
       throw new TransactionException("Error sending security-api-tokens entry via Raft", e);
     }
     return reportSecurityOutcome("API-tokens", applied);
+  }
+
+  /** The group document in force on this node, which every peer has been given, or {@code null} when there is no security. */
+  // @VisibleForTesting
+  String groupsInForce() {
+    return server != null && server.getSecurity() != null ? server.getSecurity().getGroupsJsonPayload() : null;
+  }
+
+  /** The API-token document in force on this node, which every peer has been given, or {@code null} when there is no security. */
+  // @VisibleForTesting
+  String apiTokensInForce() {
+    return server != null && server.getSecurity() != null ? server.getSecurity().getApiTokensJsonPayload() : null;
   }
 
   /**

@@ -27,6 +27,7 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.parser.Bucket;
 import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.security.SecurityHelper;
 
 /**
  * The first half of {@code MOVE VERTEX} (#14552): gives each vertex the statement moves the record it becomes, a vertex of the target
@@ -75,6 +76,7 @@ public class MoveVertexReplacementStep extends AbstractExecutionStep {
 
         final String typeName = targetBucket != null ? database.getGraphEngine().typeOfMoveToBucket(source, targetBucket) : targetType;
         final MutableVertex replacement = database.newVertex(typeName);
+        SecurityHelper.requireFullyReadable(source, "move a vertex");
         replacement.set(source.propertiesAsMap());
         return new MovingVertexResult(source, replacement);
       }

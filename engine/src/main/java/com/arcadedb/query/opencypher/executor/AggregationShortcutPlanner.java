@@ -96,6 +96,7 @@ import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
@@ -152,7 +153,7 @@ final class AggregationShortcutPlanner {
       final AbstractExecutionStep currentStep,
       final CommandContext context,
       final Set<String> boundVariables) {
-    if (DatabaseLinks.hasLinks(database))
+    if (SecurityHelper.hasFineGrainedReadRules(database) || DatabaseLinks.hasLinks(database))
       return null;
     // 1. First OPTIONAL MATCH must have exactly one path pattern (single hop)
     if (!firstMatch.hasPathPatterns() || firstMatch.getPathPatterns().size() != 1)
@@ -452,7 +453,7 @@ final class AggregationShortcutPlanner {
       final AbstractExecutionStep currentStep,
       final CommandContext context,
       final Set<String> boundVariables) {
-    if (DatabaseLinks.hasLinks(database))
+    if (SecurityHelper.hasFineGrainedReadRules(database) || DatabaseLinks.hasLinks(database))
       return null;
 
     // 1. Must be OPTIONAL MATCH with exactly one path pattern
@@ -671,7 +672,7 @@ final class AggregationShortcutPlanner {
    */
   boolean tryFuseAggregationIntoChain(final List<ReturnClause.ReturnItem> items,
       final AbstractExecutionStep currentStep) {
-    if (DatabaseLinks.hasLinks(database))
+    if (SecurityHelper.hasFineGrainedReadRules(database) || DatabaseLinks.hasLinks(database))
       return false;
     if (physicalPlan == null || !(physicalPlan.getRootOperator() instanceof GAVFusedChainOperator chain)
         || !CypherExecutionPlan.isOptimizedMatchStep(currentStep))
@@ -727,7 +728,7 @@ final class AggregationShortcutPlanner {
    */
   AbstractExecutionStep tryCountDistinctEndpoints(final List<ReturnClause.ReturnItem> items,
       final AbstractExecutionStep currentStep, final CommandContext context) {
-    if (DatabaseLinks.hasLinks(database))
+    if (SecurityHelper.hasFineGrainedReadRules(database) || DatabaseLinks.hasLinks(database))
       return null;
     if (physicalPlan == null || !CypherExecutionPlan.isOptimizedMatchStep(currentStep) || items.size() != 1
         || statement.getWhereClause() != null || statement.getClausesInOrder() == null
@@ -786,7 +787,7 @@ final class AggregationShortcutPlanner {
    */
   AbstractExecutionStep tryCountDistinctEndpointsOfSteps(final List<ClauseEntry> clausesInOrder,
       final List<ReturnClause.ReturnItem> items, final AbstractExecutionStep currentStep, final CommandContext context) {
-    if (DatabaseLinks.hasLinks(database))
+    if (SecurityHelper.hasFineGrainedReadRules(database) || DatabaseLinks.hasLinks(database))
       return null;
     if (items.size() != 1 || clausesInOrder == null || clausesInOrder.size() != 2
         || clausesInOrder.getFirst().getType() != ClauseEntry.ClauseType.MATCH
@@ -858,7 +859,8 @@ final class AggregationShortcutPlanner {
    * @return the step producing the pattern's rows, or null to keep the optimizer's plan
    */
   AbstractExecutionStep tryGAVOneHopScan(final CommandContext context) {
-    if (DatabaseLinks.hasLinks(database))
+    // A GRAPH ANALYTICAL VIEW HOLDS EVERY RECORD, NOT THE ONES A READ RULE LEAVES VISIBLE
+    if (SecurityHelper.hasFineGrainedReadRules(database) || DatabaseLinks.hasLinks(database))
       return null;
     if (physicalPlan == null || statement.getWhereClause() != null || statement.getClausesInOrder() == null
         || GraphViewPins.withholdsNodes(context))
@@ -1033,6 +1035,8 @@ final class AggregationShortcutPlanner {
       final ReturnClause returnClause,
       final AbstractExecutionStep currentStep,
       final CommandContext context) {
+    if (SecurityHelper.hasFineGrainedReadRules(database))
+      return null;
 
     if (DatabaseLinks.hasLinks(database))
       return null;
@@ -1468,6 +1472,9 @@ final class AggregationShortcutPlanner {
    * @return the step, or null when the statement or the schema is not that shape, which leaves the aggregate to scan
    */
   AbstractExecutionStep tryCreateIndexMinMaxOptimization(final CommandContext context) {
+    // READ OFF AN INDEX, WITHOUT READING THE RECORDS A READ RULE MAY HIDE. THE PLAN IS CACHED APART FOR SUCH A USER
+    if (SecurityHelper.hasFineGrainedReadRules(database))
+      return null;
     if (statement.getMatchClauses() == null || statement.getMatchClauses().size() != 1)
       return null;
     final MatchClause matchClause = statement.getMatchClauses().getFirst();

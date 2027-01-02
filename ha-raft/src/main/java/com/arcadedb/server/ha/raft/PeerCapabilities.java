@@ -167,6 +167,21 @@ public final class PeerCapabilities {
   public static final String TS_DOWNSAMPLED_GRANULARITY = "ts-downsampled-granularity";
 
   /**
+   * This node enforces the {@code privileges} of the {@code types.<T>} entries of a group document and of the
+   * {@code permissions.types.<T>} of an API-token document: the DENY, property-value and property-level rules of the fine-grained
+   * access control.
+   * <p>
+   * Unlike the tokens above it does not guard bytes a peer cannot decode. A build that predates it decodes the document without
+   * a complaint and enforces the {@code access} arrays it reads, ignoring {@code privileges}: a user on that node would read the
+   * records and properties a rule hides on every other node, the same credentials resolving to different access depending on
+   * which node answers. So the consumer REFUSES rather than degrades, and with no operator override (unlike
+   * {@code arcadedb.ha.securityEntryCapabilityGate}, which exists for a peer that is merely unreachable): a document carrying a
+   * privilege is not replicated while any peer has not advertised this token. A document without a privilege is replicated as
+   * before. See {@link SecurityEntryCapabilityGate#requireEveryPeerCanEnforcePrivileges}.
+   */
+  public static final String FINE_GRAINED_PRIVILEGES = "fine-grained-privileges";
+
+  /**
    * This node reads the RID of a record of a linked database (issue #15819), which carries the number of the link in the high bits of its
    * bucket id.
    * <p>
@@ -218,7 +233,8 @@ public final class PeerCapabilities {
   public static final Set<String> LOCAL = Set.of(SCHEMA_DELTA, SECURITY_PRECONDITION, SECURITY_GROUPS_ENTRY,
       SECURITY_API_TOKENS_ENTRY, TX_PREPARED_AT_INDEX, SCHEMA_FILE_RENAMES, DATABASE_CONFIGURATION_ENTRY,
       TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY,
-      SECURITY_BACKUP_PERMISSION, DATABASE_LINKS, DERIVED_TOKEN_CHECK, SUB_MILLIS_KEYS);
+      SECURITY_BACKUP_PERMISSION, DATABASE_LINKS, DERIVED_TOKEN_CHECK, FINE_GRAINED_PRIVILEGES,
+        SUB_MILLIS_KEYS);
 
   private PeerCapabilities() {
     // utility class

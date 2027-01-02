@@ -152,6 +152,8 @@ public final class AiSchemaDigest {
   /** Builds the summary. Performs no authorization of the database itself; {@link #forUser} does. */
   public static String build(final Database database, final String databaseName) {
     final List<Entry> entries = new ArrayList<>();
+    // A bucket counter counts the records the read rules hide too: with a rule in force the figure is reported as unknown
+    final boolean countsHidden = SecurityHelper.hasFineGrainedReadRules(database);
     // The entry the caller listed this read under: a terminate stops the walk between two types
     final RunningQuery runningQuery = RunningQuery.current();
     for (final DocumentType type : readableTypes(database)) {
@@ -161,7 +163,7 @@ public final class AiSchemaDigest {
       for (final DocumentType parent : type.getSuperTypes())
         if (readable(database, parent))
           parents.add(parent);
-      entries.add(new Entry(type, ownRows(type), parents));
+      entries.add(new Entry(type, countsHidden ? -1L : ownRows(type), parents));
     }
     // Largest first (unknown last), then by name: deterministic
     entries.sort(Comparator.comparingLong(Entry::rows).reversed().thenComparing(e -> e.type().getName()));
@@ -428,7 +430,9 @@ public final class AiSchemaDigest {
     if (!description.isEmpty())
       json.put("description", description);
 
-    final long own = ownRows(type);
+    // A bucket counter counts the records the read rules hide too, so a user under a rule is given none
+    final boolean countsHidden = SecurityHelper.hasFineGrainedReadRules(database);
+    final long own = countsHidden ? -1L : ownRows(type);
     if (own >= 0L)
       json.put("rows", own);
     final JSONArray buckets = new JSONArray();
@@ -436,7 +440,7 @@ public final class AiSchemaDigest {
     for (int i = 0; i < typeBuckets.size() && i < MAX_TYPE_BUCKETS; i++) {
       final Bucket bucket = typeBuckets.get(i);
       final JSONObject b = new JSONObject().put("name", bucket.getName());
-      if (bucket instanceof LocalBucket local && local.getCachedRecordCount() >= 0L)
+      if (!countsHidden && bucket instanceof LocalBucket local && local.getCachedRecordCount() >= 0L)
         b.put("rows", local.getCachedRecordCount());
       buckets.put(b);
     }

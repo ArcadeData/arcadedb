@@ -33,6 +33,7 @@ import com.arcadedb.index.fulltext.MoreLikeThisConfig;
 import com.arcadedb.index.fulltext.MoreLikeThisRecordCheck;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -69,7 +70,7 @@ final class MoreLikeThisFunctionSearch {
     this.check = new MoreLikeThisRecordCheck(database);
 
     for (final RID rid : sourceRids)
-      if (!database.existsRecord(rid))
+      if (!database.existsRecord(rid) || !SecurityHelper.isRecordReadable(database, rid))
         throw new RecordNotFoundException("Record " + rid + " not found", rid);
 
     // The terms are selected once per type index from the statistics of all its buckets (#14748), stopping when the statement is

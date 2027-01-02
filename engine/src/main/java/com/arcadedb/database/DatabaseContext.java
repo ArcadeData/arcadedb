@@ -502,6 +502,7 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
      * multi-database server is a silently missed event rather than a saved stack frame.
      */
     private      boolean                  firingReadEvents = false;
+    private      boolean                  readPolicyBypassed = false;
     /** Whether the reads of this thread are made by an index for itself, see {@link IndexMaintenanceReads}. */
     private      boolean                  indexMaintenanceRead = false;
     /** Where the read events of the lookup running on this thread are kept back, or null when none is: see {@link DeferredReadEvents}. */
@@ -567,6 +568,20 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     /** See {@link #firingReadEvents}. Callers MUST restore the previous value in a finally. */
     public void setFiringReadEvents(final boolean firingReadEvents) {
       this.firingReadEvents = firingReadEvents;
+    }
+
+    /**
+     * Whether the fine-grained read privileges are suspended on this thread, for the structural work the engine does on the stored
+     * graph on behalf of an operation the user is allowed to make: deleting a vertex disconnects EVERY edge it has, hidden ones
+     * included. Lives here for the same reason {@link #firingReadEvents} does: it belongs to one thread's work on one database.
+     */
+    public boolean isReadPolicyBypassed() {
+      return readPolicyBypassed;
+    }
+
+    /** See {@link #isReadPolicyBypassed()}. Callers MUST restore the previous value in a finally. */
+    public void setReadPolicyBypassed(final boolean readPolicyBypassed) {
+      this.readPolicyBypassed = readPolicyBypassed;
     }
 
     /** See {@link #deferredReadEvents}. */

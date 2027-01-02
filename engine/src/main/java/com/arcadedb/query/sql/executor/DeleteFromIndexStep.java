@@ -54,6 +54,7 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
   final BooleanExpression condition;
 
   private boolean     initialized = false;
+  private boolean     restricted  = false;
   private IndexCursor cursor;
 
   public DeleteFromIndexStep(final RangeIndex index, final BooleanExpression condition,
@@ -130,6 +131,10 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
       // every bucket the index holds entries of.
       SecurityHelper.checkAccessOnIndexEntries((DatabaseInternal) context.getDatabase(), index,
           SecurityDatabaseUser.ACCESS.DELETE_RECORD);
+      // the keys the statement matches are the stored values of the property: refused when a read rule may hide it, and the entries
+      // of the records the user cannot read are neither counted nor removed
+      SecurityHelper.checkIndexKeysReadable((DatabaseInternal) context.getDatabase(), index);
+      restricted = SecurityHelper.hasFineGrainedReadRules(context.getDatabase());
       init(condition);
       nextEntry = loadNextEntry(context);
     } catch (final IOException e) {
@@ -173,6 +178,9 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
   private Pair<Object, Identifiable> loadNextEntry(final CommandContext commandContext) {
     while (cursor.hasNext()) {
       final Object value = cursor.next();
+
+      if (restricted && !SecurityHelper.isRecordReadable((DatabaseInternal) context.getDatabase(), ((Identifiable) value).getIdentity()))
+        continue;
 
       final Pair<Object, Identifiable> result = new Pair(cursor.getKeys(), value);
       if (ridCondition == null)

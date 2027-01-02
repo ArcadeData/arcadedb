@@ -24,6 +24,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.index.vector.LSMVectorIndex.DeltaVectorEntry;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.IntHashSet;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
@@ -122,7 +123,13 @@ final class VectorGraphLoader {
    * happens later, unlocked, in {@link LSMVectorIndex#reuseStalePrefixGraph}.
    */
   PersistedGraphCheck loadPersistedGraphOrDecidePrefix() {
-    return IndexMaintenanceReads.call(index.getDatabase(), this::checkPersistedGraph);
+    // THE GRAPH IS SHARED BY EVERY READER: ITS VALIDATION READS THE STORED RECORDS, NOT WHAT THE READER THAT TRIGGERED IT MAY SEE
+    final boolean previous = SecurityHelper.suspendReadPolicy(index.getDatabase());
+    try {
+      return IndexMaintenanceReads.call(index.getDatabase(), this::checkPersistedGraph);
+    } finally {
+      SecurityHelper.restoreReadPolicy(index.getDatabase(), previous);
+    }
   }
 
   private PersistedGraphCheck checkPersistedGraph() {
@@ -736,7 +743,13 @@ final class VectorGraphLoader {
    * @return how many vectors of the gap were queued into the delta buffer
    */
   int reusePrefix(final ReuseCandidate candidate) {
-    return IndexMaintenanceReads.call(index.getDatabase(), () -> queueGapAndPublishPrefix(candidate));
+    // SHARED GRAPH: THE GAP IS READ FROM THE STORED RECORDS, WHOEVER'S SEARCH TRIGGERED IT
+    final boolean previous = SecurityHelper.suspendReadPolicy(index.getDatabase());
+    try {
+      return IndexMaintenanceReads.call(index.getDatabase(), () -> queueGapAndPublishPrefix(candidate));
+    } finally {
+      SecurityHelper.restoreReadPolicy(index.getDatabase(), previous);
+    }
   }
 
   private int queueGapAndPublishPrefix(final ReuseCandidate candidate) {

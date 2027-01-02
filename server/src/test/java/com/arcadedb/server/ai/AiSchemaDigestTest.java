@@ -20,10 +20,12 @@ package com.arcadedb.server.ai;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.PolicyTestUser;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.StallAwareStopwatch;
@@ -82,6 +84,37 @@ class AiSchemaDigestTest {
       assertThat(digest.indexOf("vertex Customer")).isLessThan(digest.indexOf("doc Note"));
       assertThat(digest.lines().allMatch(l -> !l.contains("\r"))).isTrue();
     });
+  }
+
+  @Test
+  void aUserUnderAReadRuleIsGivenNoRowCounts() throws Exception {
+    try (final DatabaseFactory factory = new DatabaseFactory("./target/databases/AiSchemaDigestReadRule").setSecurity(db -> {
+    })) {
+      if (factory.exists())
+        factory.open().drop();
+      final Database database = factory.create();
+      try {
+        database.getSchema().createDocumentType("Post").createProperty("secret", Type.BOOLEAN);
+        database.transaction(() -> {
+          for (int i = 0; i < 5; i++)
+            database.newDocument("Post").set("secret", i == 0).save();
+        });
+        assertThat(lineOf(AiSchemaDigest.build(database, "db"), "doc Post")).contains("~5 rows");
+        assertThat(AiSchemaDigest.typeDetail(database, "Post").getInt("rows")).isEqualTo(5);
+
+        PolicyTestUser.forDatabase(database).type("Post", new String[] { "createRecord", "readRecord" },
+            "{\"effect\":\"deny\",\"action\":\"readRecord\",\"where\":{\"property\":\"secret\",\"operator\":\"=\",\"value\":true}}")
+            .bind();
+        // the bucket counters include the record the rule hides
+        assertThat(lineOf(AiSchemaDigest.build(database, "db"), "doc Post")).contains("~? rows");
+        final JSONObject detail = AiSchemaDigest.typeDetail(database, "Post");
+        assertThat(detail.has("rows")).isFalse();
+        assertThat(detail.getJSONArray("buckets").getJSONObject(0).has("rows")).isFalse();
+      } finally {
+        PolicyTestUser.unbind(database);
+        database.drop();
+      }
+    }
   }
 
   @Test

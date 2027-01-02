@@ -28,6 +28,8 @@ import java.util.NoSuchElementException;
  * without loading vertex records from disk. Unlike {@link VertexIteratorFilter}, this iterator
  * skips the {@code lookupByRID} validation call, making it significantly faster for bulk
  * neighbor enumeration where only RIDs are needed.
+ * <p>
+ * For a user who holds a read rule the entries are checked against it, see {@link RIDIterator}.
  */
 public class RIDIteratorFilter extends ResettableIteratorBase<RID> implements EdgeEntryRIDIterator {
   private final EdgeBucketMask validBuckets;
@@ -60,6 +62,15 @@ public class RIDIteratorFilter extends ResettableIteratorBase<RID> implements Ed
         currentPosition.set(position);
         nextContainer = currentContainer;
         nextBegin = position;
+        if (readRules) {
+          // A USER WITH A READ RULE FOLLOWS AN ENTRY ONLY WHEN IT MAY READ ITS EDGE AND ITS VERTEX: SEE RIDIterator
+          final RID edge = currentContainer.getRID(currentPosition);
+          final RID vertex = currentContainer.getRID(currentPosition);
+          if (!entryReadable(edge, vertex))
+            continue;
+          next = vertex;
+          return true;
+        }
         currentContainer.skipRID(currentPosition); // THE EDGE: ITS BUCKET ALREADY MATCHED, NOTHING ELSE OF IT IS NEEDED
         next = currentContainer.getRID(currentPosition);
         return true;

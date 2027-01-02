@@ -25,29 +25,52 @@ import java.util.NoSuchElementException;
 /**
  * Iterator that returns connected vertex RIDs from edge segments without loading vertex records.
  * This is the fastest way to enumerate neighbor RIDs when no edge type filtering is needed.
+ * <p>
+ * For a user who holds a read rule the entries are checked against it, which loads the edge record (when it has one) and the vertex:
+ * an entry that leads to a record the user may not read is passed over, as {@link VertexIterator} does. The walk makes no
+ * difference for any other user.
  */
 public class RIDIterator extends ResettableIteratorBase<RID> implements EdgeEntryRIDIterator {
+  // THE ENTRY AT currentPosition WAS CHECKED AGAINST THE READ RULES AND MAY BE HANDED OUT (ONLY UNDER A READ RULE)
+  private boolean entryChecked;
 
   public RIDIterator(final EdgeSegment current) {
-    super(null, current);
+    this(current, true);
+  }
+
+  /** @param enforceReadRules false for a walk of the engine's own, see {@link ResettableIteratorBase} */
+  RIDIterator(final EdgeSegment current, final boolean enforceReadRules) {
+    super(null, current, enforceReadRules);
   }
 
   @Override
   public boolean hasNext() {
-    if (currentContainer == null)
-      return false;
-
     while (true) {
-      if (currentPosition.get() < currentContainer.getUsed())
-        return true;
+      if (currentContainer == null)
+        return false;
+
+      if (currentPosition.get() < currentContainer.getUsed()) {
+        if (!readRules || entryChecked)
+          return true;
+
+        // LOOK AT THE ENTRY WITHOUT CONSUMING IT: THE CURSOR STAYS ON IT WHEN IT IS READABLE, SO NO STATE BUT THE CURSOR
+        // DESCRIBES THE WALK (countEntries() RESTORES THE CURSOR)
+        final int begin = currentPosition.get();
+        final RID edge = currentContainer.getRID(currentPosition);
+        final RID vertex = currentContainer.getRID(currentPosition);
+        if (entryReadable(edge, vertex)) {
+          currentPosition.set(begin);
+          entryChecked = true;
+          return true;
+        }
+        continue;
+      }
 
       if (moveToPreviousChunk() == null)
-        break;
+        return false;
 
       currentPosition.set(MutableEdgeSegment.CONTENT_START_POSITION);
     }
-
-    return false;
   }
 
   @Override
@@ -55,6 +78,7 @@ public class RIDIterator extends ResettableIteratorBase<RID> implements EdgeEntr
     if (!hasNext())
       throw new NoSuchElementException();
 
+    entryChecked = false;
     lastEntryAt(currentContainer, currentPosition.get());
     currentContainer.skipRID(currentPosition); // the edge RID, decoded only if getEdgeRID() is asked
     final RID rid = currentContainer.getRID(currentPosition);
@@ -66,5 +90,11 @@ public class RIDIterator extends ResettableIteratorBase<RID> implements EdgeEntr
   @Override
   public RID getEdgeRID() {
     return lastEntryEdgeRID();
+  }
+
+  @Override
+  public void reset() {
+    super.reset();
+    entryChecked = false;
   }
 }

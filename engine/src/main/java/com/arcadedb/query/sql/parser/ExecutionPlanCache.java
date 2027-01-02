@@ -24,6 +24,7 @@ import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.InternalExecutionPlan;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -80,8 +81,13 @@ public class ExecutionPlanCache {
    *
    * @return true if the corresponding executor is present in the cache
    */
-  public synchronized boolean contains(final String statement) {
-    return map.containsKey(statement);
+  public boolean contains(final String statement) {
+    // THE KEY IS COMPUTED BEFORE THE MONITOR IS TAKEN: IT READS THE PERMISSIONS OF THE USER, WHICH MAY REBUILD THEM FROM THE LIVE SCHEMA
+    // UNDER THE DATABASE LOCK A DDL HOLDS WHILE IT WAITS FOR THIS MONITOR IN invalidate()
+    final String key = SecurityHelper.planCacheKey(db, statement);
+    synchronized (this) {
+      return map.containsKey(key);
+    }
   }
 
   /**
@@ -105,11 +111,14 @@ public class ExecutionPlanCache {
 
     final InternalExecutionPlan cached;
     InternalExecutionPlan result = null;
+    // A PLAN DECIDES, AT PLANNING TIME, WHETHER A SHORTCUT THAT NEVER READS THE RECORDS IS TAKEN, WHICH A USER WITH A READ RULE MUST
+    // NOT GET: THE PLANS OF SUCH A USER ARE CACHED APART
+    final String key = SecurityHelper.planCacheKey(db, statement);
     synchronized (this) {
       //LRU
-      cached = map.remove(statement);
+      cached = map.remove(key);
       if (cached != null) {
-        map.put(statement, cached);
+        map.put(key, cached);
         result = cached.copy(context);
         hits++;
       }
@@ -122,8 +131,8 @@ public class ExecutionPlanCache {
     if (result != null && !result.isStillValid(context)) {
       synchronized (this) {
         hits--;
-        if (map.remove(statement, cached))
-          textTotal -= statement.length();
+        if (map.remove(key, cached))
+          textTotal -= key.length();
       }
       return null;
     }
@@ -147,10 +156,11 @@ public class ExecutionPlanCache {
   public void put(final String statement, final ExecutionPlan plan, final long planningEpoch) {
     // asked outside the lock: it reads the schema, whose lock a DDL can hold while it invalidates this cache
     if (!isBypassed())
-      store(statement, plan, planningEpoch);
+      // the key too, outside the monitor: see contains()
+      store(statement, SecurityHelper.planCacheKey(db, statement), plan, planningEpoch);
   }
 
-  private synchronized void store(final String statement, final ExecutionPlan plan, final long planningEpoch) {
+  private synchronized void store(final String statement, final String key, final ExecutionPlan plan, final long planningEpoch) {
     if (statement.length() > LiteralParameterizer.MAX_CACHED_TEXT_LENGTH
         || statement.length() > LiteralParameterizer.MAX_CACHED_TEXT_TOTAL)
       // a plan grows with its statement: one of a long statement is built for its execution only
@@ -161,8 +171,8 @@ public class ExecutionPlanCache {
       return;
     InternalExecutionPlan internal = (InternalExecutionPlan) plan;
     internal = internal.copy(null);
-    if (map.put(statement, internal) == null)
-      textTotal += statement.length();
+    if (map.put(key, internal) == null)
+      textTotal += key.length();
     puts++;
 
     while (map.size() > mapSize || textTotal > LiteralParameterizer.MAX_CACHED_TEXT_TOTAL) {

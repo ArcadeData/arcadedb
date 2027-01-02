@@ -316,8 +316,11 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
     final ArcadeGraph graph = (ArcadeGraph) getTraversal().getGraph().get();
     final Schema schema = graph.getDatabase().getSchema();
     // The read permission of the type and of its subtypes is asked before the cursor is opened, as the walk of their buckets does
-    if (graph.getDatabase() instanceof DatabaseInternal database)
+    if (graph.getDatabase() instanceof DatabaseInternal database) {
       SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(typeName));
+      // THE INDEX ANSWERS FROM THE STORED KEYS: IT IS REFUSED OVER A PROPERTY A READ RULE MAY HIDE
+      SecurityHelper.checkPropertiesReadable(database, schema.getTypeOrNull(typeName), Arrays.asList(indexProperties));
+    }
     final TypeIndex current = currentIndex(schema);
     if (current == null)
       return new CandidateIterator(graph, null, null, null, null);

@@ -20,8 +20,10 @@ package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.security.SecurityHelper;
 
+import java.util.Collection;
 import java.util.Locale;
 
 /**
@@ -108,6 +110,18 @@ public abstract class AbstractPhysicalOperator implements PhysicalOperator {
   protected static void requireReadable(final CommandContext context, final String name) {
     final DatabaseInternal database = context.getDatabase();
     SecurityHelper.checkReadOnTypeAndSubTypes(database, database.getSchema().getTypeOrNull(name));
+  }
+
+  /**
+   * {@link #requireReadable(CommandContext, String)} for an operator that reads an index over {@code indexedProperties}: it also
+   * refuses a user for whom one of them may be hidden by a read rule, because the index answers from the stored keys (see
+   * {@link SecurityHelper#checkPropertiesReadable}).
+   */
+  protected static void requireReadable(final CommandContext context, final String name, final Collection<String> indexedProperties) {
+    final DatabaseInternal database = context.getDatabase();
+    final DocumentType type = database.getSchema().getTypeOrNull(name);
+    SecurityHelper.checkReadOnTypeAndSubTypes(database, type);
+    SecurityHelper.checkPropertiesReadable(database, type, indexedProperties);
   }
 
   /**

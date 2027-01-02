@@ -57,6 +57,7 @@ import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.AbstractSet;
 import java.util.ArrayList;
@@ -478,7 +479,7 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
     // built once for the call, not once per index
     final Map<String, Object> binding = equalitiesToLookUp.binding();
     for (final IndexInternal index : type.getPolymorphicBucketIndexByBucketId(bucketId, null))
-      if (bindsEveryKey(db, type, index, binding) && storesEveryInValue(db, type, index, equalitiesToLookUp) && (best == null
+      if (bindsEveryKey(db, type, index, binding) && keysReadable(db, type, index) && storesEveryInValue(db, type, index, equalitiesToLookUp) && (best == null
           || index.getPropertyNames().size() > best.getPropertyNames().size()
           || (index.getPropertyNames().size() == best.getPropertyNames().size() && index.isUnique() && !best.isUnique())))
         best = index;
@@ -501,6 +502,20 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
       if (storedKey(db, type, lookup.inProperty, value, keyTypes[inIndex]) == null)
         return false;
     return true;
+  }
+
+  /**
+   * Whether the user may read every property {@code index} keys on: the listing answers from the stored keys, so one over a
+   * property a read rule may hide would tell the user the value of what the mask hides. The predicate is tested on the records
+   * the user can read instead.
+   */
+  private static boolean keysReadable(final DatabaseInternal db, final DocumentType type, final IndexInternal index) {
+    try {
+      SecurityHelper.checkPropertiesReadable(db, type, index.getPropertyNames());
+      return true;
+    } catch (final SecurityException e) {
+      return false;
+    }
   }
 
   private Listing listThroughIndex(final int bucketId, final int maxCandidates) {
@@ -587,7 +602,8 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
       if (distinct == 0 || positions[distinct - 1] != positions[i])
         positions[distinct++] = positions[i];
     // No candidate means no member, whatever is left to test
-    return new Listing(maxCandidates, new Candidates(new BucketRidSet(bucketId, positions, distinct), exact || distinct == 0));
+    return new Listing(maxCandidates, new Candidates(new BucketRidSet(bucketId, positions, distinct),
+        distinct == 0 || (exact && !SecurityHelper.hasFineGrainedReadRules(db))));
   }
 
   /**

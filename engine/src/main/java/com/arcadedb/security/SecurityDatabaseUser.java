@@ -101,6 +101,23 @@ public interface SecurityDatabaseUser {
   }
 
   /**
+   * The fine-grained privileges (conditional record read, property read/update) this user holds on the type that owns
+   * {@code fileId}, or {@code null} when it has none, which is the case for every user that only carries plain {@code access}
+   * arrays. The hot read paths test this for null before doing any per-record work.
+   */
+  default TypeAccessPolicy getAccessPolicy(final int fileId) {
+    return null;
+  }
+
+  /**
+   * True when any file of the database carries a policy with a record read rule or a property read rule, so a caller that
+   * serves records without loading them (counts, index-only answers, precomputed graph views) must take the record path.
+   */
+  default boolean hasRecordReadPolicies() {
+    return false;
+  }
+
+  /**
    * Whether this principal holds less than the user of its name does: a surface that lends the user only a part of its permissions
    * binds such a principal. Another server knows the user by its name alone, so a statement of this principal runs on the server
    * that bound it, or is checked there before it is sent to another one.
@@ -109,6 +126,16 @@ public interface SecurityDatabaseUser {
    */
   default boolean isNarrowed() {
     return false;
+  }
+
+  /**
+   * True when any file of the database carries a policy with a record read rule, that is when some record can be hidden from this
+   * user. A property read rule alone hides no record, so a caller that only has to know which records exist (the pointers of an
+   * adjacency list, the entries of an index) may stay on its fast path for such a user. Defaults to
+   * {@link #hasRecordReadPolicies()}, the conservative answer for an implementation that does not tell the two apart.
+   */
+  default boolean hasRecordReadRules() {
+    return hasRecordReadPolicies();
   }
 
   /**

@@ -166,6 +166,10 @@ public class SaveElementStep extends AbstractExecutionStep {
             return result;
 
           if (skipDuplicateKey) {
+            // THE PROBE ANSWERS ONLY A WRITE THE USER MAY MAKE: its skipped row names the key and the record that holds it, which a guess
+            // at a property the user may not read must not be told. The save below asks again, once
+            if (modifiableDoc.getIdentity() == null)
+              SecurityHelper.requireCreatable(context.getDatabase(), modifiableDoc, bucket == null ? null : bucket.getStringValue());
             if (!docType.getName().equals(cachedTypeName)) {
               cachedTypeName = docType.getName();
               cachedUniqueIndexes = docType.getAllIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();

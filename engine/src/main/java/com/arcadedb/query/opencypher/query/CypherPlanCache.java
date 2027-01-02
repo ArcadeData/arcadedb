@@ -26,6 +26,7 @@ import com.arcadedb.query.opencypher.ast.SimpleCypherStatement;
 import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.planner.KnownLabels;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.MostUsedCache;
 
 import java.util.Collections;
@@ -123,7 +124,7 @@ public class CypherPlanCache {
    * @return the cached PhysicalPlan, or null if not in cache
    */
   public PhysicalPlan get(final String query) {
-    return isBypassed() ? null : cache.get(query);
+    return isBypassed() ? null : cache.get(SecurityHelper.planCacheKey(database, query));
   }
 
   /**
@@ -135,7 +136,7 @@ public class CypherPlanCache {
    * @return the cached PhysicalPlan, or null if not in cache
    */
   public PhysicalPlan get(final String query, final boolean withoutViews, final KnownLabels labels) {
-    return isBypassed() || !labels.isCacheable() ? null : cache.get(keyOf(query, withoutViews, labels));
+    return isBypassed() || !labels.isCacheable() ? null : cache.get(keyOf(SecurityHelper.planCacheKey(database, query), withoutViews, labels));
   }
 
   /**
@@ -163,7 +164,7 @@ public class CypherPlanCache {
   public void put(final String query, final boolean withoutViews, final KnownLabels labels, final PhysicalPlan plan,
       final long planningEpoch) {
     if (labels.isCacheable() && query.length() <= LiteralParameterizer.MAX_CACHED_TEXT_LENGTH)
-      putPlan(keyOf(query, withoutViews, labels), plan, planningEpoch);
+      putPlan(keyOf(SecurityHelper.planCacheKey(database, query), withoutViews, labels), plan, planningEpoch);
   }
 
   /** The plan cached for a subquery body started from a row of these names, with these dynamic labels, or null. */
@@ -226,7 +227,7 @@ public class CypherPlanCache {
    * @return true if a plan for this query is cached
    */
   public boolean contains(final String query) {
-    return cache.containsKey(query);
+    return cache.containsKey(SecurityHelper.planCacheKey(database, query));
   }
 
   /**
