@@ -73,8 +73,13 @@ public class SuffixIdentifier extends SimpleNode {
   /** See {@link #RECORD_ATTRIBUTE_NEEDS_RECORD}. */
   public static final Object IN_EVERY_READ = new Object();
 
-  // DERIVED FROM THE NAME ON FIRST USE, SINCE EVERY ROW ASKS; TRANSIENT SO THE AST INSPECTOR DOES NOT WALK IT AND copy() DOES NOT CARRY IT
-  private transient volatile Boolean edgeEndpoint;
+  private static final byte UNKNOWN          = 0;
+  private static final byte EDGE_ENDPOINT    = 1;
+  private static final byte NO_EDGE_ENDPOINT = 2;
+
+  // DERIVED FROM THE NAME ON FIRST USE, SINCE EVERY ROW ASKS; TRANSIENT SO THE AST INSPECTOR DOES NOT WALK IT AND copy() DOES NOT CARRY IT.
+  // A PLAIN byte, NOT A volatile Boolean: TWO THREADS THAT RACE COMPUTE THE SAME ANSWER, AND EVERY ROW PAID FOR THE FENCE (ISSUE #16135)
+  private transient byte edgeEndpoint = UNKNOWN;
 
   public SuffixIdentifier() {
   }
@@ -172,12 +177,15 @@ public class SuffixIdentifier extends SimpleNode {
 
   /** Whether this suffix can read an endpoint of an edge: {@code @out} / {@code @in}, or the plain {@code out} / {@code in}. */
   boolean namesEdgeEndpoint() {
-    Boolean names = edgeEndpoint;
-    if (names == null) {
-      names = recordAttribute != null ? isEndpoint(recordAttribute.name) : identifier != null && isEndpoint(identifier.getStringValue());
-      edgeEndpoint = names;
+    byte state = edgeEndpoint;
+    if (state == UNKNOWN) {
+      final boolean names = recordAttribute != null ?
+          isEndpoint(recordAttribute.name) :
+          identifier != null && isEndpoint(identifier.getStringValue());
+      state = names ? EDGE_ENDPOINT : NO_EDGE_ENDPOINT;
+      edgeEndpoint = state;
     }
-    return names;
+    return state == EDGE_ENDPOINT;
   }
 
   /** Whether {@code name} is {@code @out} / {@code @in} in any case, as the attributes are matched, or a plain endpoint name. */

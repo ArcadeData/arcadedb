@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -775,6 +776,58 @@ class ComparisonConstantOperandTest extends TestHelper {
         idsCall.add(rs.next().<Integer>getProperty("id"));
       Collections.sort(idsCall);
       return idsCall;
+    }
+  }
+
+  // Regression: #16135
+  /**
+   * Two values of one class are compared as they are: nothing is converted, so which operand is the constant is not asked. Asking it is
+   * a lookup through the whole hierarchy of contexts, which a SQL MATCH paid on every vertex it reached.
+   */
+  @Test
+  void twoValuesOfOneClassAskNothingOfTheContext() {
+    for (final String comparison : new String[] { "a = b", "a <> b", "a < b", "a >= b", "a = $x", "$x = a", "a <=> b",
+        "@rid = $matched.u.@rid" }) {
+      final BinaryCondition condition = (BinaryCondition) condition(comparison);
+      final LookupCountingContext context = new LookupCountingContext();
+      context.setDatabase(database);
+      context.setVariable("x", 7);
+      final ResultInternal matched = new ResultInternal(Map.of("@rid", new RID(1, 7)));
+      context.setVariable("matched", new ResultInternal(Map.of("u", matched)));
+      for (int i = 0; i < ROWS; i++)
+        condition.evaluate(new ResultInternal(Map.of("a", i, "b", 7, "@rid", new RID(1, i))), context);
+      assertThat(context.lookups).as(comparison).isZero();
+    }
+  }
+
+  // Regression: #16135
+  /** Two values of one class answer alike whether an operand is a property or a literal, on whichever side the literal stands. */
+  @Test
+  void twoValuesOfOneClassAnswerAlikeWhicheverOperandIsTheConstant() {
+    final Object[][] values = { { "5", 5, 3, 9 }, { "'10'", "10", "1", "9" }, { "1.5", 1.5F, 0.5F, 2F }, { "[1,2]", List.of(1, 2), List.of(1),
+        List.of(3) } };
+    for (final Object[] value : values) {
+      final String literal = (String) value[0];
+      for (final String[] operator : OPERATORS)
+        for (int v = 1; v < value.length; v++) {
+          final ResultInternal row = new ResultInternal(Map.of("a", value[v], "b", value[1]));
+          final Boolean byValue = condition("a " + operator[0] + " b").evaluate(row, context());
+          assertThat(byValue).as("%s %s %s", value[v], operator[0], literal).isEqualTo(expected(operator[0], v == 1 ? 0 : v == 2 ? -1 : 1));
+          assertThat(condition("a " + operator[0] + " " + literal).evaluate(row, context())).as("%s %s %s", value[v], operator[0], literal)
+              .isEqualTo(byValue);
+          assertThat(condition(literal + " " + operator[1] + " a").evaluate(row, context())).as("%s %s %s", literal, operator[1], value[v])
+              .isEqualTo(byValue);
+        }
+    }
+  }
+
+  private static final class LookupCountingContext extends BasicCommandContext {
+    private int lookups;
+
+    @Override
+    public Object getCachedValue(final String key) {
+      ++lookups;
+      return super.getCachedValue(key);
     }
   }
 }
