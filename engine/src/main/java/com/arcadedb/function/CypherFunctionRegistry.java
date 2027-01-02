@@ -40,9 +40,13 @@ import com.arcadedb.function.coll.*;
 import com.arcadedb.function.convert.*;
 import com.arcadedb.function.create.CreateUuid;
 import com.arcadedb.function.create.CreateUuidBase64;
+import com.arcadedb.function.create.CreateUuidBase64ToHex;
+import com.arcadedb.function.create.CreateUuidHexToBase64;
 import com.arcadedb.function.create.CreateVNode;
 import com.arcadedb.function.create.CreateVRelationship;
+import com.arcadedb.function.data.DataUrl;
 import com.arcadedb.function.date.*;
+import com.arcadedb.function.diff.DiffNodes;
 import com.arcadedb.function.label.LabelExists;
 import com.arcadedb.function.map.*;
 import com.arcadedb.function.math.*;
@@ -501,6 +505,8 @@ public final class CypherFunctionRegistry {
     register(new ApocDateField());
     register(new ApocDateFields());
     register(new ApocDateToISO8601());
+    register(new ApocDateToYears());
+    register(new ApocDateConvertFormat());
   }
 
   private static void registerUtilFunctions() {
@@ -514,6 +520,7 @@ public final class CypherFunctionRegistry {
     register(new UtilSleep());
     register(new UtilValidate());
     register(new UtilValidatePredicate());
+    register(new DataUrl());
   }
 
   private static void registerAggFunctions() {
@@ -537,6 +544,7 @@ public final class CypherFunctionRegistry {
     register(new NodeId());
     register(new NodeRelationshipExists());
     register(new NodeRelationshipTypes());
+    register(new DiffNodes());
   }
 
   private static void registerRelFunctions() {
@@ -556,6 +564,8 @@ public final class CypherFunctionRegistry {
   private static void registerCreateFunctions() {
     register(new CreateUuid());
     register(new CreateUuidBase64());
+    register(new CreateUuidHexToBase64());
+    register(new CreateUuidBase64ToHex());
     register(new CreateVNode());
     register(new CreateVRelationship());
   }
