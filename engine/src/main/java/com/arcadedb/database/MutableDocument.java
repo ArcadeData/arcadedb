@@ -70,7 +70,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   // against the values the record holds then, and the commit writes the record as it is THEN, so what is assigned after it reaches the
   // record and not the indexes unless the commit indexes it: the commit asks this flag which records to look at. Cleared by that save
   // (LocalDatabase.applyUpdate), whereas propertiesAssigned stays set for the whole transaction. A change made in place to a container got
-  // from this record assigns nothing, exactly as for propertiesAssigned: it has to be saved
+  // from this record assigns nothing, exactly as for propertiesAssigned: it has to be saved. A save that is refused sets it too (#13169)
   private   boolean             assignedAfterSave;
   // #8610: built by modify() from content reloaded because a concurrent commit changed it after this transaction read it.
   // Deliberately not reset by a save: an edge-list-only save leaves the read just as stale for a later property write
@@ -147,6 +147,14 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    */
   void clearAssignedAfterSave() {
     assignedAfterSave = false;
+  }
+
+  /**
+   * Called when a save of this record, which an earlier one queued for the commit, was refused (issue #13169): what the refused save
+   * found on it is still there, and when it was changed in place, in a container got from this record, no assignment says so.
+   */
+  void markAssignedAfterSave() {
+    assignedAfterSave = true;
   }
 
   /**
