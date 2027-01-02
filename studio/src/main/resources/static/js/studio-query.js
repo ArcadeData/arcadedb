@@ -82,6 +82,12 @@ function runQueryFromEditor() {
   executeCommand();
 }
 
+// The editor's "Add to graph" button: runs the query like Run, but adds its result to the graph on the canvas.
+function addQueryToGraph() {
+  resetHistoryNavigation();
+  appendQueryToGraph();
+}
+
 function clearQuery() {
   if (editor == null) return;
   if (editor.getValue() === "") {
@@ -105,6 +111,7 @@ function initQuery() {
     else if (activeTab == "tab-graph-sel" && globalCy == null) renderGraph();
     else if (activeTab == "tab-chart-sel") renderQueryChart();
 
+    updateGraphAppendButton();
     if ($(e.target).closest("#tabs-command").length > 0 && activeTab != null)
       globalStorageSave("query.tab", activeTab);
   });
@@ -113,6 +120,7 @@ function initQuery() {
     editor.setOption("mode", getEditorMode());
     vecLanguageChanged();
     chartLanguageChanged();
+    updateGraphAppendButton();
   });
 
   $(".dropdown-menu").on("click.bs.dropdown", function (e) {
@@ -157,6 +165,7 @@ function initQuery() {
   $(document).on("databaseChanged", function (e, dbName) {
     if (dbName) {
       globalStorageSave("database.current", dbName);
+      updateGraphAppendButton();
       resetHistoryNavigation();
       displaySchema();
       displayDatabaseSettings();

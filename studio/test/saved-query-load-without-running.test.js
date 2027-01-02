@@ -92,6 +92,9 @@ function globalActivateTab(tab) {
   activatedTab = tab;
 }
 
+// executeCommand clears the result and refreshes the state of the "Add to graph" button, which a stub has nothing to say about
+function updateGraphAppendButton() {}
+
 // THE REAL executeCommand IS EVALUATED BELOW. IT READS THE DATABASE RIGHT AFTER LOADING THE LANGUAGE AND THE QUERY, AND
 // RETURNS WHEN THERE IS NONE: RECORDING WHAT IS LOADED AT THAT POINT CAPTURES "IT WAS ASKED TO RUN THIS" WITHOUT STUBBING
 // THE WHOLE AJAX PIPELINE BEHIND IT
