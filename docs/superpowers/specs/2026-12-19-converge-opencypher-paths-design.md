@@ -277,13 +277,24 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - A `WHERE` on the path limits the search. What else it reads is bound first, wherever the clause writes it (`ShortestPathOrder`, which the steps ask too). Before, `p = shortestPath(...), (c) WHERE length(p) > c.min` only filtered the one path found, and gave another answer than with `(c)` written first. A `WHERE` of a later clause filters the path that was found.
    - Each search runs as soon as the rows hold its ends and what it waits for, so none is repeated for the ends of a later one. The parts that limit an end come before it. A hop no condition is on, and that leads to no end, comes after the searches, which it would only repeat, and so does a group that reads the path.
    - Two searches that wait for each other run in the order they are written, the first one after the ends of the other that it reads, on both paths.
-   - A search whose path or relationship name is bound twice in the run keeps the steps, which refuse it (`RELATIONSHIP_BOUND_BEFORE`).
+   - A search whose path or relationship name is bound twice in the run kept the steps, which refuse it (`RELATIONSHIP_BOUND_BEFORE`, gone since 5g).
    - Fixed on both paths: labels, properties and `WHERE` on an end that was bound already were not checked, the variable of a fixed relationship was `null`, and a pattern of more than one relationship is refused as in Neo4j.
    - `ShortestPathStep` stays, as a thin step over the same search, as `QuantifiedPathStep` does. It goes with the last step.
 11. The routes the items above left. Split by what they need:
    - step 5g, a filter judged where its names are bound: `RELATIONSHIP_FILTER_READS_THE_PATTERN`, `DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE`, `FILTER_JOINS_ON_A_PATH`, `NAME_BOUND_BY_LATER_CLAUSE`, `GROUP_NAME_BOUND_TWICE`, `RELATIONSHIP_BOUND_BEFORE`, `DISCONNECTED_MULTI_HOP`, `LINE_OF_A_CSV`;
    - step 5h, a plan that runs once for each input row: `RANGE_FROM_THE_INPUT_ROW`, `FUNCTION_THAT_MAY_WRITE`, `MATCH_AFTER_COMMITTED_BATCHES`, `NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART`;
    - step 5i, a plan made when the first row arrives: `UNKNOWN_COLUMNS_OF_A_CALL`, `VALUE_THAT_IS_NO_LABEL`, `LABEL_KNOWN_ONLY_AS_IT_RUNS`.
+
+   **Done in step 5g:** its eight routes are gone.
+
+   - The filter of a fixed hop that reads another name of the pattern is a condition of its clause (`LogicalPlan.filterOf`): the plan tests it where its names are bound, and may seek by it. A hop with no name gets one the query cannot write.
+   - A variable-length hop with such a filter is planned as the group it is the short form of, `(()-[r:R WHERE f]-()){1,3}`, so the rules of 5e decide what the walk tests and what waits. Where the rows bind everything before the walk, it is the plain walk again.
+   - A list of relationships the row holds is matched by `VarLengthExpand`, as the steps do. Its filter is asked of each element.
+   - A run ends before a clause that binds a name a filter of the run reads as one of its own (the `b` in the body of an `EXISTS`), and before one that binds a name of a group of the run again.
+   - Inside one clause, only the last group that binds a name puts it on the row. The relationships of all of them have to differ, which the steps did not check.
+   - A part that a filter compares with a named path is joined after the path, which may look its nodes up.
+   - `linenumber()` and `file()` count as names of the input row (`CypherReferencedVariables`).
+   - A relationship variable of a shortest path that is bound already is refused by the plan too, with the error of the steps.
 
 **Last step: delete the gate and the legacy `MATCH` machinery.** This removes `MatchNodeStep`, `MatchRelationshipStep` and `MatchStepBuilder`, and the optimizer-failure fallback to the legacy path goes with them. See "Open" below.
 
