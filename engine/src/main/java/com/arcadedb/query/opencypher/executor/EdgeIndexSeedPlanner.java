@@ -79,6 +79,8 @@ public final class EdgeIndexSeedPlanner {
   /** The share of a type a range is taken to hold when it is bounded on both sides, and on one. */
   private static final double CLOSED_RANGE_SELECTIVITY = 0.1;
   private static final double OPEN_RANGE_SELECTIVITY   = 0.3;
+  /** The values a list parameter is taken to hold. */
+  private static final long   WHOLE_LIST_KEYS          = 10L;
 
   /**
    * One bound the {@code WHERE} clause puts on a property of the relationship: a comparison, or a {@code STARTS WITH}, whose prefix
@@ -492,7 +494,14 @@ public final class EdgeIndexSeedPlanner {
   /** The entries a seek is estimated to read: of the type its index is declared on, which a sub-type inherits whole. */
   private static long entriesRead(final KeySeek candidate, final StatisticsProvider statistics) {
     final TypeSeek seek = candidate.seek();
-    return CostModel.saturatingCardinalityProduct(seek.keyCount(), statistics.estimateRowsPerKey(seek.indexName(),
+    long keys = 1L;
+    for (final Object value : seek.keyValues())
+      // the length of a list parameter is known when the plan runs: it is taken for a handful of values, as a list of ids is
+      keys = CostModel.saturatingCardinalityProduct(keys,
+          value instanceof InListValues list && list.getValues().size() == 1 && list.isWholeList(list.getValues().getFirst()) ?
+              WHOLE_LIST_KEYS :
+              keyValuesOf(value).size());
+    return CostModel.saturatingCardinalityProduct(keys, statistics.estimateRowsPerKey(seek.indexName(),
         seek.propertyNames().length, statistics.indexedRecords(candidate.index(), Long.MAX_VALUE)));
   }
 

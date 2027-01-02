@@ -329,6 +329,30 @@ class CypherEqualityBesideRangeTest extends TestHelper {
     assertThat(values("MATCH ()-[r:F]->() WHERE r.p2 = false RETURN r.i AS v", Map.of())).isEmpty();
   }
 
+  /** The keys of an index over two lists are their product: 10 billion here, never built only to weigh it against the other index. */
+  @Test
+  void theKeysOfTwoLongListsAreNotBuiltToWeighAnIndex() {
+    final EdgeType type = database.getSchema().createEdgeType("G");
+    for (final String property : List.of("i", "a", "d", "e"))
+      type.createProperty(property, Type.INTEGER);
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "a");
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "d", "e");
+    database.transaction(() -> {
+      final MutableVertex v = database.newVertex("N").set("i", -2).save();
+      for (int i = 0; i < 1_000; i++)
+        v.newEdge("G", v).set("i", i).set("a", i / 100).set("d", i).set("e", i).save();
+    });
+    final List<Integer> many = IntStream.range(0, 100_000).boxed().toList();
+    final Map<String, Object> parameters = Map.of("a", 3, "ds", many, "es", many);
+    final String query = "MATCH ()-[r:G]->() WHERE r.a = $a AND r.d IN $ds AND r.e IN $es RETURN r.i AS v";
+    assertThat(profile(query, parameters)).contains("[index: G[a] on a]");
+    assertThat(values(query, parameters)).hasSize(100);
+    // short lists are weighed
+    final Map<String, Object> few = Map.of("a", 3, "ds", List.of(300, 301), "es", List.of(300, 301));
+    assertThat(profile(query, few)).contains("[index: G[d,e] on d,e]");
+    assertThat(values(query, few)).containsExactlyInAnyOrder(300L, 301L);
+  }
+
   @Test
   void aRelationshipKeyOfMoreColumnsIsPreferredWhenItFindsNoMore() {
     createTypeOfTwoKeys(0);
