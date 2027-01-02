@@ -28,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -182,6 +183,21 @@ class CommitOrderGateTest {
     final CommitOrderGate.Place secondPlace = gate.takePlace();
     final AtomicReference<Thread> waiter = new AtomicReference<>();
     final CountDownLatch inSink = new CountDownLatch(1);
+    final Consumer<TxDelta> view = delta -> {
+      if (delta == second) {
+        delivered.add(delta);
+        return;
+      }
+      inSink.countDown();
+      // Ready and waiting behind the first place
+      while (waiter.get() == null || waiter.get().getState() != Thread.State.TIMED_WAITING) {
+        // the timeout of the test interrupts this thread
+        if (Thread.currentThread().isInterrupted())
+          throw new AssertionError("the second delivery does not wait behind the first one");
+        Thread.onSpinWait();
+      }
+      throw new StackOverflowError("an error, not an exception");
+    };
 
     final ExecutorService executor = Executors.newSingleThreadExecutor();
     try {
@@ -190,22 +206,12 @@ class CommitOrderGateTest {
       final Future<?> secondDelivery = executor.submit(() -> {
         waiter.set(Thread.currentThread());
         inSink.await();
-        gate.deliver(secondPlace, second, delivered::add);
+        gate.deliver(secondPlace, second, view);
         return null;
       });
 
-      // The delivery of the first one ends in an Error before it reaches the second one: the waiting thread takes the line over
-      assertThatThrownBy(() -> gate.deliver(firstPlace, first, delta -> {
-        inSink.countDown();
-        // Ready and waiting behind the first place
-        while (waiter.get() == null || waiter.get().getState() != Thread.State.TIMED_WAITING) {
-          // the timeout of the test interrupts this thread
-          if (Thread.currentThread().isInterrupted())
-            throw new AssertionError("the second delivery does not wait behind the first one");
-          Thread.onSpinWait();
-        }
-        throw new StackOverflowError("an error, not an exception");
-      })).isInstanceOf(StackOverflowError.class);
+      // The delivery of the first one ends in an Error, which goes to its thread and not to the one of the second change
+      assertThatThrownBy(() -> gate.deliver(firstPlace, first, view)).isInstanceOf(StackOverflowError.class);
 
       secondDelivery.get(1, TimeUnit.MINUTES);
     } finally {
@@ -327,5 +333,136 @@ class CommitOrderGateTest {
 
     assertThat(delivered).containsExactly(second);
     assertThat(gate.pending()).isZero();
+  }
+
+  @Test
+  @Timeout(20)
+  void anErrorDeliveredByTheWaitingThreadDoesNotStrandItsOwnChange() throws Exception {
+    // Issue #16088: the waiting thread takes the line over and delivers the change ahead of its own; if the view raises an
+    // Error on that change, the waiting thread's own change must still be delivered before the Error is thrown to it, because
+    // the caller ahead has already left
+    final AtomicLong waitMs = new AtomicLong();
+    final CommitOrderGate gate = new CommitOrderGate(waitMs::get);
+    final TxDelta first = new TxDelta();
+    final TxDelta second = new TxDelta();
+    final Error error = new StackOverflowError("an error, not an exception");
+    final Consumer<TxDelta> view = viewFailingOn(first, error);
+    // Keeps the first change in line until the waiting thread gives up on it, so that thread is the one that meets the Error
+    takePlaceOnAnotherThread(gate);
+    final CommitOrderGate.Place firstPlace = gate.takePlace();
+    final CommitOrderGate.Place secondPlace = gate.takePlace();
+
+    // Ready, but its caller does not wait: it leaves its change to whoever delivers next
+    gate.deliver(firstPlace, first, view);
+
+    waitMs.set(100L);
+    assertThatThrownBy(() -> gate.deliver(secondPlace, second, view)).isSameAs(error);
+
+    assertThat(delivered).containsExactly(second);
+    assertThat(gate.pending()).isZero();
+  }
+
+  @Test
+  @Timeout(20)
+  void anErrorDoesNotEndTheWaitForAPlaceStillAheadOfTheCaller() throws Exception {
+    // Issue #16088: a transaction that has not reported yet stands between the change that fails and the one of the caller
+    final AtomicLong waitMs = new AtomicLong();
+    final CommitOrderGate gate = new CommitOrderGate(waitMs::get);
+    final TxDelta first = new TxDelta();
+    final TxDelta second = new TxDelta();
+    final Error error = new StackOverflowError("an error, not an exception");
+    final Consumer<TxDelta> view = viewFailingOn(first, error);
+    takePlaceOnAnotherThread(gate);
+    final CommitOrderGate.Place firstPlace = gate.takePlace();
+    takePlaceOnAnotherThread(gate);
+    final CommitOrderGate.Place secondPlace = gate.takePlace();
+    gate.deliver(firstPlace, first, view);
+
+    waitMs.set(100L);
+    assertThatThrownBy(() -> gate.deliver(secondPlace, second, view)).isSameAs(error);
+
+    assertThat(delivered).containsExactly(second);
+    assertThat(gate.pending()).isZero();
+  }
+
+  @Test
+  @Timeout(20)
+  void anErrorDoesNotStrandTheReadyPlacesBehindTheCallerWhoseThreadsLeft() throws Exception {
+    final AtomicLong waitMs = new AtomicLong();
+    final CommitOrderGate gate = new CommitOrderGate(waitMs::get);
+    final TxDelta first = new TxDelta();
+    final TxDelta second = new TxDelta();
+    final TxDelta third = new TxDelta();
+    final Error error = new StackOverflowError("an error, not an exception");
+    final Consumer<TxDelta> view = viewFailingOn(first, error);
+    takePlaceOnAnotherThread(gate);
+    final CommitOrderGate.Place firstPlace = gate.takePlace();
+    final CommitOrderGate.Place secondPlace = gate.takePlace();
+    final CommitOrderGate.Place thirdPlace = gate.takePlace();
+    gate.deliver(firstPlace, first, view);
+    gate.deliver(thirdPlace, third, view);
+
+    waitMs.set(100L);
+    assertThatThrownBy(() -> gate.deliver(secondPlace, second, view)).isSameAs(error);
+
+    assertThat(delivered).containsExactly(second, third);
+    assertThat(gate.pending()).isZero();
+  }
+
+  @Test
+  @Timeout(20)
+  void anErrorReachesTheThreadThatAbandonsItsPlaceAfterTheReadyPlacesAreDelivered() {
+    final CommitOrderGate noWait = new CommitOrderGate(() -> 0L);
+    final TxDelta first = new TxDelta();
+    final TxDelta second = new TxDelta();
+    final Error error = new StackOverflowError("an error, not an exception");
+    final Consumer<TxDelta> view = viewFailingOn(first, error);
+    final CommitOrderGate.Place abandoned = noWait.takePlace();
+    final CommitOrderGate.Place firstPlace = noWait.takePlace();
+    final CommitOrderGate.Place secondPlace = noWait.takePlace();
+    noWait.deliver(firstPlace, first, view);
+    noWait.deliver(secondPlace, second, view);
+
+    assertThatThrownBy(() -> noWait.abandon(abandoned, view)).isSameAs(error);
+
+    assertThat(delivered).containsExactly(second);
+    assertThat(noWait.pending()).isZero();
+  }
+
+  @Test
+  @Timeout(20)
+  void theFirstOfSeveralErrorsIsThrownWithTheOthersSuppressed() {
+    final CommitOrderGate noWait = new CommitOrderGate(() -> 0L);
+    final Error firstError = new StackOverflowError("the first error");
+    final Error otherError = new StackOverflowError("another error");
+    // The JVM can raise the same preallocated instance twice, which cannot be suppressed by itself
+    final Error[] errors = { firstError, firstError, otherError };
+    final int[] calls = { 0 };
+    final Consumer<TxDelta> view = delta -> {
+      throw errors[calls[0]++];
+    };
+    final CommitOrderGate.Place abandoned = noWait.takePlace();
+    for (int i = 0; i < errors.length; i++)
+      noWait.deliver(noWait.takePlace(), new TxDelta(), view);
+
+    assertThatThrownBy(() -> noWait.abandon(abandoned, view)).isSameAs(firstError);
+
+    assertThat(firstError.getSuppressed()).containsExactly(otherError);
+    assertThat(noWait.pending()).isZero();
+  }
+
+  private Consumer<TxDelta> viewFailingOn(final TxDelta failing, final Error error) {
+    return delta -> {
+      if (delta == failing)
+        throw error;
+      delivered.add(delta);
+    };
+  }
+
+  /** Takes a place that nobody reports, like the one of a transaction whose thread died. */
+  private static void takePlaceOnAnotherThread(final CommitOrderGate gate) throws InterruptedException {
+    final Thread thread = new Thread(gate::takePlace);
+    thread.start();
+    thread.join();
   }
 }
