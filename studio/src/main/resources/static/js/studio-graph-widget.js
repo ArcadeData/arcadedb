@@ -93,6 +93,8 @@ function renderGraph() {
     padding: 30,
   };
 
+  graphRefreshTheme();
+
   let styles = [
     {
       selector: "node",
@@ -121,8 +123,10 @@ function renderGraph() {
         "target-arrow-shape": "triangle",
         "curve-style": "bezier",
         "edge-text-rotation": "autorotate",
-        "text-outline-color": "#F7F7F7",
-        "text-outline-width": 8,
+        "text-outline-color": function () {
+          return globalGraphTheme.background;
+        },
+        "text-outline-width": 4,
         "z-index-compare": "manual",
         "z-index": 1,
       },
@@ -149,12 +153,18 @@ function renderGraph() {
     },
   });
 
+  // A BIG GRAPH SHOWS NO EDGE LABELS UNTIL THE EDGE IS SELECTED OR THE POINTER IS ON ONE OF ITS ENDS: A LABEL ON EVERY
+  // EDGE IS A WALL OF TEXT THAT HIDES THE NODES
+  styles.push({ selector: "edge." + GRAPH_EDGE_LABEL_HIDDEN_CLASS, style: { "text-opacity": 0 } });
+  styles.push({ selector: "edge." + GRAPH_EDGE_FOCUS_CLASS, style: { "text-opacity": 1, "z-index-compare": "manual", "z-index": 3 } });
+
   styles.push({
     selector: "edge:selected",
     style: {
       color: "red",
       "line-color": "red",
       width: 10,
+      "text-opacity": 1,
       "z-index-compare": "manual",
       "z-index": 3,
     },
@@ -302,7 +312,12 @@ function initGraph() {
   });
 
   globalCy.on("select", "node", function (event) {
+    event.target.connectedEdges().addClass(GRAPH_EDGE_FOCUS_CLASS); // A TOUCH SCREEN HAS NO HOVER: A TAP LABELS THE EDGES
     displaySelectedNode();
+  });
+
+  globalCy.on("unselect", "node", function (event) {
+    event.target.connectedEdges().removeClass(GRAPH_EDGE_FOCUS_CLASS);
   });
 
   globalCy.on("select", "edge", function (event) {
@@ -313,6 +328,7 @@ function initGraph() {
   let tooltipEl = null;
   globalCy.on("mouseover", "node", function (event) {
     let node = event.target;
+    node.connectedEdges().addClass(GRAPH_EDGE_FOCUS_CLASS);
     let fullLabel = node.data("fullLabel");
     let label = node.data("label");
     if (fullLabel && fullLabel !== label) {
@@ -329,12 +345,167 @@ function initGraph() {
       tooltipEl.style.display = "block";
     }
   });
-  globalCy.on("mouseout", "node", function () {
+  globalCy.on("mouseout", "node", function (event) {
+    if (!event.target.selected()) event.target.connectedEdges().removeClass(GRAPH_EDGE_FOCUS_CLASS);
     if (tooltipEl) tooltipEl.style.display = "none";
   });
 
+  graphSyncDerived();
+  globalCy.on("add remove", "edge", graphScheduleSync);
+
   physicsAttach();
   globalCy.layout(globalLayout).run();
+}
+
+/** The colours the graph draws its text with, taken from the page theme: see graphRefreshTheme. */
+var globalGraphTheme = { background: "#ffffff", label: "#222222" };
+
+/** Colour name or notation -> [r, g, b], as parsed by graphResolveColor. A name never changes, so it is parsed once. */
+var globalGraphColorCache = {};
+
+/** The graph the pending graphScheduleSync belongs to, and its timer. One timer for any number of events. */
+var globalGraphSyncTimer = null;
+
+/** True when a graph of this many edges shows no edge label until an edge is selected or an end of it is hovered. */
+function graphEdgeLabelsHidden(edgeCount) {
+  return edgeCount > GRAPH_EDGE_LABELS_MAX;
+}
+
+/**
+ * The diameter of a node that sits among `degree` edges of the graph on screen. It follows the degree (a hub is
+ * bigger than a leaf) and never the label: the label is drawn next to the node (see graphDefaultLabelPosition), so a
+ * long label cannot inflate the circle, push its neighbours away and turn the graph into a heap of overlapping bubbles.
+ * The degree is the one ON SCREEN: a node with 5,000 edges of which one is displayed is a leaf here.
+ */
+function graphNodeSize(degree, nodeSize) {
+  let growth = GRAPH_NODE_GROWTH_PER_DOUBLING * Math.log2(1 + Math.max(0, Number(degree) || 0));
+  return Math.round(nodeSize * (1 + Math.min(GRAPH_NODE_MAX_GROWTH, growth)));
+}
+
+/** The diameter a label drawn INSIDE its node needs (a type whose label position is "center"): 6 px a character. */
+function graphInsideLabelSize(labelLength, nodeSize) {
+  return Math.min(nodeSize + 6 * labelLength, nodeSize * 8);
+}
+
+/** True when the label of this vertex type is drawn on the node, because the user put it at "center". */
+function graphLabelIsInside(type) {
+  let position = getOrCreateStyleTypeAttrib(type, "labelPosition");
+  if (position == null) position = getOrCreateStyleTypeAttrib(type, "icon") != null ? "bottom center" : graphDefaultLabelPosition("v");
+  return position.split(" ")[0] == "center";
+}
+
+/**
+ * The diameter of a vertex. A size the user set for the type wins, so physics spaces the node by what is drawn; a
+ * label the user put inside the node makes room for itself, as it always did.
+ */
+function graphVertexSize(type, label, degree) {
+  let shapeSize = Number(getOrCreateStyleTypeAttrib(type, "shapeSize"));
+  if (shapeSize > 0) return shapeSize;
+
+  let nodeSize = globalGraphSettings.nodeSize || 25;
+  let size = graphNodeSize(degree, nodeSize);
+  if (label.length > 0 && graphLabelIsInside(type)) size = Math.max(size, graphInsideLabelSize(label.length, nodeSize));
+  return size;
+}
+
+/** Where the label of a type sits when the type has no explicit setting: under a vertex, in the middle of an edge. */
+function graphDefaultLabelPosition(element) {
+  return element == "v" ? "bottom center" : "center center";
+}
+
+/** Edge labels and node sizes follow the edges of the graph on screen: brought up to date after the edges change. */
+function graphSyncDerived() {
+  if (globalCy == null) return;
+
+  let edges = globalCy.edges();
+  edges.toggleClass(GRAPH_EDGE_LABEL_HIDDEN_CLASS, graphEdgeLabelsHidden(edges.length));
+  globalCy.nodes().forEach(function (node) {
+    node.data("size", graphVertexSize(node.data("type"), node.data("label") || "", node.degree(false)));
+  });
+}
+
+/** graphSyncDerived once, after the burst of 'add'/'remove' events of a single change: 500 new edges, one pass. */
+function graphScheduleSync() {
+  let cy = globalCy;
+  clearTimeout(globalGraphSyncTimer);
+  globalGraphSyncTimer = setTimeout(function () {
+    globalGraphSyncTimer = null;
+    if (cy === globalCy) graphSyncDerived();
+  }, 0);
+}
+
+/** The first opaque background colour behind the graph, as the browser reports it. */
+function graphBackgroundColor() {
+  for (let el = document.getElementById("graph"); el != null; el = el.parentElement) {
+    let color = getComputedStyle(el).backgroundColor;
+    if (color && color !== "transparent" && !/rgba\(.*,\s*0\)$/.test(color)) return color;
+  }
+  return "#ffffff";
+}
+
+/** "rgb(r, g, b)", "rgba(...)", "#rgb" or "#rrggbb" -> [r, g, b]; null for anything else. */
+function graphParseColor(text) {
+  let s = String(text).trim();
+  let m = /^rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/.exec(s);
+  if (m != null) return [Number(m[1]), Number(m[2]), Number(m[3])];
+
+  m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(s);
+  if (m == null) return null;
+  let hex = m[1].length == 3 ? m[1].replace(/./g, "$&$&") : m[1];
+  return [parseInt(hex.substr(0, 2), 16), parseInt(hex.substr(2, 2), 16), parseInt(hex.substr(4, 2), 16)];
+}
+
+/** The WCAG relative luminance of an [r, g, b] colour: 0 is black, 1 is white. */
+function graphRelativeLuminance(rgb) {
+  let linear = rgb.map(function (value) {
+    let c = value / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+}
+
+/** The WCAG contrast ratio of two [r, g, b] colours: 1 for the same colour, 21 for black on white. */
+function graphContrastRatio(a, b) {
+  let la = graphRelativeLuminance(a);
+  let lb = graphRelativeLuminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+/** The label colour (light or dark grey) that reads better on the given background. */
+function graphContrastColor(background) {
+  let rgb = graphParseColor(background);
+  if (rgb == null) return "#222222";
+  return graphContrastRatio(rgb, [230, 230, 230]) > graphContrastRatio(rgb, [34, 34, 34]) ? "#e6e6e6" : "#222222";
+}
+
+/** Colour name or notation -> [r, g, b], or null when the browser does not know it. */
+function graphResolveColor(color) {
+  if (!(color in globalGraphColorCache)) {
+    let parsed = graphParseColor(color);
+    if (parsed == null) {
+      let context = document.createElement("canvas").getContext("2d");
+      context.fillStyle = "#000000";
+      context.fillStyle = color;
+      parsed = graphParseColor(context.fillStyle);
+    }
+    globalGraphColorCache[color] = parsed;
+  }
+  return globalGraphColorCache[color];
+}
+
+/** The colour a label next to its node is drawn in: the type's own colour if it reads on the background, else the theme's. */
+function graphReadableLabelColor(color) {
+  let rgb = graphResolveColor(color);
+  let background = graphParseColor(globalGraphTheme.background);
+  if (rgb != null && background != null && graphContrastRatio(rgb, background) >= GRAPH_LABEL_MIN_CONTRAST) return color;
+  return globalGraphTheme.label;
+}
+
+/** Reads the page theme, and repaints a graph that is on screen: the labels and their halos follow a theme switch. */
+function graphRefreshTheme() {
+  globalGraphTheme.background = graphBackgroundColor();
+  globalGraphTheme.label = graphContrastColor(globalGraphTheme.background);
+  if (globalCy != null && !globalCy.destroyed()) globalCy.style().update();
 }
 
 function createVertex(vertex) {
@@ -345,9 +516,7 @@ function createVertex(vertex) {
   let label = resolveLabel(type, vertex["p"]);
   let fullLabel = resolveFullLabel(type, vertex["p"]);
 
-  let nodeSize = globalGraphSettings.nodeSize || 25;
-  let maxAutoSize = nodeSize * 8;
-  let size = label.length > 0 ? Math.min(nodeSize + 6 * label.length, maxAutoSize) : nodeSize;
+  let size = graphVertexSize(type, label, 0); // THE DEGREE IS UNKNOWN UNTIL THE EDGES ARE ON THE GRAPH: graphSyncDerived
 
   return { id: vertex["r"], label: label, fullLabel: fullLabel, size: size, type: type, weight: vertex["i"] + vertex["o"], properties: vertex["p"] };
 }
@@ -399,8 +568,6 @@ function resolveFullLabel(type, properties) {
 function updateLabelsForType(type) {
   if (globalCy == null) return;
 
-  let nodeSize = globalGraphSettings.nodeSize || 25;
-  let maxAutoSize = nodeSize * 8;
   let isEdge = getOrCreateStyleTypeAttrib(type, "element") === "e";
 
   globalCy.elements("." + graphTypeClass(type)).forEach(function (ele) {
@@ -409,8 +576,7 @@ function updateLabelsForType(type) {
     let fullLabel = resolveFullLabel(type, props || {});
     ele.data("label", label);
     ele.data("fullLabel", fullLabel);
-    if (!isEdge)
-      ele.data("size", label.length > 0 ? Math.min(nodeSize + 6 * label.length, maxAutoSize) : nodeSize);
+    if (!isEdge) ele.data("size", graphVertexSize(type, label, ele.degree(false)));
   });
 }
 
@@ -483,6 +649,7 @@ function assignStyles(styles) {
 
     let labelPosition = getOrCreateStyleTypeAttrib(type, "labelPosition");
     let borderSize = getOrCreateStyleTypeAttrib(type, "borderSize");
+    let labelOutside = false;
 
     if (icon != null) {
       if (labelPosition == null) {
@@ -496,12 +663,27 @@ function assignStyles(styles) {
       style.style["background-opacity"] = 0;
       style.style["text-max-width"] = 200;
     } else {
-      if (labelPosition == null) labelPosition = "center center";
+      if (labelPosition == null) labelPosition = graphDefaultLabelPosition(element);
       labelPosition = labelPosition.split(" ");
+      labelOutside = element == "v" && labelPosition[0] != "center";
 
       if (borderSize == null) borderSize = 1;
 
-      style.style["text-max-width"] = "data(size)";
+      style.style["text-max-width"] = labelOutside ? GRAPH_OUTSIDE_LABEL_WIDTH : "data(size)";
+    }
+
+    if (labelOutside) {
+      // THE COLOUR THE TYPE HAS KEEPS ITS PLACE WHERE IT READS ON THE BACKGROUND (THE USER'S CHOICE, A DARK COLOUR ON A
+      // LIGHT THEME); THE ONE THAT DOES NOT (THE WHITE THAT WAS CHOSEN FOR THE FILL OF THE CIRCLE) GIVES WAY TO THE THEME'S
+      style.style["color"] = function () {
+        return graphReadableLabelColor(labelColor);
+      };
+      style.style["text-wrap"] = "ellipsis";
+      style.style["text-margin-y"] = labelPosition[0] == "top" ? -4 : 4;
+      style.style["text-outline-color"] = function () {
+        return globalGraphTheme.background;
+      };
+      style.style["text-outline-width"] = 2;
     }
 
     style.style["border-color"] = borderColor;

@@ -52,6 +52,16 @@ var PHYSICS_DEFAULT_EDGE_LENGTH = 10;
 var PHYSICS_DEFAULT_PADDING = 5;
 var PHYSICS_MAX_LEVEL = 20;
 var PHYSICS_PINNED_CLASS = "physics-pinned";
+var PHYSICS_REFERENCE_RADIUS = 12.5; // the radius of a default-size node (25): nodes at or below it repel with the base strength
+var PHYSICS_FIT_EVERY_TICKS = 6; // while the viewport follows the graph, it is refitted every this many simulation steps
+var PHYSICS_FIT_PADDING = 30; // pixels of margin left around the graph when physics fits the viewport
+var GRAPH_EDGE_LABELS_MAX = 30; // a graph with more edges than this shows an edge label only on hover or selection
+var GRAPH_EDGE_LABEL_HIDDEN_CLASS = "graph-edge-label-hidden";
+var GRAPH_EDGE_FOCUS_CLASS = "graph-edge-focus";
+var GRAPH_NODE_GROWTH_PER_DOUBLING = 0.3; // a node grows by this share of the base size every time its degree doubles...
+var GRAPH_NODE_MAX_GROWTH = 1.5; // ...up to this share on top of it (a node is at most 2.5x the base size)
+var GRAPH_OUTSIDE_LABEL_WIDTH = 120; // widest a label drawn next to its node gets before it is cut with an ellipsis
+var GRAPH_LABEL_MIN_CONTRAST = 3; // the WCAG contrast ratio a label colour needs on the graph background to be kept
 
 var globalGraphSettings = {
   graphSpacing: 50,

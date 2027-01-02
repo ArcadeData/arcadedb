@@ -63,6 +63,7 @@ const sandboxCode = [
   extractFn(utilsSrc, "ownProperty"),
   extractFn(widgetSrc, "getOrCreateStyleTypeAttrib"),
   extractFn(widgetSrc, "saveGraphTypeStyles"),
+  extractFn(widgetSrc, "graphDefaultLabelPosition"),
   extractFn(widgetSrc, "assignStyles"),
 ].join("\n");
 
@@ -86,7 +87,7 @@ test("every type is drawn in its own colour, whatever its name", () => {
   TYPE_NAMES.forEach((name, i) => {
     types[name] = { element: "v", shapeColor: colors[i % colors.length] };
   });
-  const sandbox = { globalGraphSettings: { types: types }, globalStorageSave() {}, JSON: JSON, Object: Object };
+  const sandbox = { globalGraphSettings: { types: types }, globalStorageSave() {}, JSON: JSON, Object: Object, GRAPH_OUTSIDE_LABEL_WIDTH: 120 };
   const helper = widgetSrc.includes("function graphTypeClass(") ? extractFn(widgetSrc, "graphTypeClass") : "function graphTypeClass(t) { return t; }";
   vm.runInNewContext(helper + "\n" + sandboxCode, sandbox);
 
