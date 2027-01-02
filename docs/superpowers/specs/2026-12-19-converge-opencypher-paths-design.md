@@ -278,9 +278,12 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - Each search runs as soon as the rows hold its ends and what it waits for, so none is repeated for the ends of a later one. The parts that limit an end come before it. A hop no condition is on, and that leads to no end, comes after the searches, which it would only repeat, and so does a group that reads the path.
    - Two searches that wait for each other run in the order they are written, the first one after the ends of the other that it reads, on both paths.
    - A search whose path or relationship name is bound twice in the run keeps the steps, which refuse it (`RELATIONSHIP_BOUND_BEFORE`).
-   - Fixed on both paths: labels, properties and `WHERE` on an end that was bound already were not checked, the variable of a fixed relationship was a list, and a pattern of more than one relationship is refused as in Neo4j.
+   - Fixed on both paths: labels, properties and `WHERE` on an end that was bound already were not checked, the variable of a fixed relationship was `null`, and a pattern of more than one relationship is refused as in Neo4j.
    - `ShortestPathStep` stays, as a thin step over the same search, as `QuantifiedPathStep` does. It goes with the last step.
-11. The routes the items above left (step 5g): `DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE`, `RELATIONSHIP_FILTER_READS_THE_PATTERN`, `NAME_BOUND_BY_LATER_CLAUSE`, `FILTER_JOINS_ON_A_PATH`, `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `FUNCTION_THAT_MAY_WRITE`, `MATCH_AFTER_COMMITTED_BATCHES`, `UNKNOWN_COLUMNS_OF_A_CALL`, `LINE_OF_A_CSV`, `GROUP_NAME_BOUND_TWICE`.
+11. The routes the items above left. Split by what they need:
+   - step 5g, a filter judged where its names are bound: `RELATIONSHIP_FILTER_READS_THE_PATTERN`, `DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE`, `FILTER_JOINS_ON_A_PATH`, `NAME_BOUND_BY_LATER_CLAUSE`, `GROUP_NAME_BOUND_TWICE`, `RELATIONSHIP_BOUND_BEFORE`, `DISCONNECTED_MULTI_HOP`, `LINE_OF_A_CSV`;
+   - step 5h, a plan that runs once for each input row: `RANGE_FROM_THE_INPUT_ROW`, `FUNCTION_THAT_MAY_WRITE`, `MATCH_AFTER_COMMITTED_BATCHES`, `NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART`;
+   - step 5i, a plan made when the first row arrives: `UNKNOWN_COLUMNS_OF_A_CALL`, `VALUE_THAT_IS_NO_LABEL`, `LABEL_KNOWN_ONLY_AS_IT_RUNS`.
 
 **Last step: delete the gate and the legacy `MATCH` machinery.** This removes `MatchNodeStep`, `MatchRelationshipStep` and `MatchStepBuilder`, and the optimizer-failure fallback to the legacy path goes with them. See "Open" below.
 
