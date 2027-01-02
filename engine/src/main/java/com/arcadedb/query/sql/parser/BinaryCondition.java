@@ -155,6 +155,10 @@ public class BinaryCondition extends BooleanExpression {
       return null;
     try {
       final DatabaseInternal database = context != null ? context.getDatabase() : null;
+      // two values of one class are compared as they are, whichever operand is the constant: nothing is converted, so the context, a
+      // lookup through its whole hierarchy on every record, is not asked which one is (issue #16135)
+      if (leftVal != null && rightVal != null && leftVal.getClass() == rightVal.getClass())
+        return operator.execute(database, leftVal, rightVal);
       // a value of the record against a constant (an operand that needs no record: a literal, a parameter, a sub-query or a call over
       // them) converts the constant to it, as the declared type of a property asks, whichever side the constant is written on; two
       // constants, or two values of the record, are compared by the values alone, so a = b and b = a agree (issue #14487)
