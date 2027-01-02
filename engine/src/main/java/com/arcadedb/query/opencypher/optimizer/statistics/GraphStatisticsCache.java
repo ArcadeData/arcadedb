@@ -46,7 +46,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>
  * One entry kind is not a heuristic: that no record of a type lacks a key ({@link #isNoRecordWithoutKey}) decides what a
  * statement returns, so it is stamped with the database's modification counter and the buckets of the type, not with a
- * record count, and the caller owns the conditions under which it may be stored and trusted.
+ * record count, and the caller owns the conditions under which it may be stored and trusted. An entry is immutable and
+ * says which state it was found in, so nothing done to the map while a read of the type runs can make a later lookup
+ * wrong: {@link #clear()} or a full map only drop entries, and an entry stored after either is as true as before.
  */
 public class GraphStatisticsCache {
   private record MultiplicityStat(double value, long edgeCount) {
@@ -65,7 +67,7 @@ public class GraphStatisticsCache {
   }
 
   /** The most types and keys remembered to hold no record without the key: past it the entries are dropped, as stale ones are never removed one by one. */
-  private static final int MAX_NO_RECORD_WITHOUT_KEY = 1_024;
+  public static final int MAX_NO_RECORD_WITHOUT_KEY = 1_024;
 
   private final Map<String, NoRecordWithoutKey> noRecordWithoutKeyCache = new ConcurrentHashMap<>();
   private final Map<String, KeyStat> rowsPerKeyCache = new ConcurrentHashMap<>();

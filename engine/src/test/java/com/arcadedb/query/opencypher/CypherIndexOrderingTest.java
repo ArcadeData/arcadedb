@@ -19,11 +19,17 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.BasePage;
+import com.arcadedb.engine.ImmutablePage;
+import com.arcadedb.engine.PageId;
+import com.arcadedb.engine.PaginatedComponentFile;
+import com.arcadedb.engine.WALFile;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
@@ -39,6 +45,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -1162,7 +1170,7 @@ class CypherIndexOrderingTest {
       final int before = cache.size();
       for (int i = 0; i < 5_000; i++)
         cache.putNoRecordWithoutKey("T" + i, "k", 1L, List.of(i));
-      assertThat(cache.size() - before).isLessThanOrEqualTo(1_024);
+      assertThat(cache.size() - before).isLessThanOrEqualTo(GraphStatisticsCache.MAX_NO_RECORD_WITHOUT_KEY);
       // Only for the state it was found in
       cache.putNoRecordWithoutKey("T", "k", 7L, List.of(1, 2));
       assertThat(cache.isNoRecordWithoutKey("T", "k", 7L, List.of(1, 2))).isTrue();
@@ -1198,6 +1206,69 @@ class CypherIndexOrderingTest {
       values.add(null);
       inAnotherThread(() -> assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10)));
       assertThat(column(DESC)).containsExactlyElementsOf(expected(values, 10));
+    }
+
+    /**
+     * A follower applies the pages of a commit made elsewhere, with no transaction and no record write of its own: what it
+     * remembered before must not be trusted after.
+     */
+    @Test
+    void aReplicatedApplyHasTheLabelReadAgain() {
+      final List<Long> values = load(VERTICES);
+      final List<Object> top = expected(values, 10);
+      assertThat(recordsReadBy(DESC, top)).isGreaterThanOrEqualTo(VERTICES);
+      assertThat(recordsReadBy(DESC, top)).isLessThan(100);
+
+      final DatabaseInternal db = (DatabaseInternal) database;
+      final long beforeApply = db.getModificationCount();
+      assertThat(db.getTransactionManager().applyChanges(entryRewritingTheFirstPageOf("R"), Collections.emptyMap(), false)).isTrue();
+      assertThat(db.getModificationCount()).isGreaterThan(beforeApply);
+
+      assertThat(recordsReadBy(DESC, top)).isGreaterThanOrEqualTo(VERTICES);
+      assertThat(recordsReadBy(DESC, top)).isLessThan(100);
+    }
+
+    /** Dropping what is remembered while nothing changed costs one read of the label, and it is remembered again. */
+    @Test
+    void whatIsRememberedCanBeDroppedAtAnyTime() {
+      final List<Long> values = load(VERTICES);
+      final List<Object> top = expected(values, 10);
+      assertThat(recordsReadBy(DESC, top)).isGreaterThanOrEqualTo(VERTICES);
+      assertThat(recordsReadBy(DESC, top)).isLessThan(100);
+
+      ((DatabaseInternal) database).getGraphStatisticsCache().clear();
+      assertThat(recordsReadBy(DESC, top)).isGreaterThanOrEqualTo(VERTICES);
+      assertThat(recordsReadBy(DESC, top)).isLessThan(100);
+    }
+
+    /** The entry of another node's commit: one page of the first bucket of the type, its first bytes as they are, one version on. */
+    private WALFile.WALTransaction entryRewritingTheFirstPageOf(final String typeName) {
+      final DatabaseInternal db = (DatabaseInternal) database;
+      final int fileId = db.getSchema().getType(typeName).getBuckets(false).getFirst().getFileId();
+      final int pageSize = ((PaginatedComponentFile) db.getFileManager().getFile(fileId)).getPageSize();
+      final ImmutablePage page;
+      try {
+        page = db.getPageManager().getImmutablePage(new PageId(db, fileId, 0), pageSize, false, true);
+      } catch (final IOException e) {
+        throw new UncheckedIOException(e);
+      }
+
+      final WALFile.WALPage walPage = new WALFile.WALPage();
+      walPage.fileId = fileId;
+      walPage.pageNumber = 0;
+      walPage.currentPageVersion = (int) page.getVersion() + 1;
+      walPage.changesFrom = BasePage.PAGE_HEADER_SIZE;
+      walPage.changesTo = BasePage.PAGE_HEADER_SIZE + 10;
+      walPage.currentPageSize = page.getContentSize();
+      final byte[] content = new byte[11];
+      System.arraycopy(page.getContent().array(), walPage.changesFrom, content, 0, content.length);
+      walPage.currentContent = new Binary(content);
+
+      final WALFile.WALTransaction entry = new WALFile.WALTransaction();
+      entry.txId = 1L;
+      entry.timestamp = System.currentTimeMillis();
+      entry.pages = new WALFile.WALPage[] { walPage };
+      return entry;
     }
 
     /** Creates {@code count} vertices with shuffled keys, every one with a key, and returns the keys. */
